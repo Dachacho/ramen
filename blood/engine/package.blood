@@ -10,5 +10,7 @@ Package {
         Dep { name: "provider_opencode", source: .Path { path: "../provider_opencode" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
         Dep { name: "workspace_ops", source: .Path { path: "../workspace_ops" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
         Dep { name: "mobile", source: .Path { path: "../mobile" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

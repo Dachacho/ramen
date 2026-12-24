@@ -1,0 +1,439 @@
+namespace engine
+
+priv fn mcp_t_models() -> Vec<types.ModelInfo> {
+    [
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            reasoning_efforts: ["low", "high"],
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Acp,
+            id: "gemini-4-neon-high",
+            label: "Gemini 4 Neon (High)",
+        },
+    ]
+}
+
+priv fn mcp_t_engine(s: store.Store, data_dir: str) -> Engine needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, sql.Db } fails { EngineError } {
+    let providers = ProviderSet.empty()
+    let opts = EngineOptions {
+        worktree_root: std.path.join(data_dir, "worktrees"),
+        attachments_dir: std.path.join(data_dir, "attachments"),
+        data_dir: data_dir.clone(),
+        mcp_base_url: "http://127.0.0.1:7337",
+        mcp_secret: "topsecret",
+        listen_addr: "127.0.0.1:7337",
+        mock_enabled: true,
+        mock_models: mcp_t_models(),
+        task_wait_limit_ms: 0,
+        question_wait_limit_ms: 0,
+        wait_poll_ms: 0,
+    }
+    let built: Result<Engine, EngineError> = try {
+        Result.Ok(Engine.new(s, opts, providers)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    ProviderSet.release(providers)
+    let e = match built {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    e.enable_mock(mcp_t_models())
+    e
+}
+
+priv fn mcp_t_thread(e: Engine, cwd: str, title: str) -> types.Thread needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, sql.Db } fails { EngineError } {
+    let res = e.create_thread(CreateThreadInput {
+        title: title.clone(),
+        cwd: cwd.clone(),
+    })?
+    res.thread
+}
+
+priv fn mcp_t_query(
+    e: Engine,
+    thread_id: str,
+    key: str,
+    body: str,
+) -> McpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    e.handle_mcp(McpRequest {
+        method: "POST",
+        thread_id_query: thread_id.clone(),
+        key_query: key.clone(),
+        body: body.clone(),
+    })
+}
+
+priv fn mcp_t_rpc(method: str, id: i64, params: str) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(std.text.show(id))
+    out.push(",\"method\":")
+    out.push(json_str(method.clone()))
+    if !params.is_empty() {
+        out.push(",\"params\":")
+        out.push(params)
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_t_tool_call(id: i64, name: str, args_json: str) -> str {
+    let params = "{\"name\":"
+    params.push(json_str(name.clone()))
+    if !args_json.is_empty() {
+        params.push(",\"arguments\":")
+        params.push(args_json)
+    }
+    params.push("}")
+    mcp_t_rpc("tools/call", id, params)
+}
+
+priv fn mcp_t_tool_text(body: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    let result = match root.get("result") {
+        .Some(r) => r,
+        .None => return "",
+    }
+    let content = match result.get("content") {
+        .Some(c) => c,
+        .None => return "",
+    }
+    let first = match content.at(0) {
+        .Some(f) => f,
+        .None => return "",
+    }
+    match first.get("text") {
+        .Some(t) => match t.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn mcp_t_tool_is_error(body: str) -> bool fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    match root.get("result") {
+        .Some(result) => match result.get("isError") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn mcp_t_rpc_error_code(body: str) -> i64 fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    match root.get("error") {
+        .Some(err) => match err.get("code") {
+            .Some(code) => code.as_i64() ?? 0i64,
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+test "MCP auth rejects missing, bare-secret, and cross-thread keys; headers accepted" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = mcp_t_engine(s, state_dir)?
+            defer e.close()
+            let ta = mcp_t_thread(e, repo, "a")?
+            let tb = mcp_t_thread(e, repo, "b")?
+            let key_a = e.mcp_key(ta.id.clone())
+            let key_b = e.mcp_key(tb.id.clone())
+            assert key_a.len() == 64
+            assert key_a != "topsecret"
+            assert key_a != key_b
+            let init = mcp_t_rpc("initialize", 1, "")
+            // Missing key / thread.
+            let r0 = mcp_t_query(e, ta.id.clone(), "", init.clone())
+            assert r0.status == 401
+            let r1 = mcp_t_query(e, "", key_a.clone(), init.clone())
+            assert r1.status == 401
+            // Bare process secret is not accepted, even with a valid thread id.
+            let r2 = mcp_t_query(e, ta.id.clone(), "topsecret", init.clone())
+            assert r2.status == 401
+            // Another thread's derived key is rejected.
+            let r3 = mcp_t_query(e, tb.id.clone(), key_a.clone(), init.clone())
+            assert r3.status == 401
+            // Header transport works.
+            let header_resp = e.handle_mcp(McpRequest {
+                method: "POST",
+                thread_id_query: "",
+                key_query: "",
+                thread_id_header: ta.id.clone(),
+                key_header: key_a.clone(),
+                body: init.clone(),
+            })
+            assert header_resp.status == 200
+            assert header_resp.body.contains("\"protocolVersion\":\"2025-03-26\"")
+            // Non-POST is rejected with Allow header.
+            let get_resp = e.handle_mcp(McpRequest {
+                method: "GET",
+                thread_id_query: ta.id.clone(),
+                key_query: key_a.clone(),
+                body: "",
+            })
+            assert get_resp.status == 405
+            assert get_resp.headers.len() == 1
+        }
+    }
+}
+
+test "MCP JSON-RPC validation is strict and tools/list exposes all six tools" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-rpc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = mcp_t_engine(s, state_dir)?
+            defer e.close()
+            let ta = mcp_t_thread(e, repo, "a")?
+            let key = e.mcp_key(ta.id.clone())
+            // Parse error.
+            let bad_json = mcp_t_query(e, ta.id.clone(), key.clone(), "{not json")
+            assert bad_json.status == 200
+            assert bad_json.body.contains("-32700")
+            // Invalid envelope variants.
+            let r_bad_ver = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}")
+            assert r_bad_ver.body.contains("-32600")
+            let r_missing_method = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1}")
+            assert r_missing_method.body.contains("-32600")
+            let r_bad_id = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}")
+            assert r_bad_id.body.contains("-32600")
+            assert r_bad_id.body.contains("invalid JSON-RPC id")
+            let r_unknown_key = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":1}")
+            assert r_unknown_key.body.contains("-32600")
+            let r_unknown_method = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}")
+            assert r_unknown_method.body.contains("-32601")
+            // Notifications return 202 with empty body.
+            let note = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}")
+            assert note.status == 202
+            assert note.body.is_empty()
+            // ping.
+            let ping = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+            assert ping.status == 200
+            assert ping.body.contains("\"result\":{}")
+            // tools/list.
+            let list_resp = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_rpc("tools/list", 3, ""))
+            assert list_resp.status == 200
+            let doc = std.json.Doc.parse(list_resp.body.clone())?
+            let root_node = doc.root()
+            let result_node = match root_node.get("result") {
+                .Some(v) => v,
+                .None => {
+                    std.test.fail_msg("missing result")
+                    return
+                }
+            }
+            let tools_node = match result_node.get("tools") {
+                .Some(v) => v,
+                .None => {
+                    std.test.fail_msg("missing tools")
+                    return
+                }
+            }
+            assert tools_node.is_array()
+            assert tools_node.len() == 6
+            let names: Vec<str> = []
+            let it = tools_node.elems()
+            while it.next(tools_node) is .Some(tool) {
+                match tool.get("name") {
+                    .Some(n) => names.push(n.as_str() ?? ""),
+                    .None => ()
+                }
+                match tool.get("inputSchema") {
+                    .Some(schema) => match schema.get("additionalProperties") {
+                        .Some(ap) => assert !(ap.as_bool() ?? true),
+                        .None => std.test.fail_msg("missing additionalProperties"),
+                    },
+                    .None => std.test.fail_msg("missing schema"),
+                }
+            }
+            assert names.contains("delegate_task")
+            assert names.contains("cancel_task")
+            assert names.contains("task_result")
+            assert names.contains("wait_tasks")
+            assert names.contains("ask_question")
+            assert names.contains("list_models")
+            // tools/call validation errors are -32602.
+            let no_params = mcp_t_query(e, ta.id.clone(), key.clone(), "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\"}")
+            assert no_params.body.contains("-32602")
+            let unknown_tool = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(5, "bogus", "{}"))
+            assert unknown_tool.body.contains("-32602")
+            assert unknown_tool.body.contains("unknown tool")
+            let missing_task = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(6, "delegate_task", "{}"))
+            assert missing_task.body.contains("-32602")
+            assert missing_task.body.contains("task is required")
+            let unknown_field = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(7, "delegate_task", "{\"task\":\"x\",\"bogus\":1}"))
+            assert unknown_field.body.contains("-32602")
+            // wait_tasks cap is 16.
+            let ids = ""
+            for i in 0..17 {
+                if i > 0 {
+                    ids.push(",")
+                }
+                ids.push("\"t")
+                std.text.push_u64(mut ids, i)
+                ids.push("\"")
+            }
+            let too_many = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(8, "wait_tasks", "{\"taskIds\":[$ids]}".clone()))
+            assert too_many.body.contains("-32602")
+            assert too_many.body.contains("at most 16")
+            // ask_question bounds: 9 questions rejected, 13 options rejected.
+            let q9 = ""
+            for i in 0..9 {
+                if i > 0 {
+                    q9.push(",")
+                }
+                q9.push("{\"question\":\"Q\",\"options\":[\"A\"]}")
+            }
+            let too_q = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(9, "ask_question", "{\"questions\":[$q9]}".clone()))
+            assert too_q.body.contains("-32602")
+            assert too_q.body.contains("at most 8")
+            let opts13 = ""
+            for i in 0..13 {
+                if i > 0 {
+                    opts13.push(",")
+                }
+                opts13.push("\"opt\"")
+            }
+            let too_opts = mcp_t_query(e, ta.id.clone(), key.clone(), mcp_t_tool_call(10, "ask_question", "{\"questions\":[{\"question\":\"Q\",\"options\":[$opts13]}]}".clone()))
+            assert too_opts.body.contains("-32602")
+            assert too_opts.body.contains("at most 12")
+        }
+    }
+}
+
+test "MCP tools enforce cross-thread isolation and run delegate/list/cancel/wait/ask_question" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("mcp-tools")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = mcp_t_engine(s, state_dir)?
+            defer e.close()
+            let ta = mcp_t_thread(e, repo, "a")?
+            let tb = mcp_t_thread(e, repo, "b")?
+            let key_a = e.mcp_key(ta.id.clone())
+            let key_b = e.mcp_key(tb.id.clone())
+            // list_models with omitted arguments works.
+            let lm = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(1, "list_models", ""))
+            assert lm.status == 200
+            assert !mcp_t_tool_is_error(lm.body.clone())?
+            let lm_text = mcp_t_tool_text(lm.body.clone())?
+            assert lm_text.contains("DeepSeek V4.1 Flash")
+            assert lm_text.contains("#effort=low")
+            let lm_filtered = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(2, "list_models", "{\"provider\":\"acp\",\"query\":\"gemini\"}"))
+            let filtered_text = mcp_t_tool_text(lm_filtered.body.clone())?
+            assert filtered_text.contains("gemini-4-neon-high")
+            // delegate_task from thread A.
+            let del = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(3, "delegate_task", "{\"title\":\"mcp-work\",\"task\":\"do mcp\"}"))
+            assert del.status == 200
+            assert !mcp_t_tool_is_error(del.body.clone())?
+            let status_text = mcp_t_tool_text(del.body.clone())?
+            let status_doc = std.json.Doc.parse(status_text)?
+            let status_root = status_doc.root()
+            let task_id = match status_root.get("taskId") {
+                .Some(n) => n.as_str() ?? "",
+                .None => {
+                    std.test.fail_msg("missing taskId")
+                    ""
+                }
+            }
+            assert !task_id.is_empty()
+            let status_val = match status_root.get("status") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            assert status_val == "running"
+            // Cross-thread task_result and cancel_task look unknown.
+            let cross_result = mcp_t_query(e, tb.id.clone(), key_b.clone(), mcp_t_tool_call(4, "task_result", "{\"taskId\":\"$task_id\"}".clone()))
+            assert mcp_t_tool_is_error(cross_result.body.clone())?
+            assert mcp_t_tool_text(cross_result.body.clone())?.contains("unknown task")
+            let cross_cancel = mcp_t_query(e, tb.id.clone(), key_b.clone(), mcp_t_tool_call(5, "cancel_task", "{\"taskId\":\"$task_id\"}".clone()))
+            assert mcp_t_tool_is_error(cross_cancel.body.clone())?
+            // Owner sees it.
+            let own_result = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(6, "task_result", "{\"taskId\":\"$task_id\"}".clone()))
+            assert !mcp_t_tool_is_error(own_result.body.clone())?
+            assert mcp_t_tool_text(own_result.body.clone())?.contains("\"status\":\"running\"")
+            // wait_tasks with 0ms cap returns still-running tasks with waitTimedOut.
+            let waited = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(7, "wait_tasks", "{\"taskIds\":[\"$task_id\"]}".clone()))
+            assert !mcp_t_tool_is_error(waited.body.clone())?
+            let waited_text = mcp_t_tool_text(waited.body.clone())?
+            assert waited_text.contains("waitTimedOut")
+            assert waited_text.contains("\"status\":\"running\"")
+            // wait:true on delegate_task times out without cancelling the child.
+            let del_wait = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(8, "delegate_task", "{\"task\":\"wait task\",\"wait\":true}"))
+            assert !mcp_t_tool_is_error(del_wait.body.clone())?
+            let del_wait_text = mcp_t_tool_text(del_wait.body.clone())?
+            assert del_wait_text.contains("\"waitTimedOut\":true")
+            let del_wait_doc = std.json.Doc.parse(del_wait_text)?
+            let task2_id = match del_wait_doc.root().get("taskId") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            assert !task2_id.is_empty()
+            // Owner cancel returns cancelled; second cancel returns terminal snapshot.
+            let cancelled = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(9, "cancel_task", "{\"taskId\":\"$task2_id\"}".clone()))
+            assert !mcp_t_tool_is_error(cancelled.body.clone())?
+            assert mcp_t_tool_text(cancelled.body.clone())?.contains("\"status\":\"cancelled\"")
+            let again = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(10, "cancel_task", "{\"taskId\":\"$task2_id\"}".clone()))
+            assert !mcp_t_tool_is_error(again.body.clone())?
+            assert mcp_t_tool_text(again.body.clone())?.contains("\"status\":\"cancelled\"")
+            // ask_question accepted at 8x12 bounds; 0ms wait returns cancelled.
+            let qs = ""
+            let opts = ""
+            for i in 0..12 {
+                if i > 0 {
+                    opts.push(",")
+                }
+                opts.push("\"opt$i\"")
+            }
+            for i in 0..8 {
+                if i > 0 {
+                    qs.push(",")
+                }
+                qs.push("{\"question\":\"Q$i\",\"options\":[$opts],\"is_multi_select\":false}")
+            }
+            let asked = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(11, "ask_question", "{\"questions\":[$qs]}".clone()))
+            assert asked.status == 200
+            assert !mcp_t_tool_is_error(asked.body.clone())?
+            assert mcp_t_tool_text(asked.body.clone())?.contains("\"cancelled\":true")
+            // Cancel task1 so it does not linger.
+            let cancel1 = mcp_t_query(e, ta.id.clone(), key_a.clone(), mcp_t_tool_call(12, "cancel_task", "{\"taskId\":\"$task_id\"}".clone()))
+            assert !mcp_t_tool_is_error(cancel1.body.clone())?
+        }
+    }
+}

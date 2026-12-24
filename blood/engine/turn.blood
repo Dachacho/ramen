@@ -1,0 +1,1980 @@
+namespace engine
+
+pub enum SendOutcome {
+    Started { message: types.Message, title: str }
+    Queued { item: types.QueueItem, queue: types.QueueState }
+    Redirected { item: types.QueueItem }
+}
+
+@derive(Eq, Show)
+pub struct SendMessageInput {
+    pub thread_id: str = ""
+    pub content: str = ""
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: Option<str> = .None
+    pub mentions: Vec<types.ModelMention> = []
+    pub attachments: Vec<types.AttachmentInput> = []
+    pub redirect_turn_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EditMessageInput {
+    pub thread_id: str = ""
+    pub message_id: str = ""
+    pub content: str = ""
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: Option<str> = .None
+    pub mentions: Vec<types.ModelMention> = []
+    pub attachments: Vec<types.AttachmentInput> = []
+    pub revert: bool = false
+    pub checkpoint_id: str = ""
+}
+
+pub const HANDOFF_DEFAULT_CHARS: i64 = 16_000
+
+pub fn Engine.turn_active(e: Engine, thread_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => st.turns.contains_str(thread_id.clone()) })
+}
+
+pub fn Engine.mcp_busy(e: Engine, thread_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.mcp_calls.get_cloned_str(thread_id.clone()) {
+            .Some(v) => v > 0,
+            .None => false,
+        }
+    } })
+}
+
+pub fn Engine.mcp_busy_enter(e: Engine, thread_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        let current = match st.mcp_calls.get_cloned_str(thread_id.clone()) {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        st.mcp_calls.insert(thread_id.clone(), current + 1)
+    } })
+}
+
+pub fn Engine.mcp_busy_leave(e: Engine, thread_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        let current = match st.mcp_calls.get_cloned_str(thread_id.clone()) {
+            .Some(v) => v,
+            .None => 1i64,
+        }
+        if current <= 1 {
+            let _ = st.mcp_calls.remove(thread_id.clone())
+        } else {
+            st.mcp_calls.insert(thread_id.clone(), current - 1)
+        }
+    } })
+}
+
+pub fn Engine.active_turn_snapshot(e: Engine, thread_id: str) -> Option<types.ActiveTurnSnapshot> {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                if turn.started_at == 0 {
+                    return .None
+                }
+                .Some(types.ActiveTurnSnapshot {
+                    mirrored: turn.mirrored,
+                    text: turn.text.clone(),
+                    thought: turn.thought.clone(),
+                    tools: turn.tools.clone(),
+                    subagents: turn.subagents.clone(),
+                    provider: .Some(turn.provider),
+                    model: turn.model.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    seq: turn.seq,
+                    started_at: turn.started_at,
+                })
+            }
+            .None => .None,
+        }
+    } })
+}
+
+pub fn Engine.pending_question_snapshot(e: Engine, thread_id: str) -> Option<types.PendingQuestion> {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(q) => {
+                if !q.resolved {
+                    .Some(q.question.clone())
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    } })
+}
+
+pub fn Engine.mcp_url(e: Engine, thread_id: str) -> str {
+    let base = Shared.with_mutex(e.state, { mut st => st.mcp_base_url.clone() })
+    if base.trim().is_empty() {
+        return ""
+    }
+    let mut_base = base.trim().clone()
+    while mut_base.ends_with("/") {
+        mut_base = mut_base[0..mut_base.len() - 1].clone()
+    }
+    let key = Engine.mcp_key(e, thread_id.clone())
+    let out = mut_base
+    out.push("/mcp?thread_id=")
+    out.push(thread_id)
+    out.push("&key=")
+    out.push(key)
+    out
+}
+
+pub fn Engine.mcp_key(e: Engine, thread_id: str) -> str {
+    let secret = Shared.with_mutex(e.state, { mut st => st.mcp_secret.clone() })
+    if secret.is_empty() || thread_id.is_empty() {
+        return ""
+    }
+    let key_bytes: Vec<u8> = std.bytes.of_str(secret)
+    let data_bytes: Vec<u8> = std.bytes.of_str(thread_id)
+    let mac = std.crypto.hmac_sha256(key_bytes.view_of(), data_bytes.view_of())
+    std.enc.hex_32(mac)
+}
+
+priv fn turn_next_id(e: Engine, prefix: str) -> str {
+    Shared.with_mutex(e.state, { mut st => {
+        st.next_id += 1
+        let out = prefix.clone()
+        out.push("_")
+        std.text.push_u64(mut out, st.next_id)
+        out
+    } })
+}
+
+priv fn turn_reserve_slot(
+    e: Engine,
+    thread_id: str,
+    provider: types.ProviderKind,
+    model: str,
+    mirrored: bool,
+    kind: TurnKind,
+) -> str needs { std.sys.Clock } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let _ = s
+    Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            fail EngineError.Closed
+        }
+        if st.turns.contains_str(thread_id.clone()) {
+            fail EngineError.TurnRunning
+        }
+        st.next_id += 1
+        let turn_id = "turn_"
+        std.text.push_u64(mut turn_id, st.next_id)
+        let turn = ActiveTurn {
+            turn_id: turn_id.clone(),
+            thread_id: thread_id.clone(),
+            provider,
+            model: model.clone(),
+            kind,
+            mirrored,
+            started_at: now_ms(),
+        }
+        st.turns.insert(thread_id.clone(), move turn)
+        turn_id
+    } })
+}
+
+pub fn turn_cancel_provider(e: Engine, thread_id: str, turn_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let info: Option<(types.ProviderKind, str)> = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                if turn.turn_id != turn_id {
+                    return .None
+                }
+                .Some((turn.provider, turn.model.clone()))
+            }
+            .None => .None,
+        }
+    } })
+    let pair = match info {
+        .Some(p) => p,
+        .None => return,
+    }
+    let kind = pair.0
+    turn_cancel_provider_for(e, thread_id, kind, turn_id)
+}
+
+priv fn turn_cancel_provider_for(e: Engine, thread_id: str, kind: types.ProviderKind, turn_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let session_id = s.get_provider_session(thread_id.clone(), kind) ?? ("", 0i64)
+    let sid = session_id.0
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    if mock {
+        Shared.with_mutex(e.state, { mut st => {
+            let label = if !sid.is_empty() { sid.clone() } else { turn_id.clone() }
+            st.mock.cancels.push(label)
+        } })
+        return
+    }
+    match kind {
+        .Opencode => match e.providers.opencode {
+            .Some(op) => {
+                let handle = provider_opencode.OpenCodeProvider.share(op)
+                let _ = handle.cancel(sid.clone()) ?? ()
+                handle.release()
+            }
+            .None => ()
+        },
+        .Acp => match e.providers.acp {
+            .Some(ap) => {
+                let handle = provider_acp.AcpProvider.share(ap)
+                let _ = handle.cancel(sid.clone()) ?? ()
+                acp_release(move handle)
+            }
+            .None => ()
+        },
+        .Claude => match e.providers.claude {
+            .Some(cl) => {
+                let handle = provider_acp.AcpProvider.share(cl)
+                let _ = handle.cancel(sid.clone()) ?? ()
+                acp_release(move handle)
+            }
+            .None => ()
+        },
+        .Codex => ()
+    }
+}
+
+priv fn turn_mcp_url(e: Engine, thread_id: str, kind: types.ProviderKind) -> str {
+    match kind {
+        .Opencode => "",
+        _ => Engine.mcp_url(e, thread_id.clone()),
+    }
+}
+
+priv fn turn_recovery_context(e: Engine, thread_id: str, up_to: i64, budget: i64) -> Option<str> needs { sql.Db } {
+    if budget <= 0 || up_to <= 0 {
+        return .None
+    }
+    let s = Engine.store_handle(e)
+    let text = s.build_history_handoff(thread_id.clone(), up_to, budget) ?? ""
+    if text.trim().is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+priv fn mock_pop_script(mut st: EngineState, provider: types.ProviderKind, thread_id: str, session_id: str, model: str, prompt: str, mcp_url: str, watched: bool) -> MockScript {
+    let script = if st.mock.scripts.len() > 0 {
+        let chosen = st.mock.scripts[0].clone()
+        let rest: Vec<MockScript> = []
+        for i in 1..st.mock.scripts.len() {
+            rest.push(st.mock.scripts[i].clone())
+        }
+        st.mock.scripts = rest
+        chosen
+    } else {
+        MockScript { final_text: "mock response", ..MockScript {} }
+    }
+    let cancelled_before = match st.turns.get_view_str(thread_id.clone()) {
+        .Some(t) => t.cancelled,
+        .None => false,
+    }
+    st.mock.calls.push(MockCall {
+        provider,
+        thread_id: thread_id.clone(),
+        session_id: session_id.clone(),
+        model: model.clone(),
+        prompt: prompt.clone(),
+        mcp_url: mcp_url.clone(),
+        recover_called: false,
+        recovered_context: "",
+        cancelled_before,
+        watched,
+    })
+    script
+}
+
+priv fn mock_send(
+    e: Engine,
+    provider: types.ProviderKind,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { types.ProviderError } {
+    let already_cancelled = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(params.thread_id.clone()) {
+            .Some(t) => t.cancelled,
+            .None => true,
+        }
+    } })
+    if already_cancelled {
+        Shared.with_mutex(e.state, { mut st => {
+            st.mock.calls.push(MockCall {
+                provider,
+                thread_id: params.thread_id.clone(),
+                session_id: params.session_id.clone(),
+                model: params.model.clone(),
+                prompt: params.prompt.clone(),
+                mcp_url: params.mcp_url.clone(),
+                recover_called: false,
+                recovered_context: "",
+                cancelled_before: true,
+                watched: false,
+            })
+        } })
+        fail types.ProviderError.new(.Cancelled, "cancelled")
+    }
+    let script = Shared.with_mutex(e.state, { mut st => mock_pop_script(mut st, provider, params.thread_id.clone(), params.session_id.clone(), params.model.clone(), params.prompt.clone(), params.mcp_url.clone(), false) })
+    let call_idx = Shared.with_mutex(e.state, { mut st => st.mock.calls.len() - 1 })
+    if script.call_recover {
+        let recovered = recover_context() ?? ""
+        Shared.with_mutex(e.state, { mut st => {
+            st.mock.calls[call_idx].recover_called = true
+            st.mock.calls[call_idx].recovered_context = recovered.clone()
+        } })
+    }
+    for ev in script.events {
+        emit(ev.clone())
+    }
+    match script.error_kind {
+        .Some(kind) => fail types.ProviderError.new(kind, script.error_message.clone()),
+        .None => ()
+    }
+    types.SendResult {
+        session_id: script.session_id,
+        final_text: script.final_text,
+        tool_summaries: script.tool_summaries,
+    }
+}
+
+priv fn mock_watch_session(
+    e: Engine,
+    params: types.SendParams,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { types.ProviderError } {
+    let script = Shared.with_mutex(e.state, { mut st => mock_pop_script(mut st, types.ProviderKind.Opencode, params.thread_id.clone(), params.session_id.clone(), params.model.clone(), params.prompt.clone(), params.mcp_url.clone(), true) })
+    for ev in script.events {
+        emit(ev.clone())
+    }
+    match script.error_kind {
+        .Some(kind) => fail types.ProviderError.new(kind, script.error_message.clone()),
+        .None => ()
+    }
+    types.SendResult {
+        session_id: script.session_id,
+        final_text: script.final_text,
+        tool_summaries: script.tool_summaries,
+    }
+}
+
+priv fn provider_send_real(
+    e: Engine,
+    kind: types.ProviderKind,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { types.ProviderError } {
+    match kind {
+        .Opencode => match e.providers.opencode {
+            .Some(op) => {
+                let handle = provider_opencode.OpenCodeProvider.share(op)
+                let outcome: Result<types.SendResult, types.ProviderError> = try {
+                    Result.Ok(handle.send(params.clone(), recover_context, busy, emit)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                handle.release()
+                match outcome {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+            }
+            .None => fail types.ProviderError.other("opencode provider unavailable"),
+        },
+        .Acp => match e.providers.acp {
+            .Some(ap) => {
+                let handle = provider_acp.AcpProvider.share(ap)
+                let res: Result<types.SendResult, types.ProviderError> = try {
+                    Result.Ok(handle.send(params.clone(), recover_context, busy, emit)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                acp_release(move handle)
+                match res {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+            }
+            .None => fail types.ProviderError.other("acp provider unavailable"),
+        },
+        .Claude => match e.providers.claude {
+            .Some(cl) => {
+                let handle = provider_acp.AcpProvider.share(cl)
+                let res: Result<types.SendResult, types.ProviderError> = try {
+                    Result.Ok(handle.send(params.clone(), recover_context, busy, emit)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                acp_release(move handle)
+                match res {
+                    .Ok(r) => r,
+                    .Err(err) => fail err,
+                }
+            }
+            .None => fail types.ProviderError.other("claude provider unavailable"),
+        },
+        .Codex => {
+            let cx0 = match e.providers.codex {
+                .Some(p) => p.clone(),
+                .None => fail types.ProviderError.other("codex provider unavailable"),
+            }
+            let cx = cx0.clone()
+            try {
+                cx.send(params.clone(), recover_context, busy, emit)?
+            } catch {
+                err => fail err,
+            }
+        }
+    }
+}
+
+priv fn turn_send(
+    e: Engine,
+    kind: types.ProviderKind,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { types.ProviderError } {
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    if mock {
+        mock_send(e, kind, params, recover_context, emit)?
+    } else {
+        provider_send_real(e, kind, params, recover_context, busy, emit)?
+    }
+}
+
+priv fn turn_persist_output(
+    e: Engine,
+    thread_id: str,
+    kind: types.ProviderKind,
+    model: str,
+    last_seq_in: i64,
+    final_text: str,
+    summaries: Vec<str>,
+) needs { std.sys.Clock, std.sys.Random, sql.Db } {
+    let s = Engine.store_handle(e)
+    let last_seq = last_seq_in
+    if !final_text.trim().is_empty() {
+        let appended = s.append_message(store.AppendMessageParams {
+            thread_id: thread_id.clone(),
+            role: types.MessageRole.Assistant,
+            provider: .Some(kind),
+            model: model.clone(),
+            content: final_text.clone(),
+            ..store.AppendMessageParams {}
+        }) ?? types.Message {}
+        if appended.id.is_empty() {
+            return
+        }
+        last_seq = appended.seq
+    }
+    for summary in summaries {
+        if summary.trim().is_empty() {
+            continue
+        }
+        let appended = s.append_message(store.AppendMessageParams {
+            thread_id: thread_id.clone(),
+            role: types.MessageRole.ToolSummary,
+            provider: .Some(kind),
+            model: model.clone(),
+            content: summary.clone(),
+            ..store.AppendMessageParams {}
+        }) ?? types.Message {}
+        if appended.id.is_empty() {
+            continue
+        }
+        last_seq = appended.seq
+    }
+    if last_seq > 0 {
+        let _ = s.set_synced_seq(thread_id.clone(), kind, last_seq) ?? ()
+    }
+}
+
+priv fn turn_finish_terminal(
+    e: Engine,
+    thread_id: str,
+    turn_id: str,
+    event_in: types.StreamEvent,
+    release_slot: bool,
+) -> bool needs { std.sys.Clock } {
+    let published_ok = Shared.with_mutex(e.state, { mut st => {
+        if st.deleted.contains_str(thread_id) {
+            return false
+        }
+        let turn_opt = st.turns.remove(thread_id.clone())
+        let turn = match move turn_opt {
+            .Some(t) => t,
+            .None => return false,
+        }
+        if turn.turn_id != turn_id {
+            st.turns.insert(thread_id.clone(), turn)
+            return false
+        }
+        if turn.terminal_sent {
+            if !release_slot {
+                st.turns.insert(thread_id.clone(), turn)
+            }
+            return false
+        }
+        let mut_turn = turn.clone()
+        mut_turn.terminal_sent = true
+        let ev = event_in.clone()
+        ev.turn_id = turn_id.clone()
+        ev.thread_id = thread_id.clone()
+        let published = ev_hub_publish_locked(mut st, thread_id.clone(), ev)
+        mut_turn.seq = published.seq
+        if !release_slot {
+            st.turns.insert(thread_id.clone(), mut_turn)
+        }
+        true
+    } })
+    published_ok
+}
+
+priv fn turn_release_slot(e: Engine, thread_id: str, turn_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                if turn.turn_id == turn_id {
+                    let _ = st.turns.remove(thread_id.clone())
+                }
+            }
+            .None => ()
+        }
+    } })
+}
+
+pub fn Engine.cancel_turn(e: Engine, thread_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    try {
+        let _ = s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    turn_cancel_question(e, thread_id.clone())
+    delegation_suppress_wakes(e, thread_id.clone())
+    delegation_cancel_tree(e, thread_id.clone())
+    let turn_info: Option<ActiveTurn> = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                let mut_turn = turn.clone()
+                mut_turn.cancelled = true
+                st.turns.insert(thread_id.clone(), move mut_turn)
+                .Some(turn.clone())
+            }
+            .None => .None,
+        }
+    } })
+    let turn = match turn_info {
+        .Some(t) => t,
+        .None => return,
+    }
+    if !turn.started {
+        // Pending job: remove it and settle the reserved slot immediately.
+        let removed_job = Shared.with_mutex(e.state, { mut st => {
+            let kept: Vec<EngineJob> = []
+            let removed = false
+            for job in st.jobs {
+                match job {
+                    .RunTurn { thread_id: tid, turn_id } => {
+                        if tid == thread_id && turn_id == turn.turn_id {
+                            removed = true
+                            continue
+                        }
+                        kept.push(job.clone())
+                    }
+                    .WatchMirror { thread_id: tid, turn_id, session_id, card_id, parent_id, title } => {
+                        if tid == thread_id && turn_id == turn.turn_id {
+                            removed = true
+                            continue
+                        }
+                        kept.push(job.clone())
+                    }
+                }
+            }
+            st.jobs = kept
+            removed
+        } })
+        if removed_job {
+            let ev = types.StreamEvent {
+                r#type: types.EventType.Done,
+                thread_id: thread_id.clone(),
+                status: "cancelled",
+                ..types.StreamEvent {}
+            }
+            let _ = turn_finish_terminal(e, thread_id.clone(), turn.turn_id.clone(), ev, true)
+            engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_IDLE)
+            queue_dispatch_after_turn(e, thread_id.clone(), false)
+            return
+        }
+    }
+    turn_cancel_provider_for(e, thread_id.clone(), turn.provider, turn.turn_id.clone())
+    if turn.started {
+        let deadline = now_ms() + Shared.with_mutex(e.state, { mut st => st.cancel_wait_ms })
+        let poll_ms = Shared.with_mutex(e.state, { mut st => st.wait_poll_ms })
+        loop {
+            if !Engine.turn_active(e, thread_id) {
+                return
+            }
+            if now_ms() >= deadline {
+                break
+            }
+            if poll_ms > 0 {
+                let _ = std.tasks.sleep(std.time.millis(poll_ms)) ?? ()
+            } else {
+                break
+            }
+        }
+        if Engine.turn_active(e, thread_id.clone()) {
+            let ev = types.StreamEvent {
+                r#type: types.EventType.Done,
+                thread_id: thread_id.clone(),
+                status: "cancelled",
+                ..types.StreamEvent {}
+            }
+            let _ = turn_finish_terminal(e, thread_id.clone(), turn.turn_id.clone(), ev, false)
+        }
+    }
+}
+
+priv fn engine_set_thread_status(s: store.Store, thread_id: str, status: str) -> () needs { std.sys.Clock, sql.Db } {
+    let _ = s.set_thread_status(thread_id.clone(), status.clone()) ?? ()
+}
+
+priv fn turn_build_recovery(e: Engine, thread_id: str, up_to: i64, budget: i64) -> Option<str> needs { sql.Db } {
+    turn_recovery_context(e, thread_id, up_to, budget)
+}
+
+pub fn Engine.emit_turn_event(
+    e: Engine,
+    thread_id: str,
+    turn_id: str,
+    provider_kind: types.ProviderKind,
+    model: str,
+    event_in: types.StreamEvent,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let event = event_in.clone()
+    event.thread_id = thread_id.clone()
+    if event.r#type == types.EventType.ChildSession {
+        let s = Engine.store_handle(e)
+        let parent = s.get_thread(thread_id.clone()) ?? types.Thread {}
+        if !parent.id.is_empty() {
+            delegation_start_mirrored_child(e, parent.clone(), event.clone())
+        }
+        return
+    }
+    if event.r#type == types.EventType.SubagentUpdate && event.native {
+        let s = Engine.store_handle(e)
+        let parent = s.get_thread(thread_id.clone()) ?? types.Thread {}
+        if parent.id.is_empty() {
+            return
+        }
+        let mirror = delegation_mirror_native(e, parent.clone(), provider_kind, event.clone())
+        if !mirror.child_id.is_empty() {
+            event.child_thread_id = mirror.child_id.clone()
+            event.native = false
+            event.started_at = mirror.started_at
+            event.finished_at = mirror.finished_at
+        }
+    }
+    match event.r#type {
+        .UsageUpdate => match event.usage {
+            .Some(u) => Engine.track_usage(e, thread_id.clone(), provider_kind, model.clone(), u.clone()),
+            .None => ()
+        },
+        .Question => match event.question {
+            .Some(pq) => turn_register_provider_question(e, thread_id.clone(), provider_kind, pq.clone()),
+            .None => ()
+        },
+        .QuestionResolved => turn_resolve_provider_question(e, thread_id.clone(), event.tool_id.clone()),
+        _ => ()
+    }
+    let _ = Engine.publish_turn_event(e, thread_id.clone(), turn_id.clone(), event.clone())
+}
+
+pub fn turn_wait_state(e: Engine) -> () {
+    let _ = e
+}
+
+pub fn emit_live_event(
+    e: Engine,
+    thread_id: str,
+    turn_id: str,
+    provider_kind: types.ProviderKind,
+    model: str,
+    event_in: types.StreamEvent,
+) needs { std.sys.Clock } {
+    let event = event_in.clone()
+    event.thread_id = thread_id.clone()
+    Shared.with_mutex(e.state, { mut st => {
+        if st.closed || st.deleted.contains_str(thread_id.clone()) {
+            return
+        }
+        let ev_type = event.r#type
+        if ev_type == types.EventType.Done || ev_type == types.EventType.Error {
+            return
+        }
+        if ev_type == types.EventType.ChildSession {
+            st.pending_child_events.push((thread_id.clone(), event.clone()))
+            return
+        }
+        if ev_type == types.EventType.SubagentUpdate && event.native {
+            st.pending_native_events.push((thread_id.clone(), provider_kind, model.clone(), event.clone()))
+            return
+        }
+        if ev_type == types.EventType.UsageUpdate {
+            match event.usage {
+                .Some(u) => st.pending_usage_events.push((thread_id.clone(), provider_kind, model.clone(), u.clone())),
+                .None => ()
+            }
+        }
+        if ev_type == types.EventType.Question {
+            match event.question {
+                .Some(pq_in) => {
+                    let pq = pq_in.clone()
+                    let mut_pq = pq.clone()
+                    mut_pq.thread_id = thread_id.clone()
+                    let old_id = match st.questions.get_cloned_str(thread_id.clone()) {
+                        .Some(old) => old.question.id.clone(),
+                        .None => "",
+                    }
+                    st.questions.insert(thread_id.clone(), QuestionState {
+                        question: mut_pq,
+                        resolved: false,
+                        cancelled: false,
+                        reply: types.QuestionReply {},
+                        provider_backed: true,
+                        provider_kind,
+                        waiters: 1i64,
+                    })
+                    if !old_id.is_empty() && old_id != pq.id {
+                        let old_ev = types.StreamEvent {
+                            r#type: types.EventType.QuestionResolved,
+                            thread_id: thread_id.clone(),
+                            tool_id: old_id.clone(),
+                            ..types.StreamEvent {}
+                        }
+                        let _ = ev_hub_publish_locked(mut st, thread_id.clone(), old_ev)
+                    }
+                }
+                .None => ()
+            }
+        }
+        if ev_type == types.EventType.QuestionResolved {
+            match st.questions.get_cloned_str(thread_id.clone()) {
+                .Some(q) => {
+                    if q.question.id == event.tool_id {
+                        let _ = st.questions.remove(thread_id.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        let mut_ev = event.clone()
+        mut_ev.thread_id = thread_id.clone()
+        let turn_opt = st.turns.remove(thread_id.clone())
+        match move turn_opt {
+            .Some(turn) => {
+                if turn.turn_id == turn_id {
+                    let pair = ev_observe(move turn, mut_ev.clone())
+                    let updated = pair.0
+                    let observed = pair.1
+                    let published = ev_hub_publish_locked(mut st, thread_id.clone(), observed.clone())
+                    updated.seq = published.seq
+                    st.turns.insert(thread_id.clone(), updated.clone())
+                } else {
+                    st.turns.insert(thread_id.clone(), turn.clone())
+                    let _ = ev_hub_publish_locked(mut st, thread_id.clone(), mut_ev.clone())
+                }
+            }
+            .None => {
+                let _ = ev_hub_publish_locked(mut st, thread_id.clone(), mut_ev.clone())
+            }
+        }
+    } })
+}
+
+pub fn turn_drain_side_effects(
+    e: Engine,
+    thread_id: str,
+    turn_id: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let attempt: u64 = 0
+    while attempt < 64 {
+        let child_events: Vec<types.StreamEvent> = Shared.with_mutex(e.state, { mut st => {
+            let out: Vec<types.StreamEvent> = []
+            let rest: Vec<(str, types.StreamEvent)> = []
+            for pair in st.pending_child_events.clone() {
+                if pair.0 == thread_id {
+                    out.push(pair.1.clone())
+                } else {
+                    rest.push(pair.clone())
+                }
+            }
+            st.pending_child_events = rest
+            out
+        } })
+        if child_events.len() > 0 {
+            match (try { s.get_thread(thread_id)? }) {
+                .Ok(parent) => {
+                    for ev in child_events {
+                        delegation_start_mirrored_child(e, parent, ev)
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+        let native_events: Vec<(types.ProviderKind, str, types.StreamEvent)> = Shared.with_mutex(e.state, { mut st => {
+            let out: Vec<(types.ProviderKind, str, types.StreamEvent)> = []
+            let rest: Vec<(str, types.ProviderKind, str, types.StreamEvent)> = []
+            for item in st.pending_native_events.clone() {
+                if item.0 == thread_id {
+                    out.push((item.1, item.2.clone(), item.3.clone()))
+                } else {
+                    rest.push(item.clone())
+                }
+            }
+            st.pending_native_events = rest
+            out
+        } })
+        if native_events.len() > 0 {
+            match (try { s.get_thread(thread_id)? }) {
+                .Ok(parent) => {
+                    for item in native_events {
+                        let mirror = delegation_mirror_native(e, parent, item.0, item.2)
+                        let mut_ev = item.2.clone()
+                        if !mirror.child_id.is_empty() {
+                            mut_ev.child_thread_id = mirror.child_id.clone()
+                            mut_ev.native = false
+                            mut_ev.started_at = mirror.started_at
+                            mut_ev.finished_at = mirror.finished_at
+                        }
+                        mut_ev.thread_id = thread_id.clone()
+                        let _ = Engine.publish_turn_event(e, thread_id, turn_id, mut_ev)
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+        let usage_events: Vec<(types.ProviderKind, str, types.UsageInfo)> = Shared.with_mutex(e.state, { mut st => {
+            let out: Vec<(types.ProviderKind, str, types.UsageInfo)> = []
+            let rest: Vec<(str, types.ProviderKind, str, types.UsageInfo)> = []
+            for item in st.pending_usage_events.clone() {
+                if item.0 == thread_id {
+                    out.push((item.1, item.2.clone(), item.3.clone()))
+                } else {
+                    rest.push(item.clone())
+                }
+            }
+            st.pending_usage_events = rest
+            out
+        } })
+        for item in usage_events {
+            Engine.track_usage(e, thread_id, item.0, item.1, item.2)
+        }
+        if child_events.len() == 0 && native_events.len() == 0 && usage_events.len() == 0 {
+            break
+        }
+    }
+}
+
+priv fn turn_run_mirror_job(e: Engine, thread_id: str, turn_id: str, session_id: str, card_id: str, parent_id: str, title: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let thread = s.get_thread(thread_id.clone()) ?? types.Thread {}
+    if thread.id.is_empty() {
+        return
+    }
+    engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_RUNNING)
+    Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(t) => {
+                let mut_t = t.clone()
+                if mut_t.turn_id == turn_id {
+                    mut_t.started = true
+                    st.turns.insert(thread_id.clone(), move mut_t)
+                }
+            }
+            .None => ()
+        }
+    } })
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    let outcome: Result<types.SendResult, types.ProviderError> = if mock {
+        let params = types.SendParams { thread_id: thread_id.clone(), session_id: session_id.clone(), cwd: thread.cwd.clone(), model: thread.active_model.clone(), prompt: "", mcp_url: "", attachments: [] }
+        try {
+            Result.Ok(mock_watch_session(e, params, { |ev: types.StreamEvent| { emit_live_event(e, thread_id.clone(), turn_id.clone(), types.ProviderKind.Opencode, thread.active_model.clone(), ev.clone()) } })?)
+        } catch {
+            err => Result.Err(err)
+        }
+    } else {
+        match e.providers.opencode {
+            .Some(op) => {
+                let handle = provider_opencode.OpenCodeProvider.share(op)
+                let res: Result<types.SendResult, types.ProviderError> = try {
+                    Result.Ok(handle.watch_session(session_id.clone(), thread_id.clone(), thread.active_model.clone(), { |ev: types.StreamEvent| { emit_live_event(e, thread_id.clone(), turn_id.clone(), types.ProviderKind.Opencode, thread.active_model.clone(), ev.clone()) } })?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                handle.release()
+                res
+            }
+            .None => Result.Err(types.ProviderError.other("opencode provider unavailable")),
+        }
+    }
+    turn_drain_side_effects(e, thread_id.clone(), turn_id.clone())
+    let started_at = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(t) => t.started_at,
+            .None => thread.created_at,
+        }
+    } })
+    let finished_at = now_ms()
+    let mut_final_text = ""
+    let mut_summaries: Vec<str> = []
+    let mut_status = "done"
+    let mut_thread_status = store.STATUS_IDLE.clone()
+    let mut_err = ""
+    let mut_clean = true
+    match outcome {
+        .Ok(res) => {
+            mut_final_text = res.final_text.clone()
+            mut_summaries = res.tool_summaries.clone()
+        }
+        .Err(err) => {
+            mut_err = err.message.clone()
+            mut_clean = false
+            if err.kind == types.ProviderErrorKind.Cancelled {
+                mut_status = "cancelled"
+            } else {
+                mut_status = "error"
+                mut_thread_status = store.STATUS_ERROR.clone()
+            }
+        }
+    }
+    turn_persist_output(e, thread_id.clone(), types.ProviderKind.Opencode, thread.active_model.clone(), 0i64, mut_final_text.clone(), mut_summaries.clone())
+    engine_set_thread_status(s.clone(), thread_id.clone(), mut_thread_status.clone())
+    let summary = if mut_status == "error" { mut_err.clone() } else { truncate_text(mut_final_text.clone(), SUBAGENT_LIMIT) }
+    delegation_update_child_card(e, card_id, parent_id, session_id, thread_id.clone(), title, mut_status.clone(), summary, started_at, finished_at)
+    let terminal = if mut_status == "error" {
+        types.StreamEvent {
+            r#type: types.EventType.Error,
+            thread_id: thread_id.clone(),
+            error: mut_err.clone(),
+            ..types.StreamEvent {}
+        }
+    } else {
+        types.StreamEvent {
+            r#type: types.EventType.Done,
+            thread_id: thread_id.clone(),
+            status: mut_status.clone(),
+            ..types.StreamEvent {}
+        }
+    }
+    let _ = turn_finish_terminal(e, thread_id.clone(), turn_id.clone(), terminal, false)
+    turn_release_slot(e, thread_id.clone(), turn_id.clone())
+    queue_dispatch_after_turn(e, thread_id.clone(), mut_clean)
+}
+
+priv fn turn_run_job(e: Engine, thread_id: str, turn_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let turn_opt: Option<ActiveTurn> = Shared.with_mutex(e.state, { mut st => {
+        let opt = st.turns.get_cloned_str(thread_id.clone())
+        match opt {
+            .Some(turn) => {
+                if turn.turn_id != turn_id {
+                    return .None
+                }
+                let mut_t = turn.clone()
+                mut_t.started = true
+                st.turns.insert(thread_id.clone(), move mut_t)
+                .Some(turn.clone())
+            }
+            .None => .None,
+        }
+    } })
+    let turn = match turn_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    let thread = s.get_thread(thread_id.clone()) ?? types.Thread {}
+    if thread.id.is_empty() {
+        turn_abort_reserved(e, thread_id.clone(), turn_id.clone())
+        return
+    }
+    engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_RUNNING)
+    let kind = turn.kind
+    let provider_kind = turn.provider
+    let model = turn.model.clone()
+    let user_seq = turn.user_seq
+    let recovery_budget = turn.recovery_budget
+    let saved = s.get_provider_session(thread_id.clone(), provider_kind) ?? ("", 0i64)
+    let saved_session = saved.0
+    let synced_seq = saved.1
+    let params = types.SendParams {
+        thread_id: thread_id.clone(),
+        session_id: saved_session.clone(),
+        cwd: thread.cwd.clone(),
+        model: model.clone(),
+        prompt: turn.prompt.clone(),
+        mcp_url: turn_mcp_url(e, thread_id.clone(), provider_kind),
+        attachments: turn.images.clone(),
+    }
+    let up_to = synced_seq
+    let budget = recovery_budget
+    let recovered_prefix = turn_build_recovery(e, thread_id.clone(), up_to, budget)
+    let mut_active = ActiveCheckpoint {}
+    if !Engine.turn_active(e, thread_id.clone()) {
+        turn_release_slot(e, thread_id.clone(), turn_id.clone())
+        return
+    }
+    if kind == TurnKind.Mirrored {
+        let session_id = turn.child_session_id.clone()
+        let card_id = turn.card_id.clone()
+        let parent_id = turn.parent_id.clone()
+        let title = turn.title.clone()
+        turn_run_mirror_job(e, thread_id.clone(), turn_id.clone(), session_id, card_id, parent_id, title)
+        return
+    }
+    let checkpoint_res: Result<ActiveCheckpoint, EngineError> = try {
+        Result.Ok(Engine.checkpoint_begin(e, thread_id.clone(), thread.cwd.clone(), user_seq)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let mut_ck_ok = true
+    match checkpoint_res {
+        .Ok(ck) => mut_active = ck,
+        .Err(err) => mut_ck_ok = false,
+    }
+    let mut_outcome: Result<types.SendResult, types.ProviderError> = if !mut_ck_ok {
+        Result.Err(types.ProviderError.other("checkpoint error"))
+    } else {
+        try {
+            Result.Ok(turn_send(
+                e,
+                provider_kind,
+                params.clone(),
+                { => recovered_prefix.clone() },
+                { => Engine.mcp_busy(e, thread_id.clone()) },
+                { |ev: types.StreamEvent| { emit_live_event(e, thread_id.clone(), turn_id.clone(), provider_kind, model.clone(), ev.clone()) } },
+            )?)
+        } catch {
+            err => Result.Err(err)
+        }
+    }
+    turn_drain_side_effects(e, thread_id.clone(), turn_id.clone())
+    Engine.checkpoint_finish(e, mut_active)
+    let cancelled_now = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(t) => t.cancelled,
+            .None => true,
+        }
+    } })
+    let mut_clean = false
+    let mut_final_text = ""
+    let mut_summaries: Vec<str> = []
+    let mut_session = ""
+    let mut_terminal_event = types.StreamEvent {}
+    match mut_outcome {
+        .Ok(res) => {
+            mut_session = res.session_id.clone()
+            mut_final_text = res.final_text.clone()
+            mut_summaries = res.tool_summaries.clone()
+            if !mut_session.is_empty() {
+                let _ = s.set_provider_session(thread_id.clone(), provider_kind, mut_session.clone()) ?? ()
+            }
+            if cancelled_now {
+                engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_IDLE)
+                mut_terminal_event = types.StreamEvent {
+                    r#type: types.EventType.Done,
+                    thread_id: thread_id.clone(),
+                    status: "cancelled",
+                    ..types.StreamEvent {}
+                }
+            } else {
+                turn_persist_output(e, thread_id.clone(), provider_kind, model.clone(), user_seq, mut_final_text.clone(), mut_summaries.clone())
+                engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_IDLE)
+                mut_clean = true
+                mut_terminal_event = types.StreamEvent {
+                    r#type: types.EventType.Done,
+                    thread_id: thread_id.clone(),
+                    status: "done",
+                    ..types.StreamEvent {}
+                }
+            }
+        }
+        .Err(err) => {
+            if cancelled_now || err.kind == types.ProviderErrorKind.Cancelled {
+                engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_IDLE)
+                mut_terminal_event = types.StreamEvent {
+                    r#type: types.EventType.Done,
+                    thread_id: thread_id.clone(),
+                    status: "cancelled",
+                    ..types.StreamEvent {}
+                }
+            } else {
+                engine_set_thread_status(s.clone(), thread_id.clone(), store.STATUS_ERROR)
+                mut_terminal_event = types.StreamEvent {
+                    r#type: types.EventType.Error,
+                    thread_id: thread_id.clone(),
+                    error: err.message.clone(),
+                    ..types.StreamEvent {}
+                }
+            }
+        }
+    }
+    if kind == TurnKind.Delegated {
+        let task_id = turn.task_id.clone()
+        let task_status = if mut_clean {
+            "done"
+        } else if cancelled_now {
+            "cancelled"
+        } else {
+            "error"
+        }
+        let task_summary = if task_status == "done" { truncate_text(mut_final_text.clone(), SUMMARY_LIMIT) } else if task_status == "cancelled" { "cancelled" } else { mut_terminal_event.error.clone() }
+        let task_error = if task_status == "error" { mut_terminal_event.error.clone() } else if task_status == "cancelled" { "cancelled" } else { "" }
+        let finished = delegation_task_finish(e, task_id.clone(), task_status.clone(), task_summary.clone(), task_error.clone())
+        if finished {
+            delegation_update_subagent_card(e, task_id.clone(), task_status.clone(), task_summary.clone())
+            delegation_publish_subagent(e, task_id.clone(), task_status.clone(), task_summary.clone())
+        }
+    }
+    delegation_finish_native_mirrors(e, thread_id.clone())
+    let _ = turn_finish_terminal(e, thread_id.clone(), turn_id.clone(), mut_terminal_event, false)
+    turn_release_slot(e, thread_id.clone(), turn_id.clone())
+    queue_dispatch_after_turn(e, thread_id.clone(), mut_clean && !cancelled_now)
+    if kind == TurnKind.Delegated {
+        let task_id = turn.task_id.clone()
+        delegation_deliver_wakes(e, thread_id.clone())
+        if !task_id.is_empty() {
+            delegation_maybe_wake(e, task_id)
+        }
+    } else {
+        delegation_deliver_wakes(e, thread_id.clone())
+    }
+}
+
+pub fn Engine.run_next_job(e: Engine) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let job_opt: Option<EngineJob> = Shared.with_mutex(e.state, { mut st => {
+        if st.jobs.len() == 0 {
+            return .None
+        }
+        let first = st.jobs[0].clone()
+        let rest: Vec<EngineJob> = []
+        for i in 1..st.jobs.len() {
+            rest.push(st.jobs[i].clone())
+        }
+        st.jobs = rest
+        .Some(first)
+    } })
+    match job_opt {
+        .Some(job) => {
+            match job {
+                .RunTurn { thread_id, turn_id } => turn_run_job(e, thread_id, turn_id)
+                .WatchMirror { thread_id, turn_id, session_id, card_id, parent_id, title } => turn_run_mirror_job(e, thread_id, turn_id, session_id, card_id, parent_id, title)
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn Engine.pump(e: Engine) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let count: u64 = 0
+    while count < 10_000 {
+        if Engine.is_closed(e) {
+            break
+        }
+        let ran = Engine.run_next_job(e)
+        if !ran {
+            break
+        }
+        count += 1
+    }
+    count
+}
+
+pub fn Engine.run_worker(e: Engine) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    loop {
+        if Engine.is_closed(e) {
+            let pending = Shared.with_mutex(e.state, { mut st => st.jobs.len() > 0 })
+            if !pending {
+                break
+            }
+        }
+        if Engine.run_next_job(e) {
+            continue
+        }
+        Engine.tick(e)
+        let poll_ms = Shared.with_mutex(e.state, { mut st => st.wait_poll_ms })
+        if poll_ms <= 0 {
+            break
+        }
+        let _ = std.tasks.sleep(std.time.millis(poll_ms)) ?? ()
+    }
+}
+
+pub fn Engine.tick(e: Engine) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    match e.providers.acp {
+        .Some(ap) => {
+            let handle = provider_acp.AcpProvider.share(ap)
+            let s = Engine.store_handle(e)
+            let report = handle.tick({ ids => {
+                let _ = s.clear_provider_session_ids(types.ProviderKind.Acp, ids.clone()) ?? ()
+            } })
+            acp_release(move handle)
+            let _ = report
+        }
+        .None => ()
+    }
+    match e.providers.claude {
+        .Some(cl) => {
+            let handle = provider_acp.AcpProvider.share(cl)
+            let s = Engine.store_handle(e)
+            let report = handle.tick({ ids => {
+                let _ = s.clear_provider_session_ids(types.ProviderKind.Claude, ids.clone()) ?? ()
+            } })
+            acp_release(move handle)
+            let _ = report
+        }
+        .None => ()
+    }
+    Engine.prune_at(e, now_ms())
+}
+
+pub fn Engine.prune_at(e: Engine, now: i64) {
+    Shared.with_mutex(e.state, { mut st => {
+        let active_keys: Vec<str> = []
+        for k in st.turns.keys_view() {
+            active_keys.push(k.clone())
+        }
+        let hub_keys: Vec<str> = []
+        for k in st.hubs.keys_view() {
+            hub_keys.push(k.clone())
+        }
+        for key in hub_keys {
+            if st.turns.contains_str(key.clone()) {
+                continue
+            }
+            match st.hubs.get_cloned_str(key.clone()) {
+                .Some(hub) => {
+                    if now - hub.last_activity_ms > HUB_IDLE_TTL_MS {
+                        let _ = st.hubs.remove(key.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        let task_keys: Vec<str> = []
+        for k in st.tasks.keys_view() {
+            task_keys.push(k.clone())
+        }
+        let finished: Vec<(i64, str)> = []
+        for key in task_keys {
+            match st.tasks.get_cloned_str(key.clone()) {
+                .Some(task) => {
+                    if task.status != "running" {
+                        if task.finished_at > 0 && now - task.finished_at > TASK_RETAIN_TTL_MS {
+                            let _ = st.tasks.remove(key.clone())
+                        } else {
+                            finished.push((task.created_at, key.clone()))
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        if st.tasks.len() > MAX_RETAINED_TASKS {
+            let sorted: Vec<(i64, str)> = []
+            for item in finished.clone() {
+                let pos = sorted.len()
+                let found = false
+                for i in 0..sorted.len() {
+                    if item.0 < sorted[i].0 && !found {
+                        pos = i
+                        found = true
+                    }
+                }
+                let next: Vec<(i64, str)> = []
+                if pos >= sorted.len() {
+                    for i in 0..sorted.len() {
+                        next.push(sorted[i].clone())
+                    }
+                    next.push(item.clone())
+                } else {
+                    for i in 0..sorted.len() {
+                        if i == pos {
+                            next.push(item.clone())
+                        }
+                        next.push(sorted[i].clone())
+                    }
+                }
+                sorted = next
+            }
+            for item in sorted {
+                if st.tasks.len() <= MAX_RETAINED_TASKS {
+                    break
+                }
+                let _ = st.tasks.remove(item.1.clone())
+            }
+        }
+        let usage_keys: Vec<str> = []
+        for k in st.usage.keys_view() {
+            usage_keys.push(k.clone())
+        }
+        for key in usage_keys {
+            match st.usage.get_cloned_str(key.clone()) {
+                .Some(rec) => {
+                    if now - rec.updated_at > USAGE_IDLE_TTL_MS {
+                        let _ = st.usage.remove(key.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        if st.jobs.len() == 0 && active_keys.len() == 0 {
+            let deleted_keys: Vec<str> = []
+            for k in st.deleted.keys_view() {
+                deleted_keys.push(k.clone())
+            }
+            for k in deleted_keys {
+                let _ = st.deleted.remove(k.clone())
+            }
+        }
+        st.last_prune_ms = now
+    } })
+}
+
+pub fn Engine.cancel_turns_for_deleted(e: Engine, ids: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let now = now_ms()
+    let turn_infos: Vec<(str, str, types.ProviderKind)> = Shared.with_mutex(e.state, { mut st => {
+        let out: Vec<(str, str, types.ProviderKind)> = []
+        let orphan: Vec<str> = []
+        for id in ids.clone() {
+            st.deleted.insert(id.clone(), now)
+            match st.turns.remove(id.clone()) {
+                .Some(turn) => out.push((id.clone(), turn.turn_id.clone(), turn.provider)),
+                .None => ()
+            }
+            let _ = st.hubs.remove(id.clone())
+            let _ = st.usage.remove(id.clone())
+            let _ = st.queues.remove(id.clone())
+            let _ = st.questions.remove(id.clone())
+            let _ = st.wakes.remove(id.clone())
+            let _ = st.worktree_repo_misses.remove(id.clone())
+            // Remove tasks that belong to the deleted tree.
+            let task_keys: Vec<str> = []
+            for k in st.tasks.keys_view() {
+                task_keys.push(k.clone())
+            }
+            for k in task_keys {
+                match st.tasks.get_cloned_str(k.clone()) {
+                    .Some(t) => {
+                        let parent_gone = contains_str(ids.clone(), t.parent_id.clone())
+                        let child_gone = contains_str(ids.clone(), t.child_thread_id.clone())
+                        if parent_gone || child_gone {
+                            if !t.child_thread_id.is_empty() && !contains_str(ids.clone(), t.child_thread_id.clone()) {
+                                orphan.push(t.child_thread_id.clone())
+                            }
+                            let _ = st.tasks.remove(k.clone())
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            let mirror_keys: Vec<str> = []
+            for k in st.mirrors.keys_view() {
+                mirror_keys.push(k.clone())
+            }
+            for k in mirror_keys {
+                match st.mirrors.get_cloned_str(k.clone()) {
+                    .Some(m) => {
+                        if contains_str(ids.clone(), m.thread_id.clone()) || contains_str(ids.clone(), m.parent_id.clone()) {
+                            let _ = st.mirrors.remove(k.clone())
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        let kept_jobs: Vec<EngineJob> = []
+        for job in st.jobs.clone() {
+            match job {
+                .RunTurn { thread_id } => {
+                    if !contains_str(ids.view_of(), thread_id.clone()) {
+                        kept_jobs.push(job.clone())
+                    }
+                }
+                .WatchMirror { thread_id, .. } => {
+                    if !contains_str(ids.view_of(), thread_id.clone()) {
+                        kept_jobs.push(job.clone())
+                    }
+                }
+            }
+        }
+        st.jobs = kept_jobs
+        for oid in orphan {
+            let _ = s.delete_thread_tree(oid) ?? []
+        }
+        out
+    } })
+    for info in turn_infos {
+        turn_cancel_provider_for(e, info.0.clone(), info.2, info.1.clone())
+    }
+}
+
+priv fn turn_abort_reserved(e: Engine, thread_id: str, turn_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                if turn.turn_id == turn_id {
+                    let _ = st.turns.remove(thread_id.clone())
+                }
+            }
+            .None => ()
+        }
+        let kept: Vec<EngineJob> = []
+        for job in st.jobs {
+            match job {
+                .RunTurn { thread_id: tid, turn_id: tid_turn } => {
+                    if tid == thread_id && tid_turn == turn_id {
+                        continue
+                    }
+                    kept.push(job.clone())
+                }
+                .WatchMirror { thread_id: tid, turn_id: tid_turn, session_id, card_id, parent_id, title } => {
+                    if tid == thread_id && tid_turn == turn_id {
+                        continue
+                    }
+                    kept.push(job.clone())
+                }
+            }
+        }
+        st.jobs = kept
+    } })
+}
+
+pub fn routing_note(content: str, mentions: Vec<types.ModelMention>) -> str needs { std.sys.Random } {
+    if mentions.len() == 0 {
+        return ""
+    }
+    let present: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    for token in content.split_whitespace() {
+        if token.starts_with("@") {
+            let mut_trimmed = token.clone()
+            while !mut_trimmed.is_empty() {
+                let last = mut_trimmed.byte(mut_trimmed.len() - 1)
+                if last == ',' || last == '.' || last == '!' || last == '?' || last == ':' || last == ';' || last == ')' || last == ']' || last == '}' {
+                    mut_trimmed = mut_trimmed[0..mut_trimmed.len() - 1].clone()
+                } else {
+                    break
+                }
+            }
+            if !mut_trimmed.is_empty() {
+                present.insert(mut_trimmed.clone(), true)
+            }
+        }
+    }
+    let refs: Vec<str> = []
+    for m in mentions {
+        if !present.contains_str(m.token.clone()) || !m.token.starts_with("@") || m.model.is_empty() {
+            continue
+        }
+        let _ = present.remove(m.token.clone())
+        let ref = "${m.token} -> provider=\"${m.provider.wire()}\", model=\"${m.model}\""
+        refs.push(ref)
+    }
+    if refs.len() == 0 {
+        return ""
+    }
+    let out = "\n\n[Model references: "
+    let first = true
+    for r in refs {
+        if !first {
+            out.push("; ")
+        }
+        out.push(r)
+        first = false
+    }
+    out.push("]")
+    out
+}
+
+pub fn Engine.launch_prompt_new(
+    e: Engine,
+    thread: types.Thread,
+    provider: types.ProviderKind,
+    model: str,
+    content: str,
+    attachments: Vec<store.StoredAttachment>,
+    queue_id: str,
+    mentions: Vec<types.ModelMention>,
+    snapshot_edit: bool,
+) -> (types.Message, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let turn_id = turn_reserve_slot(e, thread.id.clone(), provider, model.clone(), false, TurnKind.Normal)?
+    match (try {
+        Engine.launch_reserved_prompt(e, turn_id.clone(), thread.clone(), provider, model.clone(), content.clone(), attachments.clone(), queue_id.clone(), mentions.clone(), snapshot_edit)?
+    }) {
+        .Ok(v) => v,
+        .Err(err) => {
+            turn_abort_reserved(e, thread.id.clone(), turn_id.clone())
+            fail err
+        }
+    }
+}
+
+pub fn Engine.launch_reserved_prompt(
+    e: Engine,
+    turn_id: str,
+    thread: types.Thread,
+    provider: types.ProviderKind,
+    model: str,
+    content: str,
+    attachments: Vec<store.StoredAttachment>,
+    queue_id: str,
+    mentions: Vec<types.ModelMention>,
+    snapshot_edit: bool,
+) -> (types.Message, str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread_id = thread.id.clone()
+    let mut_thread = thread.clone()
+    let updates = store.UpdateThreadParams {}
+    let mut_new_title = ""
+    let mut_provider_changed = false
+    if is_placeholder_title(thread.title.clone()) {
+        let derived = derive_title(content.clone())
+        if derived.is_empty() && attachments.len() > 0 {
+            derived = ATTACHMENT_TITLE_FALLBACK.clone()
+        }
+        if !derived.is_empty() {
+            mut_new_title = derived.clone()
+            updates.title = .Some(derived)
+        }
+    }
+    if thread.resolved {
+        updates.resolved = .Some(false)
+        match thread.worktree_branch {
+            .Some(_) => match thread.worktree_base {
+                .Some(base) => updates.worktree_base = .Some(base.clone()),
+                .None => ()
+            },
+            .None => ()
+        }
+    }
+    if provider != thread.active_provider || model != thread.active_model {
+        mut_provider_changed = true
+        updates.active_provider = .Some(provider)
+        updates.active_model = .Some(model.clone())
+    }
+    let has_updates = updates.title is .Some(_) || updates.resolved is .Some(_) || updates.active_provider is .Some(_) || updates.worktree_base is .Some(_)
+    if has_updates {
+        let updated_res: Result<types.Thread, store.Error> = try {
+            Result.Ok(s.update_thread(thread_id.clone(), updates.clone())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match updated_res {
+            .Ok(updated) => {
+                mut_thread = updated
+                if updates.title is .Some(_) {
+                    let ev = types.StreamEvent {
+                        r#type: types.EventType.ThreadUpdated,
+                        thread_id: thread_id.clone(),
+                        summary: mut_new_title.clone(),
+                        ..types.StreamEvent {}
+                    }
+                    let _ = Engine.publish_plain(e, thread_id.clone(), ev)
+                    Engine.push_app_event(e, types.EngineEvent.ThreadChanged { thread: mut_thread.clone() })
+                }
+            }
+            .Err(err) => {
+                if mut_provider_changed {
+                    fail map_store_error(err)
+                }
+                match updates.title {
+                    .Some(_) => mut_new_title = "",
+                    .None => ()
+                }
+                if updates.resolved is .Some(_) {
+                    // Keep the original thread state on a failed reopen.
+                    mut_thread = thread.clone()
+                }
+            }
+        }
+    }
+    let handoff = try {
+        s.build_delta_handoff(thread_id.clone(), provider, 0i64)?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let handoff_chars = std.text.char_count(handoff.clone()).to_i64()
+    let mut_recovery_budget = HANDOFF_DEFAULT_CHARS - handoff_chars
+    if mut_recovery_budget < 0 {
+        mut_recovery_budget = 0
+    }
+    let user_msg = try {
+        s.append_message(store.AppendMessageParams {
+            queue_id: queue_id.clone(),
+            thread_id: thread_id.clone(),
+            role: types.MessageRole.User,
+            provider: .Some(provider),
+            model: model.clone(),
+            content: content.clone(),
+            attachments: attachments.clone(),
+        })?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    for att in mut user_msg.attachments {
+        att.url = attachment_url(thread_id, att.id)
+    }
+    let metas: Vec<types.AttachmentMeta> = []
+    for att in user_msg.attachments {
+        metas.push(types.AttachmentMeta {
+            id: att.id.clone(),
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            url: att.url.clone(),
+        })
+    }
+    let user_event = types.StreamEvent {
+        r#type: types.EventType.UserMessage,
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        text: content.clone(),
+        tool_id: user_msg.id.clone(),
+        attachments: metas,
+        ..types.StreamEvent {}
+    }
+    let _ = Engine.publish_plain(e, thread_id.clone(), user_event)
+    let prompt_text0 = if content.trim().is_empty() && attachments.len() > 0 {
+        ATTACHMENT_PROMPT_FALLBACK.clone()
+    } else {
+        content.clone()
+    }
+    let prompt_text = expand_slash_prompt(mut_thread.cwd.clone(), prompt_text0.clone())
+    let mut_prompt = prompt_text
+    let note = routing_note(content.clone(), mentions)
+    if !note.is_empty() {
+        mut_prompt.push(note)
+    }
+    if !handoff.is_empty() {
+        let with_handoff = handoff
+        with_handoff.push(mut_prompt)
+        mut_prompt = with_handoff
+    }
+    if snapshot_edit {
+        Engine.publish_snapshot_required(e, thread_id.clone(), "edit")
+    }
+    let images = Engine.image_attachments(e, attachments.clone())
+    let updated_turn = Shared.with_mutex(e.state, { mut st => {
+        let opt = st.turns.get_cloned_str(thread_id.clone())
+        match opt {
+            .Some(t) => {
+                if t.turn_id != turn_id {
+                    return false
+                }
+                let mut_t = t.clone()
+                mut_t.prompt = mut_prompt.clone()
+                mut_t.user_seq = user_msg.seq
+                mut_t.queue_id = queue_id.clone()
+                mut_t.recovery_budget = mut_recovery_budget
+                mut_t.images = images.clone()
+                st.turns.insert(thread_id.clone(), move mut_t)
+                true
+            }
+            .None => false,
+        }
+    } })
+    if !updated_turn {
+        fail EngineError.Conflict { message: "turn was cancelled before launch" }
+    }
+    let enqueued = Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            return false
+        }
+        st.jobs.push(EngineJob.RunTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone() })
+        true
+    } })
+    if !enqueued {
+        fail EngineError.Closed
+    }
+    (user_msg.clone(), mut_new_title)
+}
+
+pub fn Engine.send_message(e: Engine, input: SendMessageInput) -> SendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    let content = input.content.trim().clone()
+    if content.is_empty() && input.attachments.len() == 0 {
+        fail EngineError.invalid("content is required")
+    }
+    let s = Engine.store_handle(e)
+    let thread0 = try {
+        s.get_thread(input.thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    match (try { Engine.prepare_thread_worktree(e, thread0.clone())? }) {
+        .Ok(()) => ()
+        .Err(err) => fail EngineError.conflict(err.message()),
+    }
+    let resolved = Engine.resolve_provider_model(e, thread0.clone(), input.provider, input.model.clone().unwrap_or(""))
+    let provider_kind = resolved.0
+    let model = resolved.1
+    if !Engine.provider_known(e, provider_kind) {
+        fail EngineError.invalid("unknown provider: ${provider_kind.wire()}")
+    }
+    if !Engine.provider_available(e, provider_kind) {
+        fail EngineError.Unavailable { message: "provider unavailable: ${provider_kind.wire()}" }
+    }
+    let atts = Engine.persist_attachments(e, input.thread_id.clone(), input.attachments.clone())?
+    let keep_files = false
+    defer {
+        if !keep_files {
+            Engine.remove_attachment_files(e, atts.clone())
+        }
+    }
+    if !input.redirect_turn_id.is_empty() {
+        let add = QueueAddInput {
+            content: content.clone(),
+            provider: provider_kind,
+            model: model.clone(),
+            mentions: input.mentions.clone(),
+            attachments: atts.clone(),
+        }
+        let outcome = match (try { Engine.enqueue_if_busy(e, input.thread_id.clone(), add.clone(), input.redirect_turn_id.clone())? }) {
+            .Ok(v) => v,
+            .Err(err) => fail err,
+        }
+        if !outcome.queued {
+            fail EngineError.conflict("turn has ended")
+        }
+        if !outcome.cancelled_turn_id.is_empty() {
+            turn_cancel_provider(e, input.thread_id.clone(), outcome.cancelled_turn_id.clone())
+        }
+        keep_files = true
+        return SendOutcome.Redirected { item: outcome.item.clone() }
+    }
+    let add_item = QueueAddInput {
+        content: content.clone(),
+        provider: provider_kind,
+        model: model.clone(),
+        mentions: input.mentions.clone(),
+        attachments: atts.clone(),
+    }
+    let mut_attempts: u64 = 0
+    let mut_thread = thread0.clone()
+    while mut_attempts < 3 {
+        mut_attempts += 1
+        let launched: Result<(types.Message, str), EngineError> = try {
+            Result.Ok(Engine.launch_prompt_new(
+                e,
+                mut_thread,
+                provider_kind,
+                model,
+                content,
+                atts,
+                "",
+                input.mentions,
+                false,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match launched {
+            .Ok(pair) => {
+                keep_files = true
+                return SendOutcome.Started { message: pair.0.clone(), title: pair.1.clone() }
+            }
+            .Err(err) => {
+                let is_running = match err {
+                    .TurnRunning => true,
+                    _ => false,
+                }
+                let is_closed = match err {
+                    .Closed => true,
+                    _ => false,
+                }
+                if is_closed {
+                    keep_files = true
+                    fail err
+                }
+                if !is_running {
+                    fail err
+                }
+                let queued = match (try { Engine.enqueue_if_busy(e, input.thread_id, add_item, "")? }) {
+                    .Ok(v) => v,
+                    .Err(qerr) => fail qerr,
+                }
+                if queued.queued {
+                    keep_files = true
+                    return SendOutcome.Queued { item: queued.item.clone(), queue: queued.state.clone() }
+                }
+                mut_thread = try {
+                    s.get_thread(input.thread_id)?
+                } catch {
+                    serr => fail map_store_error(serr),
+                }
+            }
+        }
+    }
+    fail EngineError.conflict(EngineError.TurnRunning.message())
+}
+
+pub fn Engine.edit_message(e: Engine, input: EditMessageInput) -> SendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    let s = Engine.store_handle(e)
+    let thread0 = try {
+        s.get_thread(input.thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let active: Option<bool> = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(input.thread_id.clone()) {
+            .Some(t) => .Some(t.mirrored),
+            .None => .None,
+        }
+    } })
+    match active {
+        .Some(mirrored) => {
+            if mirrored {
+                fail EngineError.conflict("cannot edit a mirrored turn")
+            }
+            fail EngineError.TurnRunning
+        }
+        .None => ()
+    }
+    let resolved = Engine.resolve_provider_model(e, thread0.clone(), input.provider, input.model.clone().unwrap_or(""))
+    let provider_kind = resolved.0
+    let model = resolved.1
+    if !Engine.provider_known(e, provider_kind) {
+        fail EngineError.invalid("unknown provider: ${provider_kind.wire()}")
+    }
+    if !Engine.provider_available(e, provider_kind) {
+        fail EngineError.Unavailable { message: "provider unavailable: ${provider_kind.wire()}" }
+    }
+    let target = try {
+        s.get_message(input.thread_id.clone(), input.message_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    if target.role != types.MessageRole.User {
+        fail EngineError.invalid("only user messages can be edited")
+    }
+    try {
+        s.check_latest_user(input.thread_id.clone(), input.message_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let content = input.content.trim().clone()
+    let has_new_attachments = input.attachments.len() > 0
+    let new_atts = if has_new_attachments {
+        Engine.persist_attachments(e, input.thread_id.clone(), input.attachments.clone())?
+    } else {
+        []
+    }
+    let keep_new = false
+    defer {
+        if !keep_new && new_atts.len() > 0 {
+            Engine.remove_attachment_files(e, new_atts.clone())
+        }
+    }
+    let preserve_attachments = !has_new_attachments
+    if content.is_empty() && !has_new_attachments && target.attachments.len() == 0 {
+        fail EngineError.invalid("content is required")
+    }
+    let turn_id = turn_reserve_slot(e, input.thread_id.clone(), provider_kind, model.clone(), false, TurnKind.Normal)?
+    if input.revert {
+        match (try {
+            Engine.restore_checkpoint(e, input.thread_id.clone(), input.checkpoint_id.clone(), .Some(target.clone()), turn_id.clone())?
+        }) {
+            .Ok(_) => ()
+            .Err(err) => {
+                turn_abort_reserved(e, input.thread_id.clone(), turn_id.clone())
+                fail err
+            }
+        }
+    }
+    let truncated = try {
+        s.truncate_messages_from(input.thread_id.clone(), input.message_id.clone())?
+    } catch {
+        err => {
+            turn_abort_reserved(e, input.thread_id.clone(), turn_id.clone())
+            fail map_store_error(err)
+        }
+    }
+    let deleted = truncated.0
+    let kept = truncated.1
+    let reattach = if preserve_attachments { kept.clone() } else { new_atts.clone() }
+    let launched: Result<(types.Message, str), EngineError> = try {
+        Result.Ok(Engine.launch_reserved_prompt(
+            e,
+            turn_id.clone(),
+            thread0.clone(),
+            provider_kind,
+            model.clone(),
+            content.clone(),
+            reattach.clone(),
+            "",
+            input.mentions.clone(),
+            true,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match launched {
+        .Ok(pair) => {
+            if new_atts.len() > 0 {
+                keep_new = true
+            }
+            let used: std.SecureMap<str, bool> = try {
+                std.SecureMap.new<str, bool>()?
+            } catch {
+                std.sys.IoError { .. } => fail EngineError.internal("secure map random source unavailable")
+            }
+            for att in pair.0.attachments {
+                used.insert(att.id.clone(), true)
+            }
+            let orphaned: Vec<store.StoredAttachment> = []
+            for att in deleted.clone() {
+                if !used.contains_str(att.id.clone()) {
+                    orphaned.push(att.clone())
+                }
+            }
+            Engine.remove_attachment_files(e, orphaned)
+            return SendOutcome.Started { message: pair.0.clone(), title: pair.1.clone() }
+        }
+        .Err(err) => {
+            turn_abort_reserved(e, input.thread_id.clone(), turn_id.clone())
+            Engine.remove_attachment_files(e, deleted.clone())
+            fail err
+        }
+    }
+}

@@ -1,0 +1,187 @@
+namespace engine
+
+pub fn Engine.get_mobile_status(e: Engine) -> types.MobileStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let status = Shared.with_mutex(e.state, { mut st => {
+        let stt = mobile.Manager.status(mut st.mobile, true)
+        if stt.enabled {
+            let now = now_ms()
+            match (try { st.pairing.ensure(stt.url.clone(), now)? }) {
+                .Ok(pair) => {
+                    let mut_s = stt.clone()
+                    mut_s.pairing = .Some(pair)
+                    mut_s
+                }
+                .Err(err) => {
+                    let mut_s = stt.clone()
+                    mut_s.error = mobile.MobileError.message(move err)
+                    mut_s.pairing = .None
+                    mut_s
+                }
+            }
+        } else {
+            let mut_s = stt.clone()
+            mut_s.pairing = .None
+            mut_s
+        }
+    } })
+    let _ = Engine.push_app_event(e, types.EngineEvent.Mobile { status: status.clone() })
+    status
+}
+
+pub fn Engine.enable_mobile(e: Engine, target: types.MobileMode) -> types.MobileStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { EngineError } {
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    if target == types.MobileMode.Off {
+        let status = Engine.disable_mobile(e)
+        let _ = status
+        return status
+    }
+    let status = Shared.with_mutex(e.state, { mut st => {
+        let outcome: types.MobileStatus = match (try { mobile.Manager.enable(mut st.mobile, target)? }) {
+            .Ok(stt) => {
+                let mut_s = stt.clone()
+                if stt.enabled {
+                    let now = now_ms()
+                    match (try { st.pairing.rotate(stt.url.clone(), now)? }) {
+                        .Ok(pair) => mut_s.pairing = .Some(pair),
+                        .Err(err) => {
+                            mut_s.error = mobile.MobileError.message(move err)
+                            mut_s.pairing = .None
+                        }
+                    }
+                } else {
+                    st.pairing.clear()
+                    mut_s.pairing = .None
+                }
+                mut_s
+            }
+            .Err(err) => {
+                st.pairing.clear()
+                let mut_s = mobile.Manager.current_status(st.mobile)
+                mut_s.error = mobile.MobileError.message(move err)
+                mut_s.pairing = .None
+                mut_s
+            }
+        }
+        outcome
+    } })
+    let s = Engine.store_handle(e)
+    let mode_wire = if status.enabled { status.mode.wire() } else { "off" }
+    let _ = s.set_pref(store.PREF_MOBILE_MODE.clone(), mode_wire) ?? ()
+    let _ = Engine.push_app_event(e, types.EngineEvent.Mobile { status: status.clone() })
+    status
+}
+
+pub fn Engine.disable_mobile(e: Engine) -> types.MobileStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let status = Shared.with_mutex(e.state, { mut st => {
+        let stt = mobile.Manager.disable(mut st.mobile)
+        st.pairing.clear()
+        let mut_s = stt.clone()
+        mut_s.pairing = .None
+        mut_s
+    } })
+    let s = Engine.store_handle(e)
+    let _ = s.set_pref(store.PREF_MOBILE_MODE.clone(), "off") ?? ()
+    let _ = Engine.push_app_event(e, types.EngineEvent.Mobile { status: status.clone() })
+    status
+}
+
+pub fn Engine.pair_mobile(e: Engine) -> types.PairInfo needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { EngineError } {
+    let pair_result = Shared.with_mutex(e.state, { mut st => {
+        let stt = mobile.Manager.status(mut st.mobile, true)
+        if !stt.enabled {
+            fail EngineError.conflict("mobile access is disabled")
+        }
+        let now = now_ms()
+        match (try { st.pairing.rotate(stt.url.clone(), now)? }) {
+            .Ok(pair) => pair,
+            .Err(err) => fail map_mobile_error(err),
+        }
+    } })
+    let status = Engine.get_mobile_status(e)
+    let _ = status
+    pair_result
+}
+
+pub fn Engine.effective_mobile_token(e: Engine) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let fixed = Shared.with_mutex(e.state, { mut st => st.fixed_token.clone() })
+    if !fixed.is_empty() {
+        return fixed
+    }
+    let cached = Shared.with_mutex(e.state, { mut st => st.mobile_token.clone() })
+    if !cached.is_empty() {
+        return cached
+    }
+    let s = Engine.store_handle(e)
+    match (try { s.get_pref(store.PREF_MOBILE_TOKEN.clone())? }) {
+        .Ok(raw_opt) => {
+            match raw_opt {
+                .Some(raw) => {
+                    let token = raw.trim().clone()
+                    if !token.is_empty() {
+                        Shared.with_mutex(e.state, { mut st => st.mobile_token = token.clone() })
+                        return token
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    let generated = match (try { mobile.generate_mobile_token()? }) {
+        .Ok(t) => t,
+        .Err(_) => return "",
+    }
+    let _ = s.set_pref(store.PREF_MOBILE_TOKEN.clone(), generated.clone()) ?? ()
+    Shared.with_mutex(e.state, { mut st => st.mobile_token = generated.clone() })
+    generated
+}
+
+pub fn Engine.saved_mobile_mode(e: Engine) -> str needs { std.sys.Clock, sql.Db } {
+    let s = Engine.store_handle(e)
+    match (try { s.get_pref(store.PREF_MOBILE_MODE.clone())? }) {
+        .Ok(opt) => match opt {
+            .Some(raw) => {
+                let lowered = std.text.ascii_lower_str(raw.trim())
+                if lowered == "tailscale" || lowered == "lan" {
+                    lowered
+                } else {
+                    ""
+                }
+            }
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+pub fn Engine.rotate_mobile_token(e: Engine, direct_loopback: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { EngineError } {
+    let fixed = Shared.with_mutex(e.state, { mut st => st.fixed_token.clone() })
+    if !direct_loopback {
+        fail EngineError.Forbidden { message: "signing out devices is only allowed from this computer" }
+    }
+    if !fixed.is_empty() {
+        fail EngineError.conflict("a fixed --token is configured; change it to sign out devices")
+    }
+    let data_dir = Shared.with_mutex(e.state, { mut st => st.data_dir.clone() })
+    let token_path = mobile.mobile_token_path(if data_dir.is_empty() { "." } else { data_dir.clone() })
+    let token = try {
+        mobile.generate_mobile_token()?
+    } catch {
+        std.os.Errno { .. } => fail EngineError.Unavailable { message: "mobile token random source unavailable" }
+    }
+    try {
+        mobile.write_mobile_token(token_path.clone(), token.clone())?
+    } catch {
+        err => fail map_mobile_error(err)
+    }
+    let s = Engine.store_handle(e)
+    let _ = s.set_pref(store.PREF_MOBILE_TOKEN.clone(), token.clone()) ?? ()
+    Shared.with_mutex(e.state, { mut st => {
+        st.mobile_token = token.clone()
+        st.pairing.clear()
+    } })
+    let status = Engine.get_mobile_status(e)
+    let _ = status
+}

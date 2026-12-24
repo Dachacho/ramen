@@ -1,0 +1,580 @@
+namespace engine
+
+pub struct ActiveCheckpoint {
+    pub enabled: bool = false
+    pub ws: workspace_ops.Workspace = workspace_ops.Workspace {}
+    pub before: Option<workspace_ops.Snapshot> = .None
+    pub record: types.CheckpointRecord = types.CheckpointRecord {}
+    pub concurrent: bool = false
+    pub root: str = ""
+    pub thread_id: str = ""
+}
+
+priv fn new_checkpoint_id() -> str needs { std.sys.Random } fails { EngineError } {
+    let bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { .. } => fail EngineError.internal("checkpoint random failed")
+    }
+    let out = "cp_"
+    out.push(std.enc.hex_str(bytes.view_of()))
+    out
+}
+
+pub fn Engine.checkpoint_summary_for(e: Engine, thread_id: str) -> Option<types.CheckpointSummary> needs { sql.Db } {
+    let s = Engine.store_handle(e)
+    let found: Option<(str, types.CheckpointRecord)> = s.checkpoint_for_thread(thread_id.clone()) ?? .None
+    match found {
+        .Some(pair) => workspace_ops.checkpoint_summary(pair.1.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Engine.get_checkpoint(e: Engine, thread_id: str) -> Option<types.CheckpointSummary> needs { sql.Db } {
+    let s = Engine.store_handle(e)
+    match (try { s.get_thread(thread_id.clone())? }) {
+        .Ok(_) => Engine.checkpoint_summary_for(e, thread_id.clone()),
+        .Err(_) => .None,
+    }
+}
+
+priv fn workspace_use_enter(mut st: EngineState, root: str) -> (i64, bool) {
+    let current = match st.workspace_uses.get_cloned_str(root.clone()) {
+        .Some(v) => v,
+        .None => 1i64,
+    }
+    let count = current
+    st.workspace_uses.insert(root.clone(), count)
+    (count, count > 1)
+}
+
+priv fn workspace_use_leave(mut st: EngineState, root: str) {
+    let current = match st.workspace_uses.get_cloned_str(root.clone()) {
+        .Some(v) => v,
+        .None => 1i64,
+    }
+    if current <= 1 {
+        let _ = st.workspace_uses.remove(root.clone())
+    } else {
+        st.workspace_uses.insert(root.clone(), current - 1)
+    }
+}
+
+pub fn Engine.checkpoint_begin(
+    e: Engine,
+    thread_id: str,
+    cwd: str,
+    user_seq: i64,
+) -> ActiveCheckpoint
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let ws = try {
+        workspace_ops.open_workspace(cwd.clone(), s.path())?
+    } catch {
+        workspace_ops.Error { .. } => return ActiveCheckpoint {},
+    }
+    let root = ws.root.clone()
+    let entered = Shared.with_mutex(e.state, { mut st => workspace_use_enter(mut st, root.clone()) })
+    let concurrent = entered.1
+    let old = try {
+        s.get_checkpoint(root.clone())?
+    } catch {
+        store.Error.NotFound => types.CheckpointRecord {},
+        err => fail map_store_error(err),
+    }
+    if old.pending {
+        fail EngineError.conflict("finish the interrupted restore before starting another turn")
+    }
+    let record = types.CheckpointRecord {
+        id: new_checkpoint_id()?,
+        seq: user_seq,
+        state: "",
+        changes: .Some([]),
+        undo: false,
+        pending: false,
+        notice: "Checkpoint incomplete. Automatic revert unavailable.",
+        skipped: 0,
+    }
+    if concurrent {
+        record.notice = "Revert unavailable: overlapping agents in this worktree"
+        try {
+            let _ = s.put_checkpoint(root.clone(), thread_id.clone(), record.clone())?
+        } catch {
+            err => {
+                Shared.with_mutex(e.state, { mut st => workspace_use_leave(mut st, root.clone()) })
+                fail map_store_error(err)
+            }
+        }
+        return ActiveCheckpoint {
+            enabled: true,
+            ws,
+            before: .None,
+            record,
+            concurrent: true,
+            root,
+            thread_id: thread_id.clone(),
+        }
+    }
+    try {
+        let _ = s.put_checkpoint(root.clone(), thread_id.clone(), record.clone())?
+    } catch {
+        err => {
+            Shared.with_mutex(e.state, { mut st => workspace_use_leave(mut st, root.clone()) })
+            fail map_store_error(err)
+        }
+    }
+    let _ = std.sys.Fs.remove_tree(ws.dir.clone()) ?? ()
+    let captured = try {
+        workspace_ops.capture(ws.clone(), 0u64)?
+    } catch {
+        err => {
+            record.notice = "Revert unavailable: ${err.message}".clone()
+            let _ = s.put_checkpoint(root.clone(), thread_id.clone(), record.clone()) ?? ()
+            return ActiveCheckpoint {
+                enabled: true,
+                ws,
+                before: .None,
+                record,
+                concurrent: false,
+                root,
+                thread_id: thread_id.clone(),
+            }
+        }
+    }
+    ActiveCheckpoint {
+        enabled: true,
+        ws,
+        before: .Some(captured),
+        record,
+        concurrent: false,
+        root,
+        thread_id: thread_id.clone(),
+    }
+}
+
+pub fn Engine.checkpoint_finish(
+    e: Engine,
+    active: ActiveCheckpoint,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db } {
+    if !active.enabled {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let root = active.root.clone()
+    let overlap = Shared.with_mutex(e.state, { mut st => {
+        let current = match st.workspace_uses.get_cloned_str(root.clone()) {
+            .Some(v) => v,
+            .None => 1i64,
+        }
+        workspace_use_leave(mut st, root.clone())
+        current > 1
+    } })
+    let record = active.record.clone()
+    if active.concurrent {
+        return
+    }
+    let before = match active.before {
+        .Some(snap) => snap,
+        .None => return,
+    }
+    let before_skipped = before.skipped.len()
+    let before_bytes = before.bytes
+    let before_state = before.state.clone()
+    let captured_after = try {
+        workspace_ops.capture(active.ws.clone(), before_bytes)?
+    } catch {
+        err => {
+            record.notice = "Revert unavailable: ${err.message}".clone()
+            let _ = s.put_checkpoint(root.clone(), active.thread_id.clone(), record.clone()) ?? ()
+            return
+        }
+    }
+    let after = captured_after
+    let after_skipped = after.skipped.len()
+    let _ = before_state
+    let changed = try {
+        workspace_ops.changes(before, after)?
+    } catch {
+        err => {
+            record.notice = "Revert unavailable: ${err.message}".clone()
+            let _ = s.put_checkpoint(root.clone(), active.thread_id.clone(), record.clone()) ?? ()
+            return
+        }
+    }
+    record.changes = .Some(changed.clone())
+    record.notice = ""
+    record.state = before_state.clone()
+    record.skipped = (before_skipped + after_skipped).to_i64()
+    let fresh_id = new_checkpoint_id() ?? ""
+    if !fresh_id.is_empty() {
+        record.id = fresh_id
+    }
+    if overlap {
+        record.changes = .None
+        record.notice = "Revert unavailable: overlapping agents in this worktree"
+    }
+    let save_ok = match (try { s.put_checkpoint(root.clone(), active.thread_id.clone(), record.clone())? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if save_ok && !overlap {
+        let _ = workspace_ops.compact(active.ws.clone(), changed.clone()) ?? (())
+    }
+}
+
+pub fn Engine.restore_checkpoint(
+    e: Engine,
+    thread_id: str,
+    version: str,
+    target: Option<types.Message>,
+    reserved_turn_id: str,
+) -> Option<types.CheckpointSummary>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    match target {
+        .Some(msg) => {
+            try {
+                s.check_latest_user(thread_id.clone(), msg.id.clone())?
+            } catch {
+                err => fail map_store_error(err)
+            }
+        }
+        .None => ()
+    }
+    let found = try {
+        s.checkpoint_for_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let pair = match found {
+        .Some(p) => p,
+        .None => fail EngineError.conflict("Checkpoint expired. Reload the thread."),
+    }
+    let root = pair.0.clone()
+    let record = pair.1.clone()
+    if !version.is_empty() && record.id != version {
+        fail EngineError.conflict("Checkpoint expired. Reload the thread.")
+    }
+    let change_count: u64 = match record.changes {
+        .Some(list) => list.len(),
+        .None => 0,
+    }
+    if change_count == 0 {
+        fail EngineError.conflict("Checkpoint expired. Reload the thread.")
+    }
+    match target {
+        .Some(msg) => {
+            if record.seq != msg.seq || record.undo || !record.notice.is_empty() {
+                fail EngineError.conflict("Checkpoint expired. Reload the thread.")
+            }
+        }
+        .None => ()
+    }
+    let ws = try {
+        workspace_ops.open_workspace(thread.cwd.clone(), s.path())?
+    } catch {
+        workspace_ops.Error { .. } => fail EngineError.conflict("Worktree changed"),
+    }
+    if ws.root != root {
+        fail EngineError.conflict("Worktree changed")
+    }
+    let busy_use = Shared.with_mutex(e.state, { mut st => {
+        match st.workspace_uses.get_cloned_str(root.clone()) {
+            .Some(v) => v > 0,
+            .None => false,
+        }
+    } })
+    if busy_use {
+        fail EngineError.conflict("Wait for active turns in this worktree to finish.")
+    }
+    let active_ids = Shared.with_mutex(e.state, { mut st => {
+        let keys: Vec<str> = []
+        for k in st.turns.keys_view() {
+            keys.push(k.clone())
+        }
+        keys
+    } })
+    for tid in active_ids {
+        if !reserved_turn_id.is_empty() {
+            let is_reserved = Shared.with_mutex(e.state, { mut st => {
+                match st.turns.get_cloned_str(tid.clone()) {
+                    .Some(t) => t.turn_id == reserved_turn_id,
+                    .None => false,
+                }
+            } })
+            if is_reserved {
+                continue
+            }
+        }
+        let other = try {
+            s.get_thread(tid.clone())?
+        } catch {
+            store.Error.NotFound => continue,
+            err => fail map_store_error(err),
+        }
+        let resolved = try {
+            std.sys.Fs.resolve(other.cwd.clone())?
+        } catch {
+            std.sys.IoError { .. } => other.cwd.clone(),
+        }
+        if resolved == root || workspace_ops.path_within(root, resolved) {
+            fail EngineError.conflict("Wait for active turns in this worktree to finish.")
+        }
+    }
+    let changes_list = match record.changes {
+        .Some(list) => list,
+        .None => fail EngineError.conflict("Checkpoint expired. Reload the thread."),
+    }
+    let opts = workspace_ops.RestoreOptions { undo: record.undo, resume: record.pending }
+    let plan = try {
+        workspace_ops.restore_plan(ws.clone(), record.state.clone(), changes_list.clone(), opts)?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    let journal = record.clone()
+    journal.pending = true
+    try {
+        let _ = s.put_checkpoint(root.clone(), thread_id.clone(), journal)?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    try {
+        workspace_ops.restore_apply(ws.clone(), plan)?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    let rotated = try {
+        workspace_ops.rotate_checkpoint(record.clone())?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    try {
+        let _ = s.put_checkpoint(root.clone(), thread_id.clone(), rotated.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    match target {
+        .None => {
+            let action = if record.undo { "Restored" } else { "Reverted" }
+            let content = "${action} working files for prompt #${record.seq} (${change_count} files). Check the workspace before continuing."
+            match (try { s.append_message(store.AppendMessageParams {
+                thread_id: thread_id.clone(),
+                role: types.MessageRole.System,
+                content,
+                ..store.AppendMessageParams {}
+            })? }) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        .Some(_) => ()
+    }
+    workspace_ops.checkpoint_summary(rotated)
+}
+
+pub fn Engine.revert_checkpoint(e: Engine, thread_id: str, checkpoint_id: str) -> Option<types.CheckpointSummary> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db } fails { EngineError } {
+    if checkpoint_id.trim().is_empty() {
+        fail EngineError.invalid("checkpoint id required")
+    }
+    if Engine.turn_active(e, thread_id.clone()) {
+        fail EngineError.conflict("Wait for active turns in this worktree to finish.")
+    }
+    let summary = Engine.restore_checkpoint(e, thread_id.clone(), checkpoint_id.trim().clone(), .None, "")?
+    Engine.push_app_event(e, types.EngineEvent.Checkpoint { thread_id: thread_id.clone(), checkpoint: summary.clone() })
+    summary
+}
+
+pub fn diff_base_ref(thread: types.Thread) -> str needs { std.sys.Process } {
+    match thread.worktree_branch {
+        .Some(_) => {
+            let base = match thread.worktree_base {
+                .Some(b) => b.trim().clone(),
+                .None => "",
+            }
+            if !base.is_empty() {
+                return base
+            }
+            let refs: Vec<str> = ["refs/remotes/origin/HEAD", "main", "master"]
+            for r in move refs {
+                let commit = workspace_ops.git_run(thread.cwd, ["rev-parse", "--verify", "--quiet", r]) ?? ""
+                if !commit.trim().is_empty() {
+                    return commit.trim().clone()
+                }
+            }
+            ""
+        }
+        .None => "",
+    }
+}
+
+pub fn Engine.diff_summary(e: Engine, thread_id: str) -> types.DiffSummary needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let base = diff_base_ref(thread.clone())
+    try {
+        workspace_ops.diff_summary(thread.cwd.clone(), base)?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+}
+
+pub fn Engine.diff_files(e: Engine, thread_id: str) -> types.DiffResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let base = diff_base_ref(thread.clone())
+    try {
+        workspace_ops.diff_files_response(thread.cwd.clone(), base)?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+}
+
+pub fn Engine.git_status(e: Engine, thread_id: str) -> types.GitStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    workspace_ops.git_status(
+        thread.cwd.clone(),
+        thread.worktree_branch is .Some(_),
+        thread.worktree_repo.clone(),
+        thread.worktree_branch.clone(),
+        thread.worktree_base.clone(),
+    )
+}
+
+priv fn git_action_ready(e: Engine, thread_id: str) -> types.Thread needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    if Engine.turn_active(e, thread_id.clone()) {
+        fail EngineError.conflict("Wait for the current turn to finish before running git actions")
+    }
+    let exists = try {
+        let info = std.sys.Fs.stat(thread.cwd.clone())?
+        info.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fail EngineError.conflict("Thread working directory is missing")
+    }
+    thread
+}
+
+pub fn Engine.suggest_git(e: Engine, thread_id: str, kind: str, base_in: str) -> types.GitActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let thread = git_action_ready(e, thread_id.clone())?
+    let base0 = base_in.trim().clone()
+    let base = if base0.is_empty() {
+        workspace_ops.base_branch(thread.cwd.clone(), thread.worktree_repo.clone(), thread.worktree_branch.clone())
+    } else {
+        base0
+    }
+    let kind_lower = std.text.ascii_lower_str(kind.trim())
+    if kind_lower == "pr" {
+        let suggested = workspace_ops.suggest_pr_deterministic(thread.cwd.clone(), base.clone())
+        return types.GitActionResult {
+            ok: true,
+            action: "suggest_pr",
+            title: suggested.title.clone(),
+            body: suggested.body.clone(),
+            ..types.GitActionResult {}
+        }
+    }
+    if kind_lower.is_empty() || kind_lower == "commit" {
+        let message = workspace_ops.suggest_commit_deterministic(thread.cwd.clone(), base.clone())
+        return types.GitActionResult {
+            ok: true,
+            action: "suggest_commit",
+            message,
+            ..types.GitActionResult {}
+        }
+    }
+    fail EngineError.invalid("Unknown suggest kind")
+}
+
+pub fn Engine.commit_git(e: Engine, thread_id: str, message: str, push: bool) -> types.GitActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let thread = git_action_ready(e, thread_id.clone())?
+    let base = workspace_ops.base_branch(thread.cwd.clone(), thread.worktree_repo.clone(), thread.worktree_branch.clone())
+    let result = try {
+        workspace_ops.git_commit_action(thread.cwd.clone(), message.trim().clone(), push, base)?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    Engine.push_app_event(e, types.EngineEvent.GitAction { thread_id: thread_id.clone(), result: result.clone() })
+    result
+}
+
+pub fn Engine.push_git(e: Engine, thread_id: str) -> types.GitActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let thread = git_action_ready(e, thread_id.clone())?
+    let result = try {
+        workspace_ops.git_push_action(thread.cwd.clone())?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    Engine.push_app_event(e, types.EngineEvent.GitAction { thread_id: thread_id.clone(), result: result.clone() })
+    result
+}
+
+pub fn Engine.create_git_pr(e: Engine, thread_id: str, title: str, body: str, base_in: str) -> types.GitActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let thread = git_action_ready(e, thread_id.clone())?
+    let base0 = base_in.trim().clone()
+    let base = if base0.is_empty() {
+        workspace_ops.base_branch(thread.cwd.clone(), thread.worktree_repo.clone(), thread.worktree_branch.clone())
+    } else {
+        base0
+    }
+    let result = try {
+        workspace_ops.git_pr_action(thread.cwd.clone(), workspace_ops.PullRequestInput {
+            title: title.trim().clone(),
+            body: body.trim().clone(),
+            base,
+        })?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    Engine.push_app_event(e, types.EngineEvent.GitAction { thread_id: thread_id.clone(), result: result.clone() })
+    result
+}
+
+pub fn Engine.merge_git(e: Engine, thread_id: str, squash: bool, commit_first: bool, message: str) -> types.GitActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } fails { EngineError } {
+    let thread = git_action_ready(e, thread_id.clone())?
+    let repo = match thread.worktree_repo {
+        .Some(r) => r.clone(),
+        .None => fail EngineError.invalid("Merge requires a worktree thread"),
+    }
+    if thread.worktree_branch is .None {
+        fail EngineError.invalid("Merge requires a worktree thread")
+    }
+    let result = try {
+        workspace_ops.git_merge_action(thread.cwd.clone(), repo, workspace_ops.MergeOptions {
+            squash,
+            commit_first,
+            message: message.trim().clone(),
+        })?
+    } catch {
+        err => fail map_workspace_error(err)
+    }
+    Engine.push_app_event(e, types.EngineEvent.GitAction { thread_id: thread_id.clone(), result: result.clone() })
+    result
+}

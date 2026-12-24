@@ -1,0 +1,550 @@
+namespace engine
+
+pub const RING_BYTES_LIMIT: u64 = 1_048_576
+pub const RING_COMPACT_MIN: u64 = 64
+pub const MAX_SUBSCRIBER_LIMIT_NOTE: u64 = 64
+pub const SSE_SUBSCRIBER_QUEUE: u64 = 1024
+pub const HUB_IDLE_TTL_MS: i64 = 300_000
+pub const TASK_RETAIN_TTL_MS: i64 = 600_000
+pub const USAGE_IDLE_TTL_MS: i64 = 1_800_000
+pub const MAX_RETAINED_TASKS: u64 = 256
+pub const MAX_QUEUED_PROMPTS: u64 = 20
+pub const MAX_ACTIVE_TOOLS: u64 = 200
+pub const MAX_ACTIVE_SUBAGENT_TOOLS: u64 = 50
+pub const MAX_NATIVE_MIRROR_TOOLS: u64 = 200
+pub const SUBAGENT_LIMIT: u64 = 280
+pub const SUMMARY_LIMIT: u64 = 4000
+pub const MAX_DELEGATIONS_GLOBAL: u64 = 8
+pub const MAX_DELEGATIONS_PER_PARENT: u64 = 4
+pub const MAX_DELEGATION_DEPTH: u64 = 2
+pub const DEFAULT_TASK_WAIT_LIMIT_MS: i64 = 45_000
+pub const DEFAULT_CANCEL_WAIT_MS: i64 = 15_000
+pub const MAX_APP_EVENTS: u64 = 2048
+pub const MAX_MODEL_CATALOG: u64 = 4096
+pub const DEFAULT_QUESTION_WAIT_LIMIT_MS: i64 = 120_000
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+
+@derive(Eq, Show)
+pub struct EngineOptions {
+    pub worktree_root: str = ""
+    pub attachments_dir: str = ""
+    pub data_dir: str = ""
+    pub mcp_base_url: str = ""
+    pub mcp_secret: str = ""
+    pub listen_addr: str = "127.0.0.1:7337"
+    pub fixed_token: str = ""
+    pub mock_enabled: bool = false
+    pub mock_models: Vec<types.ModelInfo> = []
+    pub task_wait_limit_ms: i64 = DEFAULT_TASK_WAIT_LIMIT_MS
+    pub cancel_wait_ms: i64 = DEFAULT_CANCEL_WAIT_MS
+    pub question_wait_limit_ms: i64 = DEFAULT_QUESTION_WAIT_LIMIT_MS
+    pub wait_poll_ms: i64 = 5
+    pub worktree_cleanup: bool = true
+}
+
+pub struct ProviderSet {
+    pub opencode: Option<provider_opencode.OpenCodeProvider> = .None
+    pub acp: Option<provider_acp.AcpProvider> = .None
+    pub claude: Option<provider_acp.AcpProvider> = .None
+    pub codex: Option<provider_codex.CodexProvider> = .None
+}
+
+pub fn ProviderSet.empty() -> ProviderSet {
+    ProviderSet {}
+}
+
+/// Release a caller-owned provider set after `Engine.new` shared its handles.
+pub fn ProviderSet.release(move p: ProviderSet) {
+    let ProviderSet { opencode, acp, claude, codex } = move p
+    match move opencode {
+        .Some(op) => op.release(),
+        .None => ()
+    }
+    match move acp {
+        .Some(ap) => acp_release(move ap),
+        .None => ()
+    }
+    match move claude {
+        .Some(cl) => acp_release(move cl),
+        .None => ()
+    }
+    match move codex {
+        .Some(cx) => {
+            let _ = cx.close() ?? ()
+        }
+        .None => ()
+    }
+}
+
+pub fn ProviderSet.share(p: ProviderSet) -> ProviderSet {
+    let opencode: Option<provider_opencode.OpenCodeProvider> = match p.opencode {
+        .Some(op) => .Some(provider_opencode.OpenCodeProvider.share(op)),
+        .None => .None,
+    }
+    let acp: Option<provider_acp.AcpProvider> = match p.acp {
+        .Some(ap) => .Some(provider_acp.AcpProvider.share(ap)),
+        .None => .None,
+    }
+    let claude: Option<provider_acp.AcpProvider> = match p.claude {
+        .Some(cl) => .Some(provider_acp.AcpProvider.share(cl)),
+        .None => .None,
+    }
+    let codex: Option<provider_codex.CodexProvider> = match p.codex {
+        .Some(cx) => .Some(cx.clone()),
+        .None => .None,
+    }
+    ProviderSet { opencode, acp, claude, codex }
+}
+
+pub fn ProviderSet.has(p: ProviderSet, kind: types.ProviderKind, mock_enabled: bool) -> bool {
+    if mock_enabled {
+        return true
+    }
+    match kind {
+        .Opencode => p.opencode is .Some(_),
+        .Acp => p.acp is .Some(_),
+        .Claude => p.claude is .Some(_),
+        .Codex => p.codex is .Some(_),
+    }
+}
+
+/// One replay-ring entry: a published StreamEvent plus its serialized size.
+pub struct RingEntry {
+    pub seq: i64 = 0
+    pub event: types.StreamEvent = types.StreamEvent {}
+    pub bytes: u64 = 0
+}
+
+/// Per-thread replay ring. Sequence numbers are assigned at publish time.
+pub struct ThreadHub {
+    pub next_seq: i64 = 0
+    pub ring: Vec<RingEntry> = []
+    pub ring_head: u64 = 0
+    pub ring_bytes: u64 = 0
+    pub last_activity_ms: i64 = 0
+    pub closed: bool = false
+}
+
+/// A subscriber snapshot / poll response. `snapshot_required` is set when the
+/// requested cursor fell behind the retained ring.
+pub struct EventBatch {
+    pub thread_id: str = ""
+    pub events: Vec<types.StreamEvent> = []
+    pub latest_seq: i64 = 0
+    pub next_cursor: i64 = 0
+    pub snapshot_required: bool = false
+    pub has_more: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum TurnKind {
+    Normal
+    Delegated
+    Mirrored
+    NativeMirror
+}
+
+/// Reserved or running turn state, including the in-flight snapshot.
+pub struct ActiveTurn {
+    pub turn_id: str = ""
+    pub thread_id: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub model: str = ""
+    pub kind: TurnKind = TurnKind.Normal
+    pub cancelled: bool = false
+    pub terminal_sent: bool = false
+    pub started: bool = false
+    pub mirrored: bool = false
+    pub started_at: i64 = 0
+    pub seq: i64 = 0
+    pub text: str = ""
+    pub thought: str = ""
+    pub text_units: i64 = 0
+    pub tools: Vec<types.ActiveTool> = []
+    pub subagents: Vec<types.ActiveSubagent> = []
+    pub prompt: str = ""
+    pub user_seq: i64 = 0
+    pub queue_id: str = ""
+    pub recovery_budget: i64 = 0
+    pub images: Vec<types.ImageAttachment> = []
+    pub task_id: str = ""
+    pub child_session_id: str = ""
+    pub card_id: str = ""
+    pub parent_id: str = ""
+    pub title: str = ""
+    pub clean_done: bool = false
+}
+
+pub enum EngineJob {
+    RunTurn { thread_id: str, turn_id: str }
+    WatchMirror { thread_id: str, turn_id: str, session_id: str, card_id: str, parent_id: str, title: str }
+}
+
+pub struct PromptQueue {
+    pub paused: bool = false
+    pub send_now: str = ""
+    pub items: Vec<store.QueuedPrompt> = []
+}
+
+pub struct DelegateTask {
+    pub id: str = ""
+    pub parent_id: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub model: str = ""
+    pub title: str = ""
+    pub created_at: i64 = 0
+    pub child_thread_id: str = ""
+    pub card_message_id: str = ""
+    pub status: str = "running"
+    pub summary: str = ""
+    pub error: str = ""
+    pub finished_at: i64 = 0
+    pub waiters: i64 = 0
+    pub delivered: bool = false
+    pub wake_queued: bool = false
+    pub no_wake: bool = false
+    pub cancel_pending: bool = false
+}
+
+pub struct QuestionState {
+    pub question: types.PendingQuestion = types.PendingQuestion {}
+    pub resolved: bool = false
+    pub cancelled: bool = false
+    pub reply: types.QuestionReply = types.QuestionReply {}
+    pub provider_backed: bool = false
+    pub provider_kind: types.ProviderKind = types.ProviderKind.Opencode
+    pub waiters: i64 = 0
+}
+
+pub struct UsageRecord {
+    pub info: types.UsageInfo = types.UsageInfo {}
+    pub updated_at: i64 = 0
+}
+
+pub struct NativeMirror {
+    pub key: str = ""
+    pub thread_id: str = ""
+    pub card_id: str = ""
+    pub parent_id: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Acp
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+    pub done: bool = false
+    pub title: str = ""
+    pub seen_tools: Vec<str> = []
+}
+
+/// One scripted mock provider turn used by deterministic state-machine tests.
+pub struct MockScript {
+    pub session_id: str = "ses_mock"
+    pub events: Vec<types.StreamEvent> = []
+    pub final_text: str = ""
+    pub tool_summaries: Vec<str> = []
+    pub error_kind: Option<types.ProviderErrorKind> = .None
+    pub error_message: str = ""
+    pub call_recover: bool = false
+}
+
+pub struct MockCall {
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub thread_id: str = ""
+    pub session_id: str = ""
+    pub model: str = ""
+    pub prompt: str = ""
+    pub mcp_url: str = ""
+    pub recover_called: bool = false
+    pub recovered_context: str = ""
+    pub cancelled_before: bool = false
+    pub watched: bool = false
+}
+
+pub struct MockState {
+    pub scripts: Vec<MockScript> = []
+    pub calls: Vec<MockCall> = []
+    pub cancels: Vec<str> = []
+    pub models: Vec<types.ModelInfo> = []
+    pub quota: Option<types.QuotaSnapshot> = .None
+    pub answered: Vec<str> = []
+}
+
+pub struct EngineState {
+    pub closed: bool = false
+    pub shutdown_complete: bool = false
+    pub mcp_secret: str = ""
+    pub mcp_base_url: str = ""
+    pub worktree_root: str = ""
+    pub attachments_dir: str = ""
+    pub data_dir: str = ""
+    pub listen_addr: str = "127.0.0.1:7337"
+    pub fixed_token: str = ""
+    pub next_id: u64 = 0
+    pub next_seq: i64 = 0
+    pub hubs: std.SecureMap<str, ThreadHub>
+    pub turns: std.SecureMap<str, ActiveTurn>
+    pub jobs: Vec<EngineJob> = []
+    pub queues: std.SecureMap<str, PromptQueue>
+    pub tasks: std.SecureMap<str, DelegateTask>
+    pub wakes: std.SecureMap<str, Vec<str>>
+    pub questions: std.SecureMap<str, QuestionState>
+    pub usage: std.SecureMap<str, UsageRecord>
+    pub mirrors: std.SecureMap<str, NativeMirror>
+    pub workspace_uses: std.SecureMap<str, i64>
+    pub deleted: std.SecureMap<str, i64>
+    pub mcp_calls: std.SecureMap<str, i64>
+    pub worktree_repo_misses: std.SecureMap<str, i64>
+    pub app_events: Vec<types.EngineEvent> = []
+    pub app_head: u64 = 0
+    pub model_catalog: Vec<types.ModelInfo> = []
+    pub model_fallbacks: Vec<str> = []
+    pub model_catalog_loaded: bool = false
+    pub pairing: mobile.PairingBook
+    pub mobile: mobile.Manager
+    pub mobile_token: str = ""
+    pub mock_enabled: bool = false
+    pub mock: MockState
+    pub task_wait_limit_ms: i64 = DEFAULT_TASK_WAIT_LIMIT_MS
+    pub cancel_wait_ms: i64 = DEFAULT_CANCEL_WAIT_MS
+    pub question_wait_limit_ms: i64 = DEFAULT_QUESTION_WAIT_LIMIT_MS
+    pub wait_poll_ms: i64 = 5
+    pub worktree_cleanup: bool = true
+    pub last_prune_ms: i64 = 0
+    pub catalog_calls: u64 = 0
+    pub pending_child_events: Vec<(str, types.StreamEvent)> = []
+    pub pending_native_events: Vec<(str, types.ProviderKind, str, types.StreamEvent)> = []
+    pub pending_usage_events: Vec<(str, types.ProviderKind, str, types.UsageInfo)> = []
+}
+
+pub struct Engine {
+    priv state: Shared<Mutex<EngineState>>,
+    priv providers: ProviderSet,
+    priv wake: Shared<std.sync.WaitFlag>,
+    priv store: store.Store,
+}
+
+priv fn new_secure_map<V: Clone>() -> std.SecureMap<str, V> needs { std.sys.Random } fails { EngineError } {
+    try {
+        std.SecureMap.new<str, V>()?
+    } catch {
+        std.sys.IoError { .. } => fail EngineError.internal("secure map random source unavailable")
+    }
+}
+
+pub fn Engine.new(
+    s: store.Store,
+    options: EngineOptions,
+    providers: ProviderSet,
+) -> Engine
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { EngineError } {
+    let db_path = s.path()
+    let parent = std.path.parent(db_path) ?? "."
+    let data_dir = if options.data_dir.trim().is_empty() {
+        parent.clone()
+    } else {
+        options.data_dir.trim().clone()
+    }
+    let attachments_dir = if options.attachments_dir.trim().is_empty() {
+        std.path.join(data_dir, "attachments")
+    } else {
+        options.attachments_dir.trim().clone()
+    }
+    let worktree_root = if options.worktree_root.trim().is_empty() {
+        std.path.join(data_dir, "worktrees")
+    } else {
+        options.worktree_root.trim().clone()
+    }
+    let secret = if options.mcp_secret.trim().is_empty() {
+        let bytes = try {
+            std.sys.Random.bytes(32)? 
+        } catch {
+            std.os.Errno { .. } => fail EngineError.internal("random source unavailable for mcp secret")
+        }
+        std.enc.hex_str(bytes.view_of())
+    } else {
+        options.mcp_secret.trim().clone()
+    }
+    let mock_models = options.mock_models.clone()
+    let mock = MockState { models: mock_models }
+    let state_value = EngineState {
+        mcp_secret: secret,
+        mcp_base_url: options.mcp_base_url.trim().clone(),
+        worktree_root,
+        attachments_dir,
+        data_dir,
+        listen_addr: options.listen_addr.trim().clone(),
+        fixed_token: options.fixed_token.trim().clone(),
+        hubs: new_secure_map<ThreadHub>()?,
+        turns: new_secure_map<ActiveTurn>()?,
+        queues: new_secure_map<PromptQueue>()?,
+        tasks: new_secure_map<DelegateTask>()?,
+        wakes: new_secure_map<Vec<str>>()?,
+        questions: new_secure_map<QuestionState>()?,
+        usage: new_secure_map<UsageRecord>()?,
+        mirrors: new_secure_map<NativeMirror>()?,
+        workspace_uses: new_secure_map<i64>()?,
+        deleted: new_secure_map<i64>()?,
+        mcp_calls: new_secure_map<i64>()?,
+        worktree_repo_misses: new_secure_map<i64>()?,
+        pairing: mobile.PairingBook.new(),
+        mobile: mobile.Manager.new(options.listen_addr.trim().clone()),
+        mock_enabled: options.mock_enabled,
+        mock,
+        task_wait_limit_ms: options.task_wait_limit_ms,
+        cancel_wait_ms: options.cancel_wait_ms,
+        question_wait_limit_ms: options.question_wait_limit_ms,
+        wait_poll_ms: options.wait_poll_ms,
+        worktree_cleanup: options.worktree_cleanup,
+        last_prune_ms: now_ms(),
+    }
+    let state = Shared.new_mutex(state_value)
+    let wake = Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let owned = ProviderSet.share(providers)
+    Engine { state, providers: owned, wake, store: s.clone() }
+}
+
+pub fn Engine.share(e: Engine) -> Engine {
+    Engine {
+        state: Shared.share(e.state),
+        providers: ProviderSet.share(e.providers),
+        wake: Shared.share(e.wake),
+        store: e.store.clone(),
+    }
+}
+
+pub fn Engine.is_closed(e: Engine) -> bool {
+    Shared.with_mutex(e.state, { mut st => st.closed })
+}
+
+pub fn Engine.store_handle(e: Engine) -> store.Store {
+    e.store.clone()
+}
+
+pub fn Engine.notify_wake(e: Engine) {
+    Shared.with(e.wake, { wf => wf.notify_all() })
+}
+
+pub fn Engine.wait_for_change(e: Engine, timeout_ns: u64) -> bool {
+    Shared.with(e.wake, { wf => wf.wait_timeout(timeout_ns) })
+}
+
+/// Close the engine: stops mobile listeners, releases provider handles and
+/// drops the shared state. Idempotent caller invariant: call once after all
+/// workers have stopped.
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs, std.sys.Process } {
+    let Engine { state, providers, wake, store: _ } = move e
+    Shared.with_mutex(state, { mut st => {
+        mobile.Manager.close(mut st.mobile)
+    } })
+    std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+    let ProviderSet { opencode, acp, claude, codex } = move providers
+    match move opencode {
+        .Some(op) => {
+            op.close()
+        }
+        .None => ()
+    }
+    match move acp {
+        .Some(ap) => {
+            let _ = ap.close() ?? ()
+        }
+        .None => ()
+    }
+    match move claude {
+        .Some(cl) => {
+            let _ = cl.close() ?? ()
+        }
+        .None => ()
+    }
+    match move codex {
+        .Some(cx) => {
+            let _ = cx.close() ?? ()
+        }
+        .None => ()
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn prune_secure<V: Clone>(mut m: std.SecureMap<str, V>, keys: Vec<str>) {
+    for key in keys {
+        let _ = m.remove(key)
+    }
+}
+
+pub fn Engine.push_app_event(e: Engine, event: types.EngineEvent) {
+    Shared.with_mutex(e.state, { mut st => {
+        st.app_events.push(event.clone())
+        if st.app_events.len() > MAX_APP_EVENTS {
+            if st.app_head < st.app_events.len() - MAX_APP_EVENTS {
+                st.app_head = st.app_events.len() - MAX_APP_EVENTS
+            }
+        }
+        if st.app_head >= 128 {
+            let kept: Vec<types.EngineEvent> = []
+            for i in st.app_head..st.app_events.len() {
+                kept.push(st.app_events[i].clone())
+            }
+            st.app_events = kept
+            st.app_head = 0
+        }
+    } })
+}
+
+pub fn Engine.drain_app_events(e: Engine) -> Vec<types.EngineEvent> {
+    Shared.with_mutex(e.state, { mut st => {
+        let out: Vec<types.EngineEvent> = []
+        for i in st.app_head..st.app_events.len() {
+            out.push(st.app_events[i].clone())
+        }
+        st.app_events.clear()
+        st.app_head = 0
+        out
+    } })
+}
+
+pub fn Engine.enable_mock(e: Engine, models: Vec<types.ModelInfo>) {
+    Shared.with_mutex(e.state, { mut st => {
+        st.mock_enabled = true
+        st.mock.models = models.clone()
+        st.mock.scripts = []
+        st.mock.calls = []
+        st.mock.cancels = []
+        st.mock.answered = []
+        st.model_catalog_loaded = false
+        st.model_catalog = []
+        st.model_fallbacks = []
+    } })
+}
+
+pub fn Engine.mock_push_script(e: Engine, script: MockScript) {
+    Shared.with_mutex(e.state, { mut st => {
+        st.mock.scripts.push(script.clone())
+    } })
+}
+
+pub fn Engine.mock_set_quota(e: Engine, quota: Option<types.QuotaSnapshot>) {
+    Shared.with_mutex(e.state, { mut st => {
+        st.mock.quota = quota.clone()
+    } })
+}
+
+pub fn Engine.mock_calls(e: Engine) -> Vec<MockCall> {
+    Shared.with_mutex(e.state, { mut st => st.mock.calls.clone() })
+}
+
+pub fn Engine.mock_cancels(e: Engine) -> Vec<str> {
+    Shared.with_mutex(e.state, { mut st => st.mock.cancels.clone() })
+}
+
+pub fn Engine.mock_answered(e: Engine) -> Vec<str> {
+    Shared.with_mutex(e.state, { mut st => st.mock.answered.clone() })
+}
+
+pub fn Engine.next_id(e: Engine, prefix: str) -> str {
+    Shared.with_mutex(e.state, { mut st => {
+        st.next_id += 1
+        let out = prefix.clone()
+        out.push("_")
+        std.text.push_u64(mut out, st.next_id)
+        out
+    } })
+}

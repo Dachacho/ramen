@@ -1,0 +1,712 @@
+namespace engine
+
+pub const MCP_MAX_BODY_BYTES: u64 = 1_048_576
+pub const MCP_MAX_QUESTIONS: u64 = 8
+pub const MCP_MAX_OPTIONS: u64 = 12
+pub const MCP_MAX_QUESTION_BYTES: u64 = 2000
+pub const MCP_MAX_OPTION_BYTES: u64 = 500
+pub const MCP_MAX_WAIT_TASKS: u64 = 16
+
+pub struct McpRequest {
+    pub method: str = "POST"
+    pub thread_id_query: str = ""
+    pub key_query: str = ""
+    pub thread_id_header: str = ""
+    pub key_header: str = ""
+    pub body: str = ""
+}
+
+pub struct McpResponse {
+    pub status: u16 = 200
+    pub content_type: str = "application/json"
+    pub body: str = ""
+    pub headers: Vec<(str, str)> = []
+}
+
+priv struct McpError {
+    message: str = ""
+}
+
+priv fn mcp_const_eq(a: str, b: str) -> bool {
+    let diff: u8 = 0
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let ca: u8 = if i < a.len() { a.byte(i) } else { 0 }
+        let cb: u8 = if i < b.len() { b.byte(i) } else { 0 }
+        diff |= ca ^ cb
+    }
+    let len_diff: u64 = if a.len() == b.len() { 0 } else { 1 }
+    diff == 0 && len_diff == 0
+}
+
+priv fn mcp_authorized(e: Engine, req: McpRequest) -> bool {
+    let thread_id = first_nonempty(req.thread_id_query.clone(), req.thread_id_header.clone())
+    let key = first_nonempty(req.key_query.clone(), req.key_header.clone())
+    if thread_id.is_empty() || key.is_empty() {
+        return false
+    }
+    let secret = Shared.with_mutex(e.state, { mut st => st.mcp_secret.clone() })
+    if secret.is_empty() {
+        return false
+    }
+    if mcp_const_eq(key.clone(), secret.clone()) {
+        return false
+    }
+    let expected = Engine.mcp_key(e, thread_id)
+    if expected.is_empty() {
+        return false
+    }
+    mcp_const_eq(key, expected)
+}
+
+priv fn mcp_rpc_ok(id_raw: str, result_json: str) -> str {
+    let id_text = if id_raw.is_empty() { "null" } else { id_raw.clone() }
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_text)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+priv fn mcp_rpc_error(id_raw: str, code: i64, message: str) -> str {
+    let id_text = if id_raw.is_empty() { "null" } else { id_raw.clone() }
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_text)
+    out.push(",\"error\":{\"code\":")
+    out.push(std.text.show(code))
+    out.push(",\"message\":")
+    out.push(json_str(message))
+    out.push("}}")
+    out
+}
+
+priv fn mcp_tool_result(text: str, is_error: bool) -> str {
+    let out = "{\"content\":[{\"type\":\"text\",\"text\":"
+    out.push(json_str(text))
+    out.push("}],\"isError\":")
+    out.push(if is_error { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+priv fn mcp_delegate_status_json(status: DelegateStatus) -> str {
+    let out = "{\"taskId\":"
+    out.push(json_str(status.task_id.clone()))
+    out.push(",\"childThreadId\":")
+    out.push(json_str(status.child_thread_id.clone()))
+    out.push(",\"status\":")
+    out.push(json_str(status.status.clone()))
+    if !status.summary.is_empty() {
+        out.push(",\"summary\":")
+        out.push(json_str(status.summary.clone()))
+    }
+    if !status.error.is_empty() {
+        out.push(",\"error\":")
+        out.push(json_str(status.error.clone()))
+    }
+    match status.provider {
+        .Some(p) => {
+            out.push(",\"provider\":")
+            out.push(json_str(p.wire()))
+        }
+        .None => ()
+    }
+    if !status.model.is_empty() {
+        out.push(",\"model\":")
+        out.push(json_str(status.model.clone()))
+    }
+    if status.wait_timed_out {
+        out.push(",\"waitTimedOut\":true")
+    }
+    if !status.next.is_empty() {
+        out.push(",\"next\":")
+        out.push(json_str(status.next.clone()))
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_question_reply_json(reply: types.QuestionReply) -> str {
+    if reply.cancelled {
+        return "{\"cancelled\":true}"
+    }
+    let out = "{\"answers\":["
+    let first = true
+    for ans in reply.answers {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"question\":")
+        out.push(json_str(ans.question.clone()))
+        if ans.selected.len() > 0 {
+            out.push(",\"selected\":[")
+            let sfirst = true
+            for item in ans.selected {
+                if !sfirst {
+                    out.push(",")
+                }
+                sfirst = false
+                out.push(json_str(item.clone()))
+            }
+            out.push("]")
+        }
+        if !ans.other.is_empty() {
+            out.push(",\"other\":")
+            out.push(json_str(ans.other.clone()))
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn mcp_fail(message: str) -> McpError {
+    McpError { message: message.clone() }
+}
+
+priv fn mcp_check_object_fields(node: std.json.DocNode, allowed: Vec<str>) -> () needs { std.sys.Random } fails { McpError } {
+    if !node.is_object() {
+        fail mcp_fail("expected a JSON object")
+    }
+    let seen: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => fail mcp_fail("internal error")
+    }
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        let key = field.key_str()
+        if !contains_str(allowed.view_of(), key.clone()) {
+            fail mcp_fail("unknown field \"$key\"")
+        }
+        if seen.contains_str(key.clone()) {
+            fail mcp_fail("duplicate field \"$key\"")
+        }
+        seen.insert(key.clone(), true)
+    }
+}
+
+priv fn mcp_opt_str_field(node: std.json.DocNode, key: str) -> Option<str> fails { McpError } {
+    match node.get(key.clone()) {
+        .None => .None,
+        .Some(n) => {
+            if !n.is_str() {
+                fail mcp_fail("field \"$key\" must be a string")
+            }
+            .Some(n.as_str() ?? "")
+        }
+    }
+}
+
+priv fn mcp_required_str_field(node: std.json.DocNode, key: str) -> str fails { McpError } {
+    match (try { mcp_opt_str_field(node, key.clone())? }) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => fail mcp_fail("$key is required"),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn mcp_opt_bool_field(node: std.json.DocNode, key: str) -> bool fails { McpError } {
+    match node.get(key.clone()) {
+        .None => false,
+        .Some(n) => {
+            if !n.is_bool() {
+                fail mcp_fail("field \"$key\" must be a boolean")
+            }
+            n.as_bool() ?? false
+        }
+    }
+}
+
+priv fn mcp_tool_defs(summary: str) -> str {
+    let out = "[{\"name\":\"delegate_task\",\"description\":"
+    out.push(json_str("Create a child thread and run a task on another model. Returns immediately. Do not wait on or poll running tasks: when a task finishes, its result is sent to this thread as a new message, so dispatch everything you need, continue other work, and end your turn when none is left."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Short human-readable title for the delegated task."))
+    out.push("},\"task\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Full instruction for the child agent."))
+    out.push("},\"provider\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Optional target provider name (for example opencode, acp, claude, or codex). Inferred from model when omitted.$summary".clone()))
+    out.push("},\"model\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Optional model id, for example opencode-go/deepseek-v4.1-flash.$summary".clone()))
+    out.push("},\"cwd\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Optional absolute working directory; defaults to the parent thread cwd."))
+    out.push("},\"wait\":{\"type\":\"boolean\",\"description\":")
+    out.push(json_str("Only if this turn cannot continue without the result: block up to 45 s for it. A timeout returns waitTimedOut and does not cancel the child; its result still arrives as a new message."))
+    out.push("}},\"required\":[\"task\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"cancel_task\",\"description\":")
+    out.push(json_str("Cancel a running delegated task by task id."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"taskId\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Task id returned by delegate_task."))
+    out.push("}},\"required\":[\"taskId\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"task_result\",\"description\":")
+    out.push(json_str("Return the current status and summary of a delegated task. Set wait to true to block up to 45 s for it to finish."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"taskId\":{\"type\":\"string\",\"description\":")
+    out.push(json_str("Task id returned by delegate_task."))
+    out.push("},\"wait\":{\"type\":\"boolean\",\"description\":")
+    out.push(json_str("Block up to 45 s for the task to finish before returning its status and summary."))
+    out.push("}},\"required\":[\"taskId\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"wait_tasks\",\"description\":")
+    out.push(json_str("Wait up to 45 s for the listed delegated tasks and return their statuses and summaries in order. Usually unnecessary: finished results arrive as a new message on their own. Still-running tasks come back with waitTimedOut and keep running."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"taskIds\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":16,\"description\":")
+    out.push(json_str("Task ids returned by delegate_task."))
+    out.push(",\"items\":{\"type\":\"string\"}}},\"required\":[\"taskIds\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"ask_question\",\"description\":")
+    out.push(json_str("Ask the user one or more multiple-choice questions via an interactive popup in the UI and wait for their selection. Always include a recommended option first when applicable."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"description\":")
+    out.push(json_str("One or more questions to present to the user."))
+    out.push(",\"items\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"maxLength\":2000,\"description\":")
+    out.push(json_str("The question text shown to the user."))
+    out.push("},\"options\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":12,\"description\":")
+    out.push(json_str("Selectable options; put the recommended option first."))
+    out.push(",\"items\":{\"type\":\"string\",\"maxLength\":500}},\"is_multi_select\":{\"type\":\"boolean\",\"description\":")
+    out.push(json_str("Allow selecting more than one option."))
+    out.push("}},\"required\":[\"question\",\"options\"],\"additionalProperties\":false}}},\"required\":[\"questions\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"list_models\",\"description\":")
+    out.push(json_str("List live provider / model IDs for delegate_task. Optionally filter by provider and query."))
+    out.push(",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"provider\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"}}}}]")
+    out
+}
+
+priv fn mcp_call_tool(
+    e: Engine,
+    caller_thread: str,
+    tool_name: str,
+    args_opt: Option<std.json.DocNode>,
+) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { McpError } {
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if tool_name == "list_models" {
+        let pstr = ""
+        let qstr = ""
+        match args_opt {
+            .Some(args) => {
+                if !args.is_object() {
+                    fail mcp_fail("expected a JSON object")
+                }
+                match (try { mcp_check_object_fields(args, ["provider", "query"])? }) {
+                    .Ok(()) => (),
+                    .Err(err) => fail err,
+                }
+                let provider = match (try { mcp_opt_str_field(args, "provider")? }) {
+                    .Ok(v) => v,
+                    .Err(err) => fail err,
+                }
+                let query = match (try { mcp_opt_str_field(args, "query")? }) {
+                    .Ok(v) => v,
+                    .Err(err) => fail err,
+                }
+                pstr = match provider { .Some(v) => v, .None => "" }
+                qstr = match query { .Some(v) => v, .None => "" }
+            }
+            .None => ()
+        }
+        match (try { Engine.list_models_text(e, cwd, pstr.clone(), qstr.clone())? }) {
+            .Ok(text) => return mcp_tool_result(text.clone(), false),
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    let args = match args_opt {
+        .Some(n) => n,
+        .None => fail mcp_fail("missing arguments object"),
+    }
+    if !args.is_object() {
+        fail mcp_fail("missing arguments object")
+    }
+    if tool_name == "delegate_task" {
+        match (try { mcp_check_object_fields(args, ["title", "task", "provider", "model", "cwd", "wait"])? }) {
+            .Ok(()) => (),
+            .Err(err) => fail err,
+        }
+        let title = match (try { mcp_opt_str_field(args, "title")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let task = match (try { mcp_opt_str_field(args, "task")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let provider = match (try { mcp_opt_str_field(args, "provider")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let model = match (try { mcp_opt_str_field(args, "model")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let cwd_in = match (try { mcp_opt_str_field(args, "cwd")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let wait = match (try { mcp_opt_bool_field(args, "wait")? }) { .Ok(v) => v, .Err(err) => fail err }
+        let task_text = match task {
+            .Some(v) => v.trim().clone(),
+            .None => fail mcp_fail("task is required"),
+        }
+        if task_text.is_empty() {
+            fail mcp_fail("task is required")
+        }
+        let req = DelegateRequest {
+            parent_thread_id: caller_thread.clone(),
+            title: match title { .Some(v) => v.trim().clone(), .None => "" },
+            task: task_text,
+            provider: match provider { .Some(v) => v.trim().clone(), .None => "" },
+            model: match model { .Some(v) => v.trim().clone(), .None => "" },
+            cwd: match cwd_in { .Some(v) => v.trim().clone(), .None => "" },
+            wait,
+        }
+        match (try { Engine.delegate_task(e, req)? }) {
+            .Ok(status) => return mcp_tool_result(mcp_delegate_status_json(status.clone()), false),
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    if tool_name == "cancel_task" {
+        match (try { mcp_check_object_fields(args, ["taskId"])? }) { .Ok(()) => (), .Err(err) => fail err }
+        let task_id = match (try { mcp_required_str_field(args, "taskId")? }) { .Ok(v) => v.trim().clone(), .Err(err) => fail err }
+        if task_id.is_empty() {
+            fail mcp_fail("taskId is required")
+        }
+        match (try { Engine.cancel_task(e, caller_thread.clone(), task_id.clone())? }) {
+            .Ok(status) => return mcp_tool_result(mcp_delegate_status_json(status.clone()), false),
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    if tool_name == "task_result" {
+        match (try { mcp_check_object_fields(args, ["taskId", "wait"])? }) { .Ok(()) => (), .Err(err) => fail err }
+        let task_id = match (try { mcp_required_str_field(args, "taskId")? }) { .Ok(v) => v.trim().clone(), .Err(err) => fail err }
+        let wait = match (try { mcp_opt_bool_field(args, "wait")? }) { .Ok(v) => v, .Err(err) => fail err }
+        if task_id.is_empty() {
+            fail mcp_fail("taskId is required")
+        }
+        let outcome: Result<DelegateStatus, EngineError> = if wait {
+            try { Result.Ok(Engine.wait_task(e, caller_thread.clone(), task_id.clone())?) } catch { err => Result.Err(err) }
+        } else {
+            try { Result.Ok(Engine.task_result(e, caller_thread.clone(), task_id.clone())?) } catch { err => Result.Err(err) }
+        }
+        match outcome {
+            .Ok(status) => return mcp_tool_result(mcp_delegate_status_json(status.clone()), false),
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    if tool_name == "wait_tasks" {
+        match (try { mcp_check_object_fields(args, ["taskIds"])? }) { .Ok(()) => (), .Err(err) => fail err }
+        let ids_node = match args.get("taskIds") {
+            .Some(n) => n,
+            .None => fail mcp_fail("taskIds is required"),
+        }
+        if !ids_node.is_array() {
+            fail mcp_fail("taskIds must be an array")
+        }
+        let task_ids: Vec<str> = []
+        let it = ids_node.elems()
+        while it.next(ids_node) is .Some(elem) {
+            if !elem.is_str() {
+                fail mcp_fail("taskIds items must be strings")
+            }
+            let raw = elem.as_str() ?? ""
+            let trimmed = raw.trim().clone()
+            if trimmed.is_empty() {
+                fail mcp_fail("taskIds must not contain empty items")
+            }
+            task_ids.push(trimmed)
+        }
+        if task_ids.len() == 0 {
+            fail mcp_fail("taskIds is required")
+        }
+        if task_ids.len() > MCP_MAX_WAIT_TASKS {
+            fail mcp_fail("taskIds must contain at most 16 items")
+        }
+        match (try { Engine.wait_tasks(e, caller_thread.clone(), task_ids.clone())? }) {
+            .Ok(results) => {
+                let json = "{\"results\":["
+                let first = true
+                for st in results {
+                    if !first {
+                        json.push(",")
+                    }
+                    first = false
+                    json.push(mcp_delegate_status_json(st.clone()))
+                }
+                json.push("]}")
+                return mcp_tool_result(json, false)
+            }
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    if tool_name == "ask_question" {
+        match (try { mcp_check_object_fields(args, ["questions"])? }) { .Ok(()) => (), .Err(err) => fail err }
+        let qs_node = match args.get("questions") {
+            .Some(n) => n,
+            .None => fail mcp_fail("questions is required"),
+        }
+        if !qs_node.is_array() {
+            fail mcp_fail("questions must be an array")
+        }
+        let qitems: Vec<types.QuestionItem> = []
+        let it = qs_node.elems()
+        let mut_count: u64 = 0
+        while it.next(qs_node) is .Some(elem) {
+            mut_count += 1
+            if mut_count > MCP_MAX_QUESTIONS {
+                fail mcp_fail("questions must contain at most 8 items")
+            }
+            match (try { mcp_check_object_fields(elem, ["question", "options", "is_multi_select"])? }) {
+                .Ok(()) => (),
+                .Err(err) => fail err,
+            }
+            let question = match (try { mcp_required_str_field(elem, "question")? }) { .Ok(v) => v, .Err(err) => fail err }
+            let qtrim = question.trim().clone()
+            if qtrim.is_empty() {
+                fail mcp_fail("questions[$mut_count].question is required")
+            }
+            if qtrim.len() > MCP_MAX_QUESTION_BYTES {
+                fail mcp_fail("questions must have question text at most 2000 bytes")
+            }
+            let opts_node = match elem.get("options") {
+                .Some(n) => n,
+                .None => fail mcp_fail("questions options must contain at least 1 item"),
+            }
+            if !opts_node.is_array() {
+                fail mcp_fail("questions options must be an array")
+            }
+            let opts: Vec<str> = []
+            let oit = opts_node.elems()
+            let mut_ocount: u64 = 0
+            while oit.next(opts_node) is .Some(opt) {
+                mut_ocount += 1
+                if mut_ocount > MCP_MAX_OPTIONS {
+                    fail mcp_fail("questions options must contain at most 12 items")
+                }
+                if !opt.is_str() {
+                    fail mcp_fail("questions options must be strings")
+                }
+                let otext = (opt.as_str() ?? "").trim().clone()
+                if otext.is_empty() {
+                    fail mcp_fail("questions options must not be empty")
+                }
+                if otext.len() > MCP_MAX_OPTION_BYTES {
+                    fail mcp_fail("questions options must be at most 500 bytes")
+                }
+                opts.push(otext)
+            }
+            if opts.len() == 0 {
+                fail mcp_fail("questions options must contain at least 1 item")
+            }
+            let multi = match (try { mcp_opt_bool_field(elem, "is_multi_select")? }) { .Ok(v) => v, .Err(err) => fail err }
+            qitems.push(types.QuestionItem {
+                question: qtrim,
+                options: opts,
+                is_multi_select: multi,
+            })
+        }
+        if qitems.len() == 0 {
+            fail mcp_fail("questions is required")
+        }
+        match (try { Engine.ask_question_mcp(e, caller_thread.clone(), qitems.clone())? }) {
+            .Ok(reply) => return mcp_tool_result(mcp_question_reply_json(reply.clone()), false),
+            .Err(err) => return mcp_tool_result(err.message(), true),
+        }
+    }
+    fail mcp_fail("unknown tool: $tool_name")
+}
+
+pub fn Engine.handle_mcp(
+    e: Engine,
+    req: McpRequest,
+) -> McpResponse
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    if req.method != "POST" {
+        return McpResponse {
+            status: 405,
+            content_type: "application/json",
+            body: "{\"error\":\"method not allowed\"}",
+            headers: [("Allow", "POST")],
+        }
+    }
+    if !mcp_authorized(e, req.clone()) {
+        return McpResponse {
+            status: 401,
+            content_type: "application/json",
+            body: "{\"error\":\"unauthorized\"}",
+            headers: [],
+        }
+    }
+    if req.body.len() > MCP_MAX_BODY_BYTES {
+        return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error("null", -32700, "parse error: request body too large"),
+            headers: [],
+        }
+    }
+    let doc = match (try { std.json.Doc.parse(req.body.clone())? }) {
+        .Ok(d) => d,
+        .Err(_) => return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error("null", -32700, "parse error"),
+            headers: [],
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error("null", -32600, "invalid JSON-RPC 2.0 request"),
+            headers: [],
+        }
+    }
+    // Strict top-level fields.
+    let seen_top: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return McpResponse { status: 200, content_type: "application/json", body: mcp_rpc_error("null", -32603, "internal error"), headers: [] }
+    }
+    let mut_bad = false
+    let it_fields = root.fields()
+    while it_fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if !contains_str(["jsonrpc", "id", "method", "params"], key.clone()) {
+            mut_bad = true
+        }
+        if seen_top.contains_str(key.clone()) {
+            mut_bad = true
+        }
+        seen_top.insert(key.clone(), true)
+    }
+    if mut_bad {
+        return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error("null", -32600, "invalid JSON-RPC 2.0 request"),
+            headers: [],
+        }
+    }
+    let jsonrpc_node = root.get("jsonrpc")
+    let method_node = root.get("method")
+    let mut_id_raw = "null"
+    let mut_has_id = false
+    let mut_id_valid = true
+    let id_node_opt = root.get("id")
+    match id_node_opt {
+        .Some(id_node) => {
+            mut_has_id = true
+            if id_node.is_str() || id_node.is_number() || id_node.is_null() {
+                mut_id_raw = std.text.from_utf8_lossy(id_node.raw_bytes())
+            } else {
+                mut_id_valid = false
+            }
+        }
+        .None => ()
+    }
+    if !mut_id_valid {
+        return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error("null", -32600, "invalid JSON-RPC id: must be a string, number, or null"),
+            headers: [],
+        }
+    }
+    let mut_jsonrpc_ok = false
+    match jsonrpc_node {
+        .Some(n) => {
+            if n.is_str() && (n.as_str() ?? "") == "2.0" {
+                mut_jsonrpc_ok = true
+            }
+        }
+        .None => ()
+    }
+    let mut_method = ""
+    match method_node {
+        .Some(n) => {
+            if n.is_str() {
+                mut_method = (n.as_str() ?? "").trim().clone()
+            }
+        }
+        .None => ()
+    }
+    let error_id = if mut_has_id { mut_id_raw.clone() } else { "null" }
+    if !mut_jsonrpc_ok || mut_method.is_empty() {
+        return McpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: mcp_rpc_error(error_id, -32600, "invalid JSON-RPC 2.0 request"),
+            headers: [],
+        }
+    }
+    if !mut_has_id {
+        return McpResponse {
+            status: 202,
+            content_type: "application/json",
+            body: "",
+            headers: [],
+        }
+    }
+    let response_body = if mut_method == "initialize" {
+        let result = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"ramen\",\"version\":\"0.1.0\"}}"
+        mcp_rpc_ok(mut_id_raw.clone(), result)
+    } else if mut_method == "ping" {
+        mcp_rpc_ok(mut_id_raw.clone(), "{}")
+    } else if mut_method == "tools/list" {
+        let cwd = std.sys.Env.var("PWD") ?? ""
+        let summary = Engine.model_summary(e, cwd)
+        let tools = mcp_tool_defs(summary)
+        let result = "{\"tools\":"
+        result.push(tools)
+        result.push("}")
+        mcp_rpc_ok(mut_id_raw.clone(), result.clone())
+    } else if mut_method == "tools/call" {
+        match root.get("params") {
+            .None => mcp_rpc_error(mut_id_raw.clone(), -32602, "missing tool call params"),
+            .Some(params) => {
+                if !params.is_object() {
+                    mcp_rpc_error(mut_id_raw.clone(), -32602, "invalid tool call params")
+                } else {
+                    let mut_bad_params = ""
+                    let seen_params: std.SecureMap<str, bool> = try {
+                        std.SecureMap.new<str, bool>()?
+                    } catch {
+                        std.sys.IoError { .. } => return McpResponse { status: 200, content_type: "application/json", body: mcp_rpc_error(mut_id_raw.clone(), -32603, "internal error"), headers: [] }
+                    }
+                    let pit = params.fields()
+                    while pit.next(params) is .Some(field) {
+                        let key = field.key_str()
+                        if !contains_str(["name", "arguments"], key.clone()) {
+                            mut_bad_params = "unknown field \"$key\"".clone()
+                        }
+                        if seen_params.contains_str(key.clone()) {
+                            mut_bad_params = "duplicate field \"$key\"".clone()
+                        }
+                        seen_params.insert(key.clone(), true)
+                    }
+                    if !mut_bad_params.is_empty() {
+                        mcp_rpc_error(mut_id_raw.clone(), -32602, "invalid tool call params: $mut_bad_params".clone())
+                    } else {
+                        let name = match params.get("name") {
+                            .Some(n) => {
+                                if n.is_str() {
+                                    (n.as_str() ?? "").trim().clone()
+                                } else {
+                                    ""
+                                }
+                            }
+                            .None => "",
+                        }
+                        if name.is_empty() {
+                            mcp_rpc_error(mut_id_raw.clone(), -32602, "tool name is required")
+                        } else {
+                            let args_opt = params.get("arguments")
+                            let call_result: Result<str, McpError> = try {
+                                Result.Ok(mcp_call_tool(e, first_nonempty(req.thread_id_query.clone(), req.thread_id_header.clone()), name.clone(), args_opt)?)
+                            } catch {
+                                err => Result.Err(err)
+                            }
+                            match call_result {
+                                .Ok(result) => mcp_rpc_ok(mut_id_raw.clone(), result.clone()),
+                                .Err(err) => mcp_rpc_error(mut_id_raw.clone(), -32602, err.message.clone()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let message = "method not found: $mut_method"
+        mcp_rpc_error(mut_id_raw.clone(), -32601, message)
+    }
+    McpResponse {
+        status: 200,
+        content_type: "application/json",
+        body: response_body,
+        headers: [],
+    }
+}
