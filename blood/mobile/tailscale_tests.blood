@@ -1,0 +1,46 @@
+namespace mobile
+
+test "tailscale status JSON parsing" {
+    let ok = parse_status_json(r#"{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."},"User":{"1":{"LoginName":"owner@example.com"},"2":{"LoginName":"other@example.com"}}}"#)
+    assert ok.installed && ok.running
+    assert ok.dns_name == "box.tailnet.ts.net"
+    assert ok.owner_login == "owner@example.com"
+    assert ok.error == ""
+
+    let numeric = parse_status_json(r#"{"BackendState":"Running","Self":{"UserID":4242,"DNSName":"box.tailnet.ts.net."},"User":{"4242":{"LoginName":"  boss@example.com  "}}}"#)
+    assert numeric.owner_login == "boss@example.com"
+
+    let missing_user = parse_status_json(r#"{"BackendState":"Running","Self":{"UserID":1,"DNSName":"box.tailnet.ts.net."}}"#)
+    assert missing_user.running && missing_user.dns_name == "box.tailnet.ts.net"
+    assert missing_user.owner_login == ""
+
+    let stopped = parse_status_json(r#"{"BackendState":"Stopped","Self":{"DNSName":"box.tailnet.ts.net."}}"#)
+    assert stopped.installed && !stopped.running
+    assert stopped.dns_name == "box.tailnet.ts.net"
+
+    let bad = parse_status_json("{")
+    assert bad.installed && !bad.running
+    assert bad.error.contains("parse tailscale status")
+}
+
+test "tailscale serve args and HTTPS URL" {
+    let args = serve_args(7337)
+    assert args.len() == 3
+    assert args[0] == "serve"
+    assert args[1] == "--https=443"
+    assert args[2] == "http://127.0.0.1:7337"
+    assert tailscale_https_url("box.tailnet.ts.net.") == "https://box.tailnet.ts.net"
+}
+
+test "tailscale consent URL and readiness detection" {
+    assert find_consent_url("To enable Serve, visit: https://login.tailscale.com/f/serve?node=abc123\n") == Option.Some("https://login.tailscale.com/f/serve?node=abc123")
+    assert find_consent_url("\x1b[1mEnable at https://login.tailscale.com/f/serve?node=xyz.\x1b[0m") == Option.Some("https://login.tailscale.com/f/serve?node=xyz")
+    assert find_consent_url("Available within your tailnet:\nhttps://box.tailnet.ts.net") is .None
+
+    assert serve_ready("Available within your tailnet:", "box.tailnet.ts.net")
+    assert serve_ready("Serving at https://box.tailnet.ts.net", "box.tailnet.ts.net")
+    assert serve_ready("serving at HTTPS://BOX.tailnet.ts.net", "box.tailnet.ts.net")
+    assert !serve_ready("starting...", "box.tailnet.ts.net")
+    assert serve_ready("Available within your tailnet:", "")
+    assert !serve_ready("starting...", "")
+}

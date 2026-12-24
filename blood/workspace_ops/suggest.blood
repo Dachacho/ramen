@@ -1,0 +1,766 @@
+namespace workspace_ops
+
+pub const MAX_COMMIT_SUBJECT_CHARS: u64 = 72
+pub const MAX_SUGGEST_DIFF_BYTES: u64 = 12 << 10
+pub const MAX_UNTRACKED_PREVIEW_BYTES: u64 = 1024
+pub const MAX_UNTRACKED_PREVIEW_FILES: u64 = 4
+
+/// One changed path parsed from git status or name-status output.
+@derive(Eq, Show)
+pub struct ChangedFile {
+    pub status: str = ""
+    pub path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CommitSuggestion {
+    pub message: str = ""
+    pub source: str = "deterministic"
+}
+
+@derive(Eq, Show)
+pub struct PRSuggestion {
+    pub title: str = ""
+    pub body: str = ""
+    pub source: str = "deterministic"
+}
+
+@derive(Eq, Show)
+pub struct PRText {
+    pub title: str = ""
+    pub body: str = ""
+}
+
+/// Rejects base refs that could parse as git options or contain control bytes.
+pub fn validate_git_suggest_base(base: str) -> Option<str> {
+    if base.is_empty() {
+        return .None
+    }
+    if base.starts_with("-") {
+        return .Some("invalid base ref \"$base\": must not start with '-'")
+    }
+    if base.contains("\x00") || base.contains("\n") || base.contains("\r") {
+        return .Some("invalid base ref \"$base\": contains control characters")
+    }
+    .None
+}
+
+pub fn parse_porcelain_files(out: str) -> Vec<ChangedFile> {
+    let files: Vec<ChangedFile> = []
+    for line in out.split("\n") {
+        if line.len() < 4 {
+            continue
+        }
+        let xy = slice_owned(line, 0, 2)
+        let raw_path = slice_owned(line, 3, line.len()).trim()
+        let stripped = match find_substr(raw_path, " -> ") {
+            .Some(idx) => slice_owned(raw_path, idx + 4, raw_path.len()).trim(),
+            .None => raw_path,
+        }
+        let p = trim_quotes(stripped)
+        if p.is_empty() {
+            continue
+        }
+        let status = if xy == "??" || xy.contains("A") {
+            "A"
+        } else if xy.contains("R") {
+            "R"
+        } else if xy.contains("D") {
+            "D"
+        } else {
+            "M"
+        }
+        files.push(ChangedFile { status: status.clone(), path: p })
+    }
+    files
+}
+
+pub fn parse_name_status_files(out: str) -> Vec<ChangedFile> {
+    let files: Vec<ChangedFile> = []
+    for line in out.split("\n") {
+        let fields = line.trim().split("\t")
+        if fields.len() < 2 {
+            continue
+        }
+        let code = fields.get(0) ?? ""
+        let p = fields.get(fields.len() - 1) ?? ""
+        let status = if code.starts_with("A") {
+            "A"
+        } else if code.starts_with("D") {
+            "D"
+        } else if code.starts_with("R") {
+            "R"
+        } else {
+            "M"
+        }
+        files.push(ChangedFile { status: status.clone(), path: p })
+    }
+    files
+}
+
+pub fn find_substr(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if s.len() < needle.len() {
+        return .None
+    }
+    let at = 0
+    while at + needle.len() <= s.len() {
+        let found = try {
+            s.find_from(needle, at)?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        return .Some(found)
+    }
+    .None
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '"' {
+        start += 1
+    }
+    let e = end
+    while e > start && s.byte(e - 1) == '"' {
+        e -= 1
+    }
+    slice_owned(s, start, e)
+}
+
+priv fn trim_choice(s: str, chars: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && chars.contains(slice_owned(s, start, start + 1)) {
+        start += 1
+    }
+    let e = end
+    while e > start && chars.contains(slice_owned(s, e - 1, e)) {
+        e -= 1
+    }
+    slice_owned(s, start, e)
+}
+
+pub fn non_empty_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return s.clone()
+    }
+    let count: u64 = 0
+    for _c in s.chars() {
+        count += 1
+    }
+    if count <= max_chars {
+        return s.clone()
+    }
+    let out = ""
+    let taken: u64 = 0
+    for c in s.chars() {
+        if taken >= max_chars - 1 {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        taken += 1
+    }
+    "${out.trim()}…"
+}
+
+pub fn truncate_utf8(s: str, max_bytes: i64) -> str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    let max = max_bytes.to_u64()
+    if s.len() <= max {
+        return s.clone()
+    }
+    let cut = std.text.floor_char_boundary(s, max)
+    slice_owned(s, 0, cut)
+}
+
+priv fn is_generic_root_dir(dir: str) -> bool {
+    let low = std.text.ascii_lower_str(dir)
+    if low == "internal" || low == "pkg" || low == "cmd" || low == "src" || low == "lib" {
+        return true
+    }
+    low == "app" || low == "packages" || low == "apps"
+}
+
+priv fn sanitize_scope(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let buf = std.bytes.Bytes.new()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            buf.push_byte(b)
+        }
+    }
+    // Bytes are ASCII by construction.
+    buf.to_str() ?? ""
+}
+
+pub fn format_commit_from_files(files: Vec<ChangedFile>) -> str {
+    if files.is_empty() {
+        return "chore: update files"
+    }
+    let commit_type = infer_commit_type(files)
+    let scope = infer_commit_scope(files)
+    let verb = infer_commit_verb(files)
+    let summary = "$verb ${format_file_list(files)}"
+    let prefix = if scope.is_empty() {
+        "$commit_type: "
+    } else {
+        "$commit_type($scope): "
+    }
+    truncate_chars("$prefix$summary", MAX_COMMIT_SUBJECT_CHARS)
+}
+
+priv fn infer_commit_type(files: Vec<ChangedFile>) -> str {
+    let all_docs = true
+    let all_tests = true
+    let all_config = true
+    let all_added = true
+    for f in files {
+        if !is_doc_path(f.path) { all_docs = false }
+        if !is_test_path(f.path) { all_tests = false }
+        if !is_config_path(f.path) { all_config = false }
+        if f.status != "A" { all_added = false }
+    }
+    if all_docs { return "docs" }
+    if all_tests { return "test" }
+    if all_config { return "chore" }
+    if all_added { return "feat" }
+    "chore"
+}
+
+priv fn infer_commit_verb(files: Vec<ChangedFile>) -> str {
+    let all_a = true
+    let all_d = true
+    let all_r = true
+    for f in files {
+        if f.status != "A" { all_a = false }
+        if f.status != "D" { all_d = false }
+        if f.status != "R" { all_r = false }
+    }
+    if all_a { return "add" }
+    if all_d { return "remove" }
+    if all_r { return "rename" }
+    "update"
+}
+
+pub fn path_dir_lexical(p: str) -> str {
+    match last_index_of_byte(p, '/') {
+        .Some(0) => "/",
+        .Some(idx) => slice_owned(p, 0, idx),
+        .None => ".",
+    }
+}
+
+pub fn path_base_lexical(p: str) -> str {
+    match last_index_of_byte(p, '/') {
+        .Some(idx) => slice_owned(p, idx + 1, p.len()),
+        .None => p.clone(),
+    }
+}
+
+pub fn path_ext_lexical(p: str) -> str {
+    let base = path_base_lexical(p)
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == '.' {
+            return slice_owned(base, i, base.len())
+        }
+    }
+    ""
+}
+
+priv fn infer_commit_scope(files: Vec<ChangedFile>) -> str {
+    let common: Vec<str> = []
+    let first = true
+    for f in files {
+        let dir = path_dir_lexical(f.path)
+        if dir == "." || dir == "/" {
+            return ""
+        }
+        let parts = dir.split("/")
+        if first {
+            first = false
+            for part in parts {
+                common.push(part.clone())
+            }
+            continue
+        }
+        let n: u64 = 0
+        while n < common.len() && n < parts.len() {
+            let left = match common.get_view(n) {
+                .Some(v) => v.clone(),
+                .None => break,
+            }
+            let right = match parts.get_view(n) {
+                .Some(v) => v.clone(),
+                .None => break,
+            }
+            if left != right {
+                break
+            }
+            n += 1
+        }
+        common.truncate(n)
+        if common.is_empty() {
+            return ""
+        }
+    }
+    if common.is_empty() {
+        return ""
+    }
+    let scope = match common.get_view(0) {
+        .Some(v) => v.clone(),
+        .None => return "",
+    }
+    if is_generic_root_dir(scope) && common.len() > 1 {
+        scope = match common.get_view(1) {
+            .Some(v) => v.clone(),
+            .None => scope,
+        }
+    }
+    let clean = sanitize_scope(scope)
+    if clean.len() > 20 {
+        return ""
+    }
+    clean
+}
+
+priv fn format_file_list(files: Vec<ChangedFile>) -> str {
+    let names: Vec<str> = []
+    for f in files {
+        let name = path_base_lexical(f.path)
+        let dup = for existing in names {
+            if existing == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            names.push(name)
+        }
+    }
+    if names.is_empty() { return "files" }
+    if names.len() == 1 {
+        return names.get(0) ?? "files"
+    }
+    if names.len() == 2 {
+        let a = names.get(0) ?? ""
+        let b = names.get(1) ?? ""
+        return "$a and $b"
+    }
+    let a = names.get(0) ?? ""
+    let b = names.get(1) ?? ""
+    "$a, $b and ${names.len() - 2} more files"
+}
+
+priv fn is_doc_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    let base = path_base_lexical(low)
+    if low.starts_with("docs/") || base.starts_with("readme") || base.starts_with("changelog") || base == "license" {
+        return true
+    }
+    let ext = path_ext_lexical(low)
+    ext == ".md" || ext == ".mdx" || ext == ".rst" || ext == ".txt"
+}
+
+priv fn is_test_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    let base = path_base_lexical(low)
+    if low.contains("/tests/") || low.contains("/__tests__/") || low.starts_with("tests/") || low.starts_with("e2e/") {
+        return true
+    }
+    base.ends_with("_test.go") || base.contains(".test.") || base.contains(".spec.")
+}
+
+priv fn is_config_path(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    let base = path_base_lexical(low)
+    if low.starts_with(".github/") {
+        return true
+    }
+    if base == "makefile" || base == "dockerfile" || base == "go.mod" || base == "go.sum" {
+        return true
+    }
+    if base == "package.json" || base == "package-lock.json" || base == "pnpm-lock.yaml" {
+        return true
+    }
+    if base == "yarn.lock" || base == "cargo.toml" || base == "cargo.lock" {
+        return true
+    }
+    let ext = path_ext_lexical(low)
+    ext == ".yml" || ext == ".yaml" || ext == ".toml" || ext == ".ini" || ext == ".cfg"
+}
+
+pub fn branch_range(cwd: str, base: str) -> str needs { std.sys.Process } {
+    if !base.is_empty() && validate_git_suggest_base(base) is .None {
+        if git_succeeds(cwd, ["rev-parse", "--verify", "--end-of-options", base.clone()]) {
+            return "$base..HEAD"
+        }
+    }
+    if git_succeeds(cwd, ["rev-parse", "--verify", "HEAD~1"]) {
+        return "HEAD~1..HEAD"
+    }
+    ""
+}
+
+pub fn diff_range(base: str) -> str {
+    if !base.is_empty() && validate_git_suggest_base(base) is .None {
+        return "$base...HEAD"
+    }
+    "HEAD~1..HEAD"
+}
+
+pub fn collect_pr_context(cwd: str, base: str) -> str needs { std.sys.Process } {
+    let out = ""
+    let branch = current_branch(cwd)
+    if !branch.is_empty() {
+        out.push("Branch: $branch\n")
+    }
+    if !base.is_empty() && validate_git_suggest_base(base) is .None {
+        out.push("Base: $base\n")
+    }
+    let range = branch_range(cwd, base)
+    if !range.is_empty() {
+        let commits = git_run(cwd, ["log", "--max-count=20", "--format=- %s", range]) ?? ""
+        if !commits.is_empty() {
+            out.push("\nCommits:\n")
+            out.push(truncate_utf8(commits, 2048))
+            out.push("\n")
+        }
+        let stat_ref = diff_range(base)
+        let stat = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--stat", stat_ref]) ?? ""
+        if !stat.is_empty() {
+            out.push("\nDiff stat:\n")
+            out.push(truncate_utf8(stat, 2048))
+            out.push("\n")
+        }
+        let diff = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", diff_range(base)]) ?? ""
+        if !diff.is_empty() {
+            out.push("\nDiff:\n")
+            out.push(truncate_utf8(diff, MAX_SUGGEST_DIFF_BYTES.to_i64() - out.len().to_i64()))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn append_untracked_previews(mut b: str, dir: str, files: Vec<ChangedFile>) needs { std.sys.Fs } {
+    let added: u64 = 0
+    for f in files {
+        if f.status != "A" || added >= MAX_UNTRACKED_PREVIEW_FILES {
+            continue
+        }
+        if b.len() >= MAX_SUGGEST_DIFF_BYTES {
+            return
+        }
+        let full = join_path(dir, f.path)
+        let info = try {
+            std.sys.Fs.stat(full)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if info.kind != .File || info.len == 0 {
+            continue
+        }
+        let data = match read_prefix_nofollow(full, 4096) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if scan_binary_prefix(data, 512) {
+            continue
+        }
+        let text = std.text.from_utf8_lossy(data)
+        let remaining = MAX_SUGGEST_DIFF_BYTES.to_i64() - b.len().to_i64()
+        let cap = std.num.min(MAX_UNTRACKED_PREVIEW_BYTES.to_i64(), remaining)
+        let preview = truncate_utf8(text, cap)
+        b.push("\nNew file ${f.path}:\n$preview\n")
+        added += 1
+    }
+}
+
+priv fn scan_binary_prefix(data: Vec<u8>, limit: u64) -> bool {
+    let n = std.num.min(data.len(), limit)
+    for i in 0..n {
+        if data[i] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn collect_commit_context(cwd: str, base: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let out = ""
+    let status = git_run(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]) ?? ""
+    if !status.is_empty() {
+        out.push("Status:\n")
+        out.push(truncate_utf8(status, 2048))
+        out.push("\n\n")
+        let mut_diff = try {
+            git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"])?
+        } catch {
+            Error { .. } => {
+                let staged = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--"]) ?? ""
+                let unstaged = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--"]) ?? ""
+                "$staged\n$unstaged".trim()
+            },
+        }
+        if !mut_diff.is_empty() {
+            out.push("Diff:\n")
+            out.push(truncate_utf8(mut_diff, MAX_SUGGEST_DIFF_BYTES.to_i64() - out.len().to_i64()))
+            out.push("\n")
+        }
+        append_untracked_previews(mut out, cwd, parse_porcelain_files(status))
+        return out
+    }
+    collect_pr_context(cwd, base)
+}
+
+/// Deterministic Conventional Commit suggestion derived from git state.
+pub fn suggest_commit_deterministic(cwd: str, base: str) -> str needs { std.sys.Process } {
+    let status = git_run(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]) ?? ""
+    if !status.is_empty() {
+        return format_commit_from_files(parse_porcelain_files(status))
+    }
+    let range = branch_range(cwd, base)
+    if !range.is_empty() {
+        let subjects = git_run(cwd, ["log", "--max-count=10", "--format=%s", range]) ?? ""
+        if !subjects.is_empty() {
+            let lines = non_empty_lines(subjects)
+            if lines.len() == 1 {
+                let first = lines.get(0) ?? ""
+                return truncate_chars(first, MAX_COMMIT_SUBJECT_CHARS)
+            }
+        }
+        let ns = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", diff_range(base)]) ?? ""
+        if !ns.is_empty() {
+            let msg = format_commit_from_files(parse_name_status_files(ns))
+            if !msg.is_empty() {
+                return msg
+            }
+        }
+    }
+    let last = git_run(cwd, ["log", "-1", "--format=%s"]) ?? ""
+    if !last.is_empty() {
+        return truncate_chars(last.trim(), MAX_COMMIT_SUBJECT_CHARS)
+    }
+    "chore: update files"
+}
+
+pub fn suggest_pr_deterministic(cwd: str, base: str) -> PRSuggestion needs { std.sys.Process } {
+    let commits: Vec<str> = []
+    let range = branch_range(cwd, base)
+    if !range.is_empty() {
+        let subjects = git_run(cwd, ["log", "--max-count=20", "--format=%s", range]) ?? ""
+        let lines = non_empty_lines(subjects)
+        for i in 0..lines.len() {
+            commits.push(lines.get(i) ?? "")
+        }
+    }
+    let mut_title = ""
+    if commits.len() == 1 {
+        let first = commits.get(0) ?? ""
+        mut_title = truncate_chars(first, MAX_COMMIT_SUBJECT_CHARS)
+    } else if !base.is_empty() && validate_git_suggest_base(base) is .None {
+        let ns = git_run(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", diff_range(base)]) ?? ""
+        if !ns.is_empty() {
+            mut_title = format_commit_from_files(parse_name_status_files(ns))
+        }
+    }
+    if mut_title.is_empty() && !commits.is_empty() {
+        let first = commits.get(0) ?? ""
+        mut_title = truncate_chars(first, MAX_COMMIT_SUBJECT_CHARS)
+    }
+    if mut_title.is_empty() {
+        let last = git_run(cwd, ["log", "-1", "--format=%s"]) ?? ""
+        if !last.is_empty() {
+            mut_title = truncate_chars(last.trim(), MAX_COMMIT_SUBJECT_CHARS)
+        } else {
+            mut_title = "Update branch"
+        }
+    }
+    let mut_body = ""
+    if !commits.is_empty() {
+        mut_body.push("## Changes\n")
+        for c in commits {
+            mut_body.push("- $c\n")
+        }
+    }
+    PRSuggestion { title: mut_title, body: mut_body.trim(), source: "deterministic" }
+}
+
+pub fn suggest_commit(cwd: str, base: str) -> CommitSuggestion needs { std.sys.Process } {
+    CommitSuggestion { message: suggest_commit_deterministic(cwd, base), source: "deterministic" }
+}
+
+pub fn suggest_pr(cwd: str, base: str) -> PRSuggestion needs { std.sys.Process } {
+    suggest_pr_deterministic(cwd, base)
+}
+
+pub fn strip_code_fence(s: str) -> str {
+    if !s.starts_with("```") {
+        return s.clone()
+    }
+    let text = s.clone()
+    match index_of_newline(text) {
+        .Some(idx) => {
+            text = slice_owned(text, idx + 1, text.len())
+        }
+        .None => {}
+    }
+    match rfind_substr(text, "```") {
+        .Some(end) => {
+            text = slice_owned(text, 0, end)
+        }
+        .None => {}
+    }
+    text.trim()
+}
+
+priv fn index_of_newline(s: str) -> Option<u64> {
+    let i = 0
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn rfind_substr(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 || s.len() < needle.len() {
+        return .None
+    }
+    let i = s.len() - needle.len() + 1
+    while i > 0 {
+        i -= 1
+        let matched = for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn clean_commit_output(raw: str) -> str {
+    let text = strip_code_fence(raw.trim())
+    text = trim_choice(text.trim(), "\"'`")
+    text = text.trim()
+    if text.is_empty() {
+        return ""
+    }
+    let cleaned: Vec<str> = []
+    for line in text.split("\n") {
+        let raw_line: str = line.clone()
+        let mut_end = raw_line.len()
+        while mut_end > 0 {
+            let b = raw_line.byte(mut_end - 1)
+            if b == ' ' || b == '\t' || b == '\r' {
+                mut_end -= 1
+            } else {
+                break
+            }
+        }
+        let l = slice_owned(raw_line, 0, mut_end)
+        if cleaned.is_empty() && l.trim().is_empty() {
+            continue
+        }
+        cleaned.push(l.clone())
+    }
+    if cleaned.is_empty() {
+        return ""
+    }
+    let first = cleaned.get(0) ?? ""
+    let first_trimmed = first.trim()
+    if first_trimmed.ends_with(".") {
+        first_trimmed = slice_owned(first_trimmed, 0, first_trimmed.len() - 1)
+    }
+    let replaced = std.mem.replace(mut cleaned[0], first_trimmed)
+    let _ = replaced
+    let out = ""
+    let idx: u64 = 0
+    for line in cleaned {
+        if idx > 0 { out.push("\n") }
+        out.push(line)
+        idx += 1
+    }
+    out.trim()
+}
+
+pub fn parse_pr_output(raw: str) -> PRText {
+    let text = strip_code_fence(raw.trim())
+    if text.is_empty() {
+        return PRText {}
+    }
+    let mut_title = ""
+    let body_lines: Vec<str> = []
+    let in_body = false
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        let upper = std.text.ascii_upper_str(trimmed)
+        if !in_body && upper.starts_with("TITLE:") {
+            let rest = trimmed[6..trimmed.len()].trim()
+            mut_title = trim_choice(rest, "\"'`")
+            continue
+        }
+        if !in_body && upper.starts_with("BODY:") {
+            in_body = true
+            let rest = trimmed[5..trimmed.len()].trim()
+            if !rest.is_empty() {
+                body_lines.push(rest)
+            }
+            continue
+        }
+        if in_body {
+            body_lines.push(line.clone())
+        }
+    }
+    if mut_title.is_empty() && !in_body {
+        let lines = non_empty_lines(text)
+        if !lines.is_empty() {
+            let first = lines.get(0) ?? ""
+            mut_title = trim_choice(first.trim(), "# ")
+            for i in 1..lines.len() {
+                body_lines.push(lines.get(i) ?? "")
+            }
+        }
+    }
+    let body = ""
+    let first_line = true
+    for l in body_lines {
+        if first_line {
+            first_line = false
+        } else {
+            body.push("\n")
+        }
+        body.push(l)
+    }
+    PRText {
+        title: truncate_chars(mut_title.trim(), MAX_COMMIT_SUBJECT_CHARS),
+        body: body.trim(),
+    }
+}

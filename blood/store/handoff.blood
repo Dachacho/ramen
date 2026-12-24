@@ -1,0 +1,438 @@
+namespace store
+
+priv const HANDOFF_OPEN: str = "<context_handoff>\n"
+priv const HANDOFF_CLOSE: str = "</context_handoff>\n"
+priv const HANDOFF_TRUNCATED: str = "[...earlier context truncated]\n"
+// Rune counts: "<context_handoff>\n" = 18, "</context_handoff>\n" = 19,
+// plus the newline before the closing tag = 38; marker = 31.
+priv const HANDOFF_OVERHEAD: i64 = 38i64
+priv const HANDOFF_MARKER_LEN: i64 = 31i64
+priv const I64_MAX_SEQ: i64 = 9_223_372_036_854_775_807i64
+priv const HANDOFF_PAGE_SIZE: i64 = 16i64
+
+@derive(Eq, Show)
+priv struct HandoffEntry {
+    priv seq: i64,
+    priv text: str,
+}
+
+@derive(sql.Row)
+priv struct HandoffRow {
+    priv seq: i64,
+    priv role: str,
+    priv content: str,
+}
+
+@derive(sql.Row)
+priv struct HandoffAnchorRow {
+    priv seq: i64,
+    priv content: str,
+}
+
+@derive(Copy, sql.Row)
+priv struct HandoffThreadExistsRow {
+    priv one: i64,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+priv struct SubagentCardJson {
+    priv task_id: str = ""
+    priv title: str = ""
+    priv status: str = ""
+    priv summary: str = ""
+}
+
+priv struct HandoffRender {
+    priv text: str
+    priv included: i64
+    priv anchor_pinned: bool
+}
+
+priv fn rune_len(s: str) -> i64 {
+    std.text.char_count(s).to_i64()
+}
+
+priv fn take_runes(s: str, n: i64) -> str {
+    if n <= 0i64 {
+        return ""
+    }
+    let limit = n.to_u64();
+    let out = "";
+    let count = 0u64;
+    for c in s.chars() {
+        if count >= limit {
+            break
+        }
+        out.push(std.text.from_scalar(c));
+        count += 1u64
+    }
+    out
+}
+
+priv fn clip_runes(s: str, n: i64) -> str {
+    if rune_len(s) <= n {
+        return s.clone()
+    }
+    let out = take_runes(s, n - 1i64);
+    out.push("…");
+    out
+}
+
+priv fn strip_trailing_newlines(s: str) -> str {
+    let end = s.len();
+    while end > 0u64 && s.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    if end == s.len() {
+        return s.clone()
+    }
+    s[0u64..end].clone()
+}
+
+priv fn concat_wrapped(marker: str) -> str {
+    let out = "";
+    out.push(HANDOFF_OPEN);
+    out.push(marker);
+    out.push(HANDOFF_CLOSE);
+    out
+}
+
+priv fn subagent_card_text(content: str) -> Option<str> {
+    if !content.starts_with(r#"{"kind":"subagent""#) {
+        return .None
+    }
+    let card = match (try std.json.decode<SubagentCardJson>(content)) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    };
+    let text = "[subagent] ";
+    text.push(card.title);
+    text.push(" (");
+    text.push(card.task_id);
+    text.push("): ");
+    text.push(card.status);
+    let summary = card.summary.trim();
+    if !summary.is_empty() && card.status != "running" {
+        text.push("\n");
+        text.push(summary);
+    }
+    .Some(text)
+}
+
+priv fn render_handoff_entry(role: str, content: str) -> str {
+    let role_text = if role.is_empty() { "message" } else { role };
+    if role == "system" {
+        match subagent_card_text(content) {
+            .Some(card) => return card,
+            .None => (),
+        }
+    }
+    let out = "[";
+    out.push(role_text);
+    out.push("] ");
+    out.push(content);
+    out
+}
+
+/// Keep as many of the newest entries as fit in `budget` and report how many
+/// were kept. Entries arrive chronological (oldest first).
+priv fn fit_newest_entries(entries: Vec<HandoffEntry>, budget: i64) -> (str, i64) {
+    if budget <= 0i64 {
+        return ("", 0i64)
+    }
+    let kept: Vec<str> = Vec.with_capacity<str>(entries.len());
+    let used = 0i64;
+    let i = entries.len();
+    while i > 0u64 {
+        i -= 1u64;
+        let cost0 = rune_len(entries[i].text);
+        let cost = if kept.len() > 0u64 { cost0 + 1i64 } else { cost0 };
+        if used + cost > budget {
+            break
+        }
+        kept.push(entries[i].text.clone());
+        used += cost
+    }
+    kept.reverse();
+    let count = kept.len().to_i64();
+    let joined = std.text.join(kept, "\n");
+    (joined, count)
+}
+
+priv fn render_handoff_entries(
+    entries: Vec<HandoffEntry>,
+    anchor: Option<HandoffEntry>,
+    max_chars: i64,
+    truncated: bool,
+) -> HandoffRender {
+    if entries.len() == 0u64 || max_chars <= HANDOFF_OVERHEAD {
+        return HandoffRender { text: "", included: 0i64, anchor_pinned: false }
+    }
+    let budget = max_chars - HANDOFF_OVERHEAD;
+    let mut_marker = "";
+    let mut_marker_len = 0i64;
+    if truncated && budget > HANDOFF_MARKER_LEN {
+        mut_marker = HANDOFF_TRUNCATED;
+        mut_marker_len = HANDOFF_MARKER_LEN;
+    }
+    let body_budget_init = budget - mut_marker_len;
+    if body_budget_init <= 0i64 {
+        let out = "";
+        out.push(HANDOFF_OPEN);
+        out.push(mut_marker);
+        out.push(HANDOFF_CLOSE);
+        return HandoffRender { text: out, included: 0i64, anchor_pinned: false }
+    }
+    let body_budget = body_budget_init;
+    let pinned = "";
+    match anchor {
+        .Some(entry) => {
+            let limit = body_budget / 4i64;
+            let capped = if limit > HANDOFF_ANCHOR_MAX_CHARS { HANDOFF_ANCHOR_MAX_CHARS } else { limit };
+            if capped >= 16i64 {
+                pinned = clip_runes(entry.text, capped);
+                body_budget -= rune_len(pinned) + 1i64
+            }
+        }
+        .None => (),
+    }
+    let newest_text = entries[entries.len() - 1u64].text.clone();
+    let fit = fit_newest_entries(entries, body_budget);
+    let mut_body = fit.0;
+    let mut_kept = fit.1;
+    if mut_body.trim().is_empty() {
+        mut_body = take_runes(newest_text, body_budget);
+        mut_kept = 1i64
+    }
+    let trimmed = strip_trailing_newlines(mut_body);
+    if trimmed.is_empty() {
+        let out = "";
+        out.push(HANDOFF_OPEN);
+        out.push(mut_marker);
+        out.push(HANDOFF_CLOSE);
+        return HandoffRender { text: out, included: 0i64, anchor_pinned: false }
+    }
+    let out = "";
+    out.push(HANDOFF_OPEN);
+    if !pinned.is_empty() {
+        out.push(pinned);
+        out.push("\n");
+        out.push(mut_marker);
+        out.push(trimmed);
+        out.push("\n");
+        out.push(HANDOFF_CLOSE);
+        return HandoffRender { text: out, included: mut_kept + 1i64, anchor_pinned: true }
+    }
+    out.push(mut_marker);
+    out.push(trimmed);
+    out.push("\n");
+    out.push(HANDOFF_CLOSE);
+    HandoffRender { text: out, included: mut_kept, anchor_pinned: false }
+}
+
+/// Read newest-first within `(after_seq, up_to_seq]` in bounded pages and stop
+/// as soon as the rune budget is exhausted, so a long transcript is never
+/// fully loaded just to be truncated.
+priv fn build_handoff_tx(
+    tx: sql.Tx,
+    thread_id: str,
+    after_seq: i64,
+    up_to_seq: i64,
+    max_chars: i64,
+) -> types.HandoffReport needs { sql.Db } fails { sql.Error } {
+    let upper_bound = if up_to_seq > 0i64 { up_to_seq } else { I64_MAX_SEQ };
+    let budget = max_chars - HANDOFF_OVERHEAD;
+    let total = tx.scalar<i64>(
+        sql"SELECT COUNT(*) FROM messages WHERE thread_id = $thread_id AND seq > $after_seq AND seq <= $upper_bound",
+    )?;
+    if total == 0i64 || budget <= 0i64 {
+        return types.HandoffReport {
+            text: "",
+            mode: "",
+            total,
+            included: 0i64,
+            dropped: total,
+            anchor_pinned: false,
+            chars: 0i64,
+            approx_tokens: 0i64,
+        }
+    }
+    let entries: Vec<HandoffEntry> = [];
+    let used = 0i64;
+    let truncated = false;
+    let newest_seq = 0i64;
+    let newest_text = "";
+    let has_newest = false;
+    loop (upper: i64 = upper_bound) {
+        let rows = tx.query_as<HandoffRow>(
+            sql"""
+            SELECT seq, role, content FROM messages
+            WHERE thread_id = $thread_id AND seq > $after_seq AND seq <= $upper
+            ORDER BY seq DESC LIMIT $HANDOFF_PAGE_SIZE
+            """,
+        )?;
+        if rows.len() == 0u64 {
+            break
+        }
+        let stop = false;
+        for row in rows {
+            let entry = HandoffEntry {
+                seq: row.seq,
+                text: render_handoff_entry(row.role, row.content),
+            };
+            if !has_newest {
+                newest_seq = entry.seq;
+                newest_text = entry.text.clone();
+                has_newest = true
+            }
+            let cost0 = rune_len(entry.text);
+            let cost = if entries.len() > 0u64 { cost0 + 1i64 } else { cost0 };
+            if used + cost > budget {
+                truncated = true;
+                stop = true;
+                break
+            }
+            entries.push(entry);
+            used += cost
+        }
+        if stop {
+            break
+        }
+        if rows.len() < HANDOFF_PAGE_SIZE.to_u64() {
+            break
+        }
+        let last_seq = rows[rows.len() - 1u64].seq;
+        let next_upper = last_seq - 1i64;
+        if next_upper <= after_seq {
+            break
+        }
+        continue(next_upper)
+    }
+    if entries.len() == 0u64 && has_newest {
+        entries.push(HandoffEntry { seq: newest_seq, text: newest_text.clone() })
+    }
+    entries.reverse();
+    let anchor: Option<HandoffEntry> = .None;
+    if truncated && entries.len() > 0u64 {
+        let first_kept_seq = entries[0u64].seq;
+        let anchor_row = tx.query_opt<HandoffAnchorRow>(
+            sql"""
+            SELECT seq, content FROM messages
+            WHERE thread_id = $thread_id AND seq > $after_seq AND seq <= $upper_bound AND role = 'user'
+            ORDER BY seq ASC LIMIT 1
+            """,
+        )?;
+        match anchor_row {
+            .Some(row) => {
+                if row.seq < first_kept_seq && row.seq != newest_seq {
+                    anchor = .Some(HandoffEntry {
+                        seq: row.seq,
+                        text: render_handoff_entry("user", row.content),
+                    })
+                }
+            }
+            .None => (),
+        }
+    }
+    let rendered = render_handoff_entries(entries, anchor, max_chars, truncated);
+    let dropped = total - rendered.included;
+    let chars = rune_len(rendered.text);
+    let approx_tokens = (chars + 3i64) / 4i64;
+    types.HandoffReport {
+        text: rendered.text,
+        mode: "",
+        total,
+        included: rendered.included,
+        dropped,
+        anchor_pinned: rendered.anchor_pinned,
+        chars,
+        approx_tokens,
+    }
+}
+
+priv fn preview_delta_handoff_db(
+    thread_id: str,
+    target_provider: types.ProviderKind,
+    max_chars: i64,
+) -> types.HandoffReport needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> types.HandoffReport {
+        let session = load_provider_session_tx(tx, thread_id, target_provider)?;
+        let mode = if session.session_id is .Some(_) { "delta" } else { "fresh" };
+        let synced = if session.session_id is .Some(_) { session.synced_seq } else { 0i64 };
+        let report = build_handoff_tx(tx, thread_id, synced, 0i64, max_chars)?;
+        types.HandoffReport {
+            text: report.text,
+            mode,
+            total: report.total,
+            included: report.included,
+            dropped: report.dropped,
+            anchor_pinned: report.anchor_pinned,
+            chars: report.chars,
+            approx_tokens: report.approx_tokens,
+        }
+    })?
+}
+
+pub fn Store.preview_delta_handoff(
+    s: Store,
+    thread_id: str,
+    target_provider: types.ProviderKind,
+    max_chars: i64,
+) -> types.HandoffReport needs { sql.Db } fails { Error } {
+    if thread_id.trim().is_empty() {
+        fail Error.Invalid { message: "store: thread id is required" }
+    }
+    let limit = if max_chars <= 0i64 { DEFAULT_HANDOFF_CHARS } else { max_chars };
+    match (try preview_delta_handoff_db(thread_id, target_provider, limit)) {
+        .Ok(report) => report,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+pub fn Store.build_delta_handoff(
+    s: Store,
+    thread_id: str,
+    target_provider: types.ProviderKind,
+    max_chars: i64,
+) -> str needs { sql.Db } fails { Error } {
+    let report = s.preview_delta_handoff(thread_id, target_provider, max_chars)?;
+    report.text
+}
+
+priv fn build_history_handoff_db(
+    thread_id: str,
+    up_to_seq: i64,
+    max_chars: i64,
+) -> str needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> str {
+        let exists = tx.query_opt<HandoffThreadExistsRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if exists is .None {
+            fail sql.Error.NotFound
+        }
+        if up_to_seq <= 0i64 {
+            return ""
+        }
+        let report = build_handoff_tx(tx, thread_id, 0i64, up_to_seq, max_chars)?;
+        report.text
+    })?
+}
+
+/// Render the transcript prefix through `up_to_seq` for a provider session
+/// that vanished. The delta handoff covers everything after the cursor, so the
+/// two blocks never overlap and share the caller's total 16,000-char budget.
+pub fn Store.build_history_handoff(
+    s: Store,
+    thread_id: str,
+    up_to_seq: i64,
+    max_chars: i64,
+) -> str needs { sql.Db } fails { Error } {
+    if thread_id.trim().is_empty() {
+        fail Error.Invalid { message: "store: thread id is required" }
+    }
+    let limit = if max_chars <= 0i64 { DEFAULT_HANDOFF_CHARS } else { max_chars };
+    match (try build_history_handoff_db(thread_id, up_to_seq, limit)) {
+        .Ok(text) => text,
+        .Err(e) => fail map_sql_error(e),
+    }
+}

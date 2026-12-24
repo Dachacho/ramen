@@ -1,0 +1,860 @@
+namespace workspace_ops
+
+pub const MAX_CHECKPOINT_FILE_BYTES: u64 = 16 << 20
+pub const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 250 << 20
+pub const MAX_CHECKPOINT_PATHS: u64 = 20000
+pub const MAX_CHECKPOINT_LIST_BYTES: u64 = 4 << 20
+
+/// A canonical git worktree plus its private content-addressed blob directory.
+@derive(Eq, Show)
+pub struct Workspace {
+    pub root: str = ""
+    pub dir: str = ""
+}
+
+/// Captured working-tree state and excluded path set.
+pub struct Snapshot {
+    pub state: str
+    pub files: std.SecureMap<str, types.CheckpointFile>
+    pub skipped: std.SecureMap<str, bool>
+    pub bytes: u64
+}
+
+@derive(Eq, Show)
+struct InspectOutcome {
+    missing: bool = false,
+    excluded: bool = false,
+    added: u64 = 0,
+    file: types.CheckpointFile = types.CheckpointFile {},
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ManifestFile {
+    pub path: str = ""
+    pub hash: str = ""
+    pub mode: u32 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BeforeManifest {
+    pub state: str = ""
+    pub files: Vec<ManifestFile> = []
+    pub skipped: Vec<str> = []
+    pub bytes: u64 = 0
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn new_file_map() -> std.SecureMap<str, types.CheckpointFile> needs { std.sys.Random } fails { Error } {
+    try {
+        std.SecureMap.new<str, types.CheckpointFile>()?
+    } catch {
+        e => fail Error { kind: .Other, message: "checkpoint map: $e" },
+    }
+}
+
+priv fn new_skip_map() -> std.SecureMap<str, bool> needs { std.sys.Random } fails { Error } {
+    try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        e => fail Error { kind: .Other, message: "checkpoint map: $e" },
+    }
+}
+
+/// Opens the canonical workspace and private blob directory for cwd and db.
+pub fn open_workspace(cwd: str, db_path: str) -> Workspace needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let top = try {
+        git_run(cwd, ["rev-parse", "--show-toplevel"])?
+    } catch {
+        e => fail Error { kind: e.kind, message: "invalid worktree: ${e.message}" },
+    }
+    let trimmed = top.trim()
+    if trimmed.is_empty() {
+        fail Error { kind: .Invalid, message: "invalid worktree" }
+    }
+    let root = try {
+        std.sys.Fs.resolve(trimmed)?
+    } catch {
+        e => fail Error { kind: .Invalid, message: "invalid worktree: $e" },
+    }
+    if !std.path.is_abs(root) {
+        fail Error { kind: .Invalid, message: "invalid worktree" }
+    }
+    if db_path.is_empty() || !std.path.is_abs(db_path) {
+        fail Error { kind: .Invalid, message: "checkpoint database path must be absolute" }
+    }
+    let base_raw = "$db_path.checkpoints"
+    let parent_raw = dir_name(base_raw)
+    let parent = try {
+        std.sys.Fs.resolve(parent_raw)?
+    } catch {
+        e => fail Error { kind: .NotFound, message: "invalid checkpoint directory: $e" },
+    }
+    let base = join_path(parent, base_name(base_raw))
+    let base_state: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(base)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { .. } => fail Error { kind: .Conflict, message: "invalid checkpoint directory" },
+    }
+    match base_state {
+        .Some(info) => {
+            if info.kind != .Dir {
+                fail Error { kind: .Conflict, message: "invalid checkpoint directory" }
+            }
+        }
+        .None => {}
+    }
+    let worktree_hash = sha256_hex(root)
+    Workspace { root, dir: join_path(base, worktree_hash) }
+}
+
+priv fn state_hash_collect(root: str, collect_paths: bool) -> (str, Vec<str>) needs { std.sys.Process } fails { Error } {
+    let head = try {
+        git_run(root, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])?
+    } catch {
+        _ => fail Error { kind: .Conflict, message: "checkpoint requires an existing commit" },
+    }
+    let index_run = git_run_bounded(root, MAX_CHECKPOINT_LIST_BYTES, ["ls-files", "--stage", "-z"])?
+    if !index_run.ok {
+        fail Error { kind: .Other, message: "git ls-files: ${index_run.stderr}" }
+    }
+    if index_run.truncated {
+        fail Error { kind: .Conflict, message: "git listing too large" }
+    }
+    let index = index_run.stdout
+    let paths: Vec<str> = []
+    let count: u64 = 0
+    for entry in index.split("\x00") {
+        if entry.is_empty() {
+            continue
+        }
+        let tab = match find_substr(entry, "\t") {
+            .Some(v) => v,
+            .None => fail Error { kind: .Conflict, message: "unmerged index or submodule" },
+        }
+        let meta = slice_owned(entry, 0, tab)
+        let path = slice_owned(entry, tab + 1, entry.len())
+        if !meta.ends_with(" 0") || meta.starts_with("160000") {
+            fail Error { kind: .Conflict, message: "unmerged index or submodule" }
+        }
+        if count >= MAX_CHECKPOINT_PATHS {
+            fail Error { kind: .Conflict, message: "too many tracked files" }
+        }
+        count += 1
+        if collect_paths {
+            paths.push(path)
+        }
+    }
+    ("$head:${sha256_hex(index)}", paths)
+}
+
+pub fn state_hash(w: Workspace) -> str needs { std.sys.Process } fails { Error } {
+    let result = state_hash_collect(w.root, false)?
+    let (state, _paths) = result
+    state
+}
+
+pub fn sensitive_path(path: str) -> bool {
+    let name = std.text.ascii_lower_str(base_name(path))
+    if name.starts_with(".env") || name.starts_with("id_rsa") || name.starts_with("id_ed25519") {
+        return true
+    }
+    if name.contains("credential") || name.contains("secret") || name.contains(".db") || name.contains(".sqlite") {
+        return true
+    }
+    name == ".npmrc" || name == ".netrc" || name.ends_with(".pem") || name.ends_with(".key")
+}
+
+priv fn ensure_private_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let existing: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { .. } => fail Error { kind: .Conflict, message: "checkpoint directory unavailable" },
+    }
+    match existing {
+        .Some(info) => {
+            if info.kind != .Dir {
+                fail Error { kind: .Conflict, message: "checkpoint directory is not a directory" }
+            }
+            return
+        }
+        .None => {}
+    }
+    try {
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(path), 0o700)?
+    } catch {
+        e => {
+            let again: Option<std.sys.Stat> = try {
+                .Some(std.sys.Fs.lstat(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match again {
+                .Some(info) => {
+                    if info.kind != .Dir {
+                        fail Error { kind: .Conflict, message: "create checkpoint directory: $e" }
+                    }
+                }
+                .None => fail Error { kind: .Conflict, message: "create checkpoint directory: $e" },
+            }
+        },
+    }
+}
+
+priv fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn write_private_file(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { Error } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    } catch {
+        e => fail Error { kind: .Other, message: "checkpoint write: $e" },
+    }
+    let failed = false
+    let failure = ""
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        e => {
+            failed = true
+            failure = "$e"
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed {
+        remove_file_if_exists(path)
+        fail Error { kind: .Other, message: "checkpoint write: $failure" }
+    }
+}
+
+priv fn write_private_atomic(dest: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let parent = dir_name(dest)
+    let pid = std.sys.Process.pid()
+    let tmp = join_path(parent, ".tmp-${base_name(dest)}-$pid")
+    remove_file_if_exists(tmp)
+    write_private_file(tmp, bytes)?
+    try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(dest))?
+    } catch {
+        e => {
+            remove_file_if_exists(tmp)
+            fail Error { kind: .Other, message: "checkpoint rename: $e" }
+        },
+    }
+}
+
+priv fn store_blob(blob_dir: str, hash: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let dest = join_path(blob_dir, hash)
+    let exists: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dest)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match exists {
+        .Some(_) => return,
+        .None => {}
+    }
+    let pid = std.sys.Process.pid()
+    let tmp = join_path(blob_dir, ".checkpoint-$hash-$pid")
+    remove_file_if_exists(tmp)
+    write_private_file(tmp, bytes)?
+    try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(dest))?
+    } catch {
+        e => {
+            remove_file_if_exists(tmp)
+            fail Error { kind: .Other, message: "checkpoint rename: $e" }
+        },
+    }
+}
+
+priv fn same_stat_identity(before: std.sys.Stat, after: std.sys.Stat) -> bool {
+    if before.kind != after.kind { return false }
+    if before.len != after.len { return false }
+    if before.inode != after.inode { return false }
+    if before.inode_hi != after.inode_hi { return false }
+    if before.dev != after.dev { return false }
+    if before.mode != after.mode { return false }
+    before.modified.ns == after.modified.ns
+}
+
+priv fn inspect_file(
+    root: str,
+    path: str,
+    blob_dir: str,
+    save_blob: bool,
+    budget_left: u64,
+) -> InspectOutcome needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    match validate_relative_parents(root, path) {
+        .Some(message) => fail Error { kind: .Conflict, message },
+        .None => {}
+    }
+    let full = join_path(root, path)
+    let info = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return InspectOutcome { missing: true },
+        e => fail Error { kind: .Other, message: "$path: $e" },
+    }
+    if info.kind != .File || info.len > MAX_CHECKPOINT_FILE_BYTES {
+        return InspectOutcome { excluded: true }
+    }
+    let data = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, MAX_CHECKPOINT_FILE_BYTES)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: "$path changed during capture: $e" },
+    }
+    let after = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: "$path changed during capture: $e" },
+    }
+    if !same_stat_identity(info, after) || data.len() != info.len {
+        fail Error { kind: .Conflict, message: "$path changed during capture" }
+    }
+    let hash = sha256_hex(data.view_of())
+    let file = types.CheckpointFile { hash, mode: (info.mode & 0o777).to_u32() }
+    if !save_blob {
+        return InspectOutcome { file, added: 0 }
+    }
+    let dest = join_path(blob_dir, file.hash)
+    let already: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(dest)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    match already {
+        .Some(_) => return InspectOutcome { file, added: 0 },
+        .None => {}
+    }
+    if data.len() > budget_left {
+        fail Error { kind: .Conflict, message: "checkpoint exceeds 250 MiB" }
+    }
+    store_blob(blob_dir, file.hash, data.view_of())?
+    InspectOutcome { file, added: data.len() }
+}
+
+/// Captures unstaged and eligible untracked files, writing content-addressed blobs.
+pub fn capture(w: Workspace, used: u64) -> Snapshot needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error } {
+    if w.root == "/" || w.dir.starts_with("${w.root}/") {
+        fail Error { kind: .Conflict, message: "database inside worktree" }
+    }
+    let collected = state_hash_collect(w.root, true)?
+    let (state, paths) = collected
+    let others_run = git_run_bounded(w.root, MAX_CHECKPOINT_LIST_BYTES, [
+        "ls-files", "-z", "--others", "--exclude-standard",
+    ])?
+    if !others_run.ok {
+        fail Error { kind: .Other, message: "git ls-files: ${others_run.stderr}" }
+    }
+    if others_run.truncated {
+        fail Error { kind: .Conflict, message: "git listing too large" }
+    }
+    let ignored_run = git_run_bounded(w.root, MAX_CHECKPOINT_LIST_BYTES, [
+        "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
+    ])?
+    if !ignored_run.ok {
+        fail Error { kind: .Other, message: "git ls-files: ${ignored_run.stderr}" }
+    }
+    if ignored_run.truncated {
+        fail Error { kind: .Conflict, message: "git listing too large" }
+    }
+    let skipped = new_skip_map()?
+    for entry in ignored_run.stdout.split("\x00") {
+        if entry.is_empty() {
+            continue
+        }
+        let path = if entry.ends_with("/") {
+            slice_owned(entry, 0, entry.len() - 1)
+        } else {
+            entry.clone()
+        }
+        skipped.put(path.clone(), true)
+        if skipped.len() > MAX_CHECKPOINT_PATHS {
+            fail Error { kind: .Conflict, message: "too many ignored files" }
+        }
+    }
+    for path in others_run.stdout.split("\x00") {
+        if path.is_empty() {
+            continue
+        }
+        if paths.len() >= MAX_CHECKPOINT_PATHS {
+            fail Error { kind: .Conflict, message: "too many files" }
+        }
+        paths.push(path.clone())
+    }
+    ensure_private_dir(dir_name(w.dir))?
+    ensure_private_dir(w.dir)?
+    let files = new_file_map()?
+    let snapshot = Snapshot { state, files, skipped, bytes: used }
+    for i in 0..paths.len() {
+        let path = paths.get(i) ?? ""
+        if sensitive_path(path) || path.ends_with("/") {
+            let trimmed = if path.ends_with("/") {
+                slice_owned(path, 0, path.len() - 1)
+            } else {
+                path.clone()
+            }
+            snapshot.skipped.put(trimmed, true)
+            continue
+        }
+        let budget_left = if snapshot.bytes >= MAX_CHECKPOINT_TOTAL_BYTES {
+            0
+        } else {
+            MAX_CHECKPOINT_TOTAL_BYTES - snapshot.bytes
+        }
+        let outcome = inspect_file(w.root, path, w.dir, true, budget_left)?
+        if outcome.excluded {
+            snapshot.skipped.put(path, true)
+            continue
+        }
+        if outcome.missing || outcome.file.hash.is_empty() {
+            continue
+        }
+        snapshot.bytes += outcome.added
+        snapshot.files.insert(path, outcome.file)
+    }
+    snapshot
+}
+
+/// True when path or one of its parents was excluded from capture.
+pub fn Snapshot.excluded(s: Snapshot, path: str) -> bool {
+    let current = path.clone()
+    while !current.is_empty() && current != "." {
+        if s.skipped.contains_str(current) {
+            return true
+        }
+        match last_index_of_byte(current, '/') {
+            .Some(idx) => current = slice_owned(current, 0, idx),
+            .None => break,
+        }
+    }
+    false
+}
+
+/// Diffs two snapshots, rejecting a changed Git state.
+pub fn changes(before: Snapshot, after: Snapshot) -> Vec<types.CheckpointChange> fails { Error } {
+    if before.state != after.state {
+        fail Error { kind: .Conflict, message: "branch, HEAD or staging area changed" }
+    }
+    let out: Vec<types.CheckpointChange> = []
+    let before_paths = before.files.keys()
+    for path in before_paths {
+        if after.excluded(path) {
+            continue
+        }
+        let next = match after.files.get_cloned_str(path) {
+            .Some(v) => v,
+            .None => types.CheckpointFile {},
+        }
+        let prev = match before.files.get_cloned_str(path) {
+            .Some(v) => v.clone(),
+            .None => types.CheckpointFile {},
+        }
+        if next != prev {
+            out.push(types.CheckpointChange { path: path.clone(), before: prev, after: next })
+        }
+    }
+    let after_paths = after.files.keys()
+    for path in after_paths {
+        if before.files.contains_str(path) || before.excluded(path) {
+            continue
+        }
+        let next = match after.files.get_cloned_str(path) {
+            .Some(v) => v,
+            .None => types.CheckpointFile {},
+        }
+        out.push(types.CheckpointChange { path: path.clone(), before: types.CheckpointFile {}, after: next })
+    }
+    out.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out
+}
+
+/// Content-addresses the page cache; callers persist the manifest before a turn.
+pub fn write_before_manifest(w: Workspace, snapshot: Snapshot) -> () needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    ensure_private_dir(w.dir)?
+    let manifest_files: Vec<ManifestFile> = []
+    let keys = snapshot.files.keys()
+    keys.sort_by { a, b => std.text.cmp(a, b) }
+    for path in keys {
+        let f = match snapshot.files.get_cloned_str(path) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        manifest_files.push(ManifestFile { path: path.clone(), hash: f.hash, mode: f.mode })
+    }
+    let skipped_keys = snapshot.skipped.keys()
+    skipped_keys.sort_by { a, b => std.text.cmp(a, b) }
+    let manifest = BeforeManifest {
+        state: snapshot.state.clone(),
+        files: manifest_files,
+        skipped: skipped_keys,
+        bytes: snapshot.bytes,
+    }
+    let encoded = std.json.encode(manifest)
+    write_private_atomic(join_path(w.dir, "before.json"), encoded)?
+}
+
+pub fn read_before_manifest(w: Workspace) -> BeforeManifest needs { std.sys.Fs } fails { Error } {
+    let path = join_path(w.dir, "before.json")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { kind: .NotFound, message: "read before manifest failed" },
+        std.Malformed { .. } => fail Error { kind: .Conflict, message: "invalid before manifest" },
+    }
+    try {
+        std.json.decode<BeforeManifest>(text)?
+    } catch {
+        _ => fail Error { kind: .Conflict, message: "invalid before manifest" },
+    }
+}
+
+priv fn valid_blob_hash(hash: str) -> bool {
+    if hash.len() != 64 {
+        return false
+    }
+    for i in 0..hash.len() {
+        let b = hash.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads and hash-verifies one stored blob.
+pub fn read_blob(w: Workspace, file: types.CheckpointFile) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !valid_blob_hash(file.hash) {
+        fail Error { kind: .Conflict, message: "invalid backup hash" }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(join_path(w.dir, file.hash), MAX_CHECKPOINT_FILE_BYTES)?
+    } catch {
+        _ => fail Error { kind: .Conflict, message: "missing checkpoint data" },
+    }
+    if sha256_hex(bytes.view_of()) != file.hash {
+        fail Error { kind: .Conflict, message: "damaged checkpoint data" }
+    }
+    bytes.into_vec()
+}
+
+priv fn verify_blob_once(w: Workspace, file: types.CheckpointFile, mut verified: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if file.hash.is_empty() {
+        return
+    }
+    for seen in verified {
+        if seen == file.hash {
+            return
+        }
+    }
+    let _ = read_blob(w, file)?
+    verified.push(file.hash.clone())
+}
+
+/// Drops unreferenced blobs and completed-turn manifests, keeping both restore versions.
+pub fn compact(w: Workspace, change_list: Vec<types.CheckpointChange>) -> () needs { std.sys.Fs } fails { Error } {
+    let keep: Vec<str> = []
+    for c in change_list {
+        if !c.before.hash.is_empty() && !str_in_list(c.before.hash, keep) {
+            keep.push(c.before.hash.clone())
+        }
+        if !c.after.hash.is_empty() && !str_in_list(c.after.hash, keep) {
+            keep.push(c.after.hash.clone())
+        }
+    }
+    let entries = try {
+        std.sys.Fs.list(w.dir)?
+    } catch {
+        e => fail Error { kind: .Other, message: "list checkpoint directory: $e" },
+    }
+    for entry in entries {
+        if str_in_list(entry.name, keep) {
+            continue
+        }
+        let full = join_path(w.dir, entry.name)
+        try {
+            std.sys.Fs.remove(full)?
+        } catch {
+            e => fail Error { kind: .Other, message: "compact checkpoint: $e" },
+        }
+    }
+}
+
+priv fn ensure_restore_parent_dirs(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    match clean_relative_error(path) {
+        .Some(msg) => return .Some(msg),
+        .None => {}
+    }
+    let parts = path.split("/")
+    if parts.len() <= 1 {
+        return .None
+    }
+    let current = ""
+    for i in 0..parts.len() - 1 {
+        let part = parts.get(i) ?? ""
+        current = if current.is_empty() { part } else { "$current/$part" }
+        let full = join_path(root, current)
+        let info: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(full)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { .. } => return .Some("unsafe directory: $current"),
+        }
+        match info {
+            .Some(stat) => {
+                if stat.kind != .Dir {
+                    return .Some("unsafe directory: $current")
+                }
+            }
+            .None => {
+                try {
+                    std.sys.Fs.create_dir_mode(full, 0o755)?
+                } catch {
+                    std.sys.IoError { .. } => return .Some("unsafe directory: $current"),
+                }
+            },
+        }
+    }
+    validate_relative_parents(root, path)
+}
+
+priv fn random_suffix() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = try {
+        std.sys.Random.bytes(8)?
+    } catch {
+        e => fail Error { kind: .Other, message: "checkpoint random: $e" },
+    }
+    std.text.to_hex(bytes)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RestoreOptions {
+    pub undo: bool = false,
+    pub resume: bool = false,
+}
+
+/// Verified set of pending per-file restores. Callers journal their restore
+/// state after this succeeds and before calling `restore_apply`.
+@derive(Eq, Show)
+pub struct RestorePlan {
+    pub state: str = ""
+    pub changes: Vec<types.CheckpointChange> = []
+}
+
+/// Preflights a restore: verifies Git state, paths, both versions, and blobs.
+/// Resuming skips files already at their destination version.
+pub fn restore_plan(
+    w: Workspace,
+    state: str,
+    change_list: Vec<types.CheckpointChange>,
+    options: RestoreOptions,
+) -> RestorePlan needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let current_state = state_hash(w)?
+    if current_state != state {
+        fail Error { kind: .Conflict, message: "branch, HEAD or staging area changed" }
+    }
+    let pending: Vec<types.CheckpointChange> = []
+    let verified: Vec<str> = []
+    for c in change_list {
+        let before = if options.undo { c.after.clone() } else { c.before.clone() }
+        let after = if options.undo { c.before.clone() } else { c.after.clone() }
+        let outcome = inspect_file(w.root, c.path, w.dir, false, 0)?
+        if outcome.excluded {
+            fail Error { kind: .Conflict, message: "cannot verify ${c.path}: unsupported type or size" }
+        }
+        if options.resume && outcome.file == before {
+            continue
+        }
+        if outcome.file != after {
+            fail Error { kind: .Conflict, message: "newer changes in ${c.path} — restore blocked" }
+        }
+        verify_blob_once(w, before, mut verified)?
+        verify_blob_once(w, after, mut verified)?
+        pending.push(types.CheckpointChange { path: c.path.clone(), before, after })
+    }
+    let again = state_hash(w)?
+    if again != state {
+        fail Error { kind: .Conflict, message: "git state changed during verification" }
+    }
+    RestorePlan { state: state.clone(), changes: pending }
+}
+
+/// Applies a journaled restore plan atomically per file.
+pub fn restore_apply(w: Workspace, plan: RestorePlan) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error } {
+    let current_state = state_hash(w)?
+    if current_state != plan.state {
+        fail Error { kind: .Conflict, message: "branch, HEAD or staging area changed" }
+    }
+    for c in plan.changes {
+        apply_change(w, c)?
+    }
+}
+
+priv fn apply_change(w: Workspace, c: types.CheckpointChange) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error } {
+    match validate_relative_parents(w.root, c.path) {
+        .Some(msg) => fail Error { kind: .Conflict, message: "${c.path} changed during restore: $msg" },
+        .None => {}
+    }
+    match ensure_restore_parent_dirs(w.root, c.path) {
+        .Some(msg) => fail Error { kind: .Conflict, message: "${c.path} changed during restore: $msg" },
+        .None => {}
+    }
+    let full = join_path(w.root, c.path)
+    let parent_rel = dir_name(c.path)
+    let parent_abs = if parent_rel == "." { w.root.clone() } else { join_path(w.root, parent_rel) }
+    let mut_temp = ""
+    let created_temp = false
+    if !c.before.hash.is_empty() {
+        let data = read_blob(w, c.before)?
+        let suffix = random_suffix()?
+        let temp_name = ".acp-restore-$suffix"
+        let temp_path = join_path(parent_abs, temp_name)
+        let temp_mode = c.before.mode & 0o777
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp_path), .CreateNew, 0o600)?
+        } catch {
+            e => fail Error { kind: .Conflict, message: "${c.path} changed during restore: $e" },
+        }
+        let failed = false
+        let failure = ""
+        try {
+            std.sys.Fs.write_all(fd, data)?
+            std.sys.set_file_mode(fd, temp_mode)?
+            std.sys.Fs.sync(fd, .Stable)?
+        } catch {
+            e => {
+                failed = true
+                failure = "$e"
+            },
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if failed {
+            remove_file_if_exists(temp_path)
+            fail Error { kind: .Conflict, message: "${c.path} changed during restore: $failure" }
+        }
+        mut_temp = temp_path
+        created_temp = true
+    }
+    // Revalidate immediately before replacing or removing the destination.
+    match validate_relative_parents(w.root, c.path) {
+        .Some(msg) => {
+            if created_temp { remove_file_if_exists(mut_temp) }
+            fail Error { kind: .Conflict, message: "${c.path} changed during restore: $msg" }
+        }
+        .None => {}
+    }
+    let outcome = try {
+        inspect_file(w.root, c.path, w.dir, false, 0)?
+    } catch {
+        e => {
+            if created_temp { remove_file_if_exists(mut_temp) }
+            fail Error { kind: .Conflict, message: "${c.path} changed during restore: ${e.message}" }
+        },
+    }
+    if outcome.excluded {
+        if created_temp { remove_file_if_exists(mut_temp) }
+        fail Error { kind: .Conflict, message: "${c.path} changed during restore" }
+    }
+    if outcome.file != c.after {
+        if created_temp { remove_file_if_exists(mut_temp) }
+        fail Error { kind: .Conflict, message: "${c.path} changed during restore" }
+    }
+    if c.before.hash.is_empty() {
+        if !c.after.hash.is_empty() {
+            try {
+                std.sys.Fs.remove(full)?
+            } catch {
+                e => fail Error { kind: .Conflict, message: "${c.path} changed during restore: $e" },
+            }
+        }
+        return
+    }
+    try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(mut_temp), std.path.OsPath.from_str(full))?
+    } catch {
+        e => {
+            if created_temp { remove_file_if_exists(mut_temp) }
+            fail Error { kind: .Conflict, message: "${c.path} changed during restore: $e" }
+        },
+    }
+}
+
+/// Public checkpoint summary matching Go's checkpointInfo response shape.
+pub fn checkpoint_summary(record: types.CheckpointRecord) -> Option<types.CheckpointSummary> {
+    let types.CheckpointRecord {
+        id,
+        seq,
+        changes: change_opt,
+        undo,
+        pending,
+        notice,
+        skipped,
+    } = record
+    let change_count: u64 = match change_opt {
+        .Some(list) => list.len(),
+        .None => 0,
+    }
+    if change_count == 0 && notice.is_empty() {
+        return .None
+    }
+    let paths: Vec<str> = []
+    match change_opt {
+        .Some(list) => {
+            let limit = std.num.min(list.len(), 100)
+            for i in 0..limit {
+                let got = try { list.get(i)? } catch { std.NotFound { .. } => continue }
+                paths.push(got.path.clone())
+            }
+        }
+        .None => {}
+    }
+    .Some(types.CheckpointSummary {
+        id: id.clone(),
+        seq,
+        count: change_count.to_i64(),
+        paths,
+        undo,
+        pending,
+        notice: notice.clone(),
+        excluded: skipped > 0,
+    })
+}
+
+/// Rotates the version ID and undo direction after a successful restore.
+pub fn rotate_checkpoint(record: types.CheckpointRecord) -> types.CheckpointRecord needs { std.sys.Random } fails { Error } {
+    let random_bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        std.os.Errno { code: _ } => fail Error { kind: .Other, message: "checkpoint random failed" },
+    }
+    let new_id = "cp_${std.enc.hex_str(random_bytes.view_of())}"
+    let types.CheckpointRecord {
+        id: _,
+        seq,
+        state,
+        changes,
+        undo,
+        pending: _,
+        notice,
+        skipped,
+    } = record
+    types.CheckpointRecord {
+        id: new_id,
+        seq,
+        state: state.clone(),
+        changes: changes.clone(),
+        undo: !undo,
+        pending: false,
+        notice: notice.clone(),
+        skipped,
+    }
+}

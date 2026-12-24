@@ -1,0 +1,418 @@
+namespace provider_opencode
+
+priv fn form_field_prompt(form_title: str, field: FormField) -> str {
+    let title: str = field.title.trim().clone()
+    let desc: str = field.description.trim().clone()
+    if title.len() > 0 && desc.len() > 0 && title != desc {
+        let out: str = title
+        out.push(" - ")
+        out.push(desc)
+        return out
+    }
+    if title.len() > 0 {
+        return title
+    }
+    if desc.len() > 0 {
+        return desc
+    }
+    let ftitle: str = form_title.trim().clone()
+    if ftitle.len() > 0 {
+        return ftitle
+    }
+    field.key.clone()
+}
+
+priv fn form_display_options(field: FormField) -> Vec<FormDisplayOption> {
+    let out: Vec<FormDisplayOption> = []
+    for opt in field.options {
+        let value: str = opt.value.trim().clone()
+        if value.len() == 0 {
+            continue
+        }
+        let label: str = if opt.label.trim().len() > 0 { opt.label.trim().clone() } else { value.clone() }
+        let display: str = label.clone()
+        let desc: str = opt.description.trim().clone()
+        if desc.len() > 0 {
+            display.push(" \u{2014} ")
+            display.push(desc)
+        }
+        out.push(FormDisplayOption {
+            display,
+            label,
+            value,
+        })
+    }
+    if out.len() == 0 && field.typ == "boolean" {
+        out.push(FormDisplayOption { display: "Yes", label: "Yes", value: "true" })
+        out.push(FormDisplayOption { display: "No", label: "No", value: "false" })
+    }
+    out
+}
+
+priv fn form_question_items(form: FormInfo) -> Vec<types.QuestionItem> {
+    let items: Vec<types.QuestionItem> = []
+    for field in form.fields {
+        if field.hidden || field.typ == "external" {
+            continue
+        }
+        let options: Vec<str> = []
+        for opt in form_display_options(field) {
+            options.push(opt.display.clone())
+        }
+        items.push(types.QuestionItem {
+            question: form_field_prompt(form.title, field),
+            options,
+            is_multi_select: field.typ == "multiselect",
+        })
+    }
+    items
+}
+
+priv fn pending_form_from(form: FormInfo, session_id: str) -> PendingForm {
+    let fields: Vec<PendingFormField> = []
+    for field in form.fields {
+        if field.hidden || field.typ == "external" {
+            continue
+        }
+        fields.push(PendingFormField {
+            key: field.key.clone(),
+            typ: field.typ.clone(),
+            prompt: form_field_prompt(form.title, field),
+            options: form_display_options(field),
+        })
+    }
+    PendingForm {
+        id: form.id.clone(),
+        session_id: if form.session_id is .Some(sid) { sid.clone() } else { session_id.clone() },
+        fields,
+    }
+}
+
+pub fn forms_on_created(
+    provider: OpenCodeProvider,
+    form: Option<FormInfo>,
+    session_id: str,
+    thread_id: str,
+    now: i64,
+    mut active_forms: Vec<str>,
+    emit: (types.StreamEvent) -> (),
+) {
+    let info: FormInfo = match form {
+        .Some(value) => value,
+        .None => return,
+    }
+    if info.id.len() == 0 {
+        return
+    }
+    let items: Vec<types.QuestionItem> = form_question_items(info)
+    if items.len() == 0 {
+        return
+    }
+    let pending_question: types.PendingQuestion = types.PendingQuestion {
+        id: info.id.clone(),
+        thread_id: thread_id.clone(),
+        questions: items,
+        created_at: now,
+    }
+    let pending: PendingForm = pending_form_from(info, session_id)
+    std.sync.Shared.with_mutex(provider.state, { mut st => {
+        let replaced: bool = false
+        for i in 0..st.pending_forms.len() {
+            if st.pending_forms[i].id == pending.id {
+                st.pending_forms[i] = pending.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            if st.pending_forms.len() >= 64 {
+                let _ = try { st.pending_forms.remove(0u64)? } catch { std.NotFound { .. } => PendingForm {} }
+            }
+            st.pending_forms.push(pending.clone())
+        }
+    } })
+    if !active_forms.contains(pending_question.id) {
+        active_forms.push(pending_question.id.clone())
+    }
+    emit(types.StreamEvent {
+        r#type: .Question,
+        thread_id: thread_id.clone(),
+        question: .Some(pending_question),
+    })
+}
+
+pub fn forms_forget(provider: OpenCodeProvider, form_id: str) {
+    if form_id.len() == 0 {
+        return
+    }
+    std.sync.Shared.with_mutex(provider.state, { mut st => {
+        st.pending_forms.retain { f => f.id != form_id }
+    } })
+}
+
+priv fn cleanup_active_forms(
+    provider: OpenCodeProvider,
+    thread_id: str,
+    mut active_forms: Vec<str>,
+    emit: (types.StreamEvent) -> (),
+) {
+    if active_forms.len() == 0 {
+        return
+    }
+    let ids: Vec<str> = active_forms.clone()
+    for id in ids {
+        forms_forget(provider, id)
+        emit(types.StreamEvent {
+            r#type: .QuestionResolved,
+            thread_id: thread_id.clone(),
+            tool_id: id.clone(),
+        })
+    }
+    active_forms.clear()
+}
+
+priv fn lookup_pending_form(provider: OpenCodeProvider, form_id: str) -> Option<PendingForm> {
+    std.sync.Shared.with_mutex(provider.state, { mut st => {
+        for f in st.pending_forms {
+            if f.id == form_id {
+                return .Some(f.clone())
+            }
+        }
+        .None
+    } })
+}
+
+priv fn resolve_option(field: PendingFormField, selected: str) -> str {
+    let want: str = selected.trim()
+    for opt in field.options {
+        if opt.value == want || opt.label == want || opt.display == want {
+            return opt.value.clone()
+        }
+        if opt.label.len() > 0 && std.text.eq_ignore_ascii_case(opt.label, want) {
+            return opt.value.clone()
+        }
+        if opt.display.len() > 0 && std.text.eq_ignore_ascii_case(opt.display, want) {
+            return opt.value.clone()
+        }
+    }
+    want.clone()
+}
+
+priv fn scalar_answer(field: PendingFormField, answer: types.QuestionAnswer) -> str {
+    for selected in answer.selected {
+        let value: str = resolve_option(field, selected)
+        if value.len() > 0 {
+            return value
+        }
+    }
+    answer.other.trim().clone()
+}
+
+priv fn parse_bool_text(raw: str) -> Option<bool> {
+    let lower: str = std.text.ascii_lower_str(raw.trim())
+    if lower == "true" || lower == "yes" || lower == "1" || lower == "on" || lower == "allow" {
+        .Some(true)
+    } else if lower == "false" || lower == "no" || lower == "0" || lower == "off" || lower == "deny" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn json_string_array(values: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_quote(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn field_answer_json(field: PendingFormField, answer: types.QuestionAnswer) -> Option<str> {
+    if field.typ == "multiselect" {
+        let values: Vec<str> = []
+        for selected in answer.selected {
+            let value: str = resolve_option(field, selected)
+            if value.len() > 0 {
+                values.push(value)
+            }
+        }
+        let other: str = answer.other.trim().clone()
+        if other.len() > 0 {
+            values.push(other)
+        }
+        if values.len() == 0 {
+            return .None
+        }
+        return .Some(json_string_array(values))
+    }
+    if field.typ == "boolean" {
+        if answer.selected.len() == 0 {
+            return .None
+        }
+        let raw: str = resolve_option(field, answer.selected[0])
+        match parse_bool_text(raw) {
+            .Some(flag) => .Some(if flag { "true" } else { "false" }),
+            .None => .None,
+        }
+    } else if field.typ == "integer" {
+        let raw: str = scalar_answer(field, answer)
+        if raw.len() == 0 {
+            return .None
+        }
+        let parsed_i: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        match parsed_i {
+            .Some(number) => {
+                let out: str = ""
+                out.push_i64(number)
+                .Some(out)
+            },
+            .None => .None,
+        }
+    } else if field.typ == "number" {
+        let raw: str = scalar_answer(field, answer)
+        if raw.len() == 0 {
+            return .None
+        }
+        let parsed_f: Option<f64> = try { .Some(std.num.parse_f64(raw)?) } catch { std.Malformed { .. } => .None }
+        match parsed_f {
+            .Some(number) => .Some(std.json.encode<f64>(number)),
+            .None => .None,
+        }
+    } else {
+        let raw: str = scalar_answer(field, answer)
+        if raw.len() == 0 {
+            return .None
+        }
+        .Some(json_quote(raw))
+    }
+}
+
+priv fn find_answer_field(fields: Vec<PendingFormField>, answer: types.QuestionAnswer, index: u64, total: u64) -> Option<PendingFormField> {
+    let q: str = answer.question.trim()
+    if q.len() > 0 {
+        for field in fields {
+            if field.prompt == q || field.key == q {
+                return .Some(field.clone())
+            }
+        }
+    }
+    if total == 1 && fields.len() == 1 {
+        return .Some(fields[0].clone())
+    }
+    if total == fields.len() && index < fields.len() {
+        return .Some(fields[index].clone())
+    }
+    .None
+}
+
+pub fn forms_recover(
+    provider: OpenCodeProvider,
+    session_id: str,
+    thread_id: str,
+    now: i64,
+    mut active_forms: Vec<str>,
+    emit: (types.StreamEvent) -> (),
+) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}/form"
+    let fetched: std.Result<HttpReply, types.ProviderError> = try {
+        .Ok(http_get(path, provider.password(), provider.config.request_timeout_ms)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let reply: HttpReply = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return
+    }
+    let decoded: std.Result<FormListEnvelope, std.json.Bad> = try {
+        .Ok(std.json.decode<FormListEnvelope>(reply.body)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let list: FormListEnvelope = match decoded {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    for form in list.data {
+        if form.id.len() == 0 || active_forms.contains(form.id) {
+            continue
+        }
+        forms_on_created(provider, .Some(form.clone()), session_id, thread_id, now, mut active_forms, emit)
+    }
+}
+
+pub fn answer_body(fields: Vec<PendingFormField>, reply: types.QuestionReply) -> str {
+    let out: str = "{\"answer\":{"
+    let wrote: u64 = 0
+    let total: u64 = reply.answers.len()
+    for i in 0..reply.answers.len() {
+        let answer: types.QuestionAnswer = reply.answers[i].clone()
+        let field: PendingFormField = match find_answer_field(fields, answer, i, total) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        let encoded: Option<str> = field_answer_json(field, answer)
+        if encoded is .Some(value_json) {
+            if wrote > 0 {
+                out.push(",")
+            }
+            out.push(json_quote(field.key))
+            out.push(":")
+            out.push(value_json)
+            wrote += 1
+        }
+    }
+    out.push("}}")
+    out
+}
+
+/// Forwards the UI answer for an OpenCode Form API prompt.
+pub fn answer_question(
+    provider: OpenCodeProvider,
+    session_id: str,
+    question_id: str,
+    reply: types.QuestionReply,
+) -> ()
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    if question_id.len() == 0 {
+        fail types.ProviderError.other("opencode: answer_question requires a question id")
+    }
+    let pending: Option<PendingForm> = lookup_pending_form(provider, question_id)
+    let sid: str = session_id.clone()
+    if sid.len() == 0 && pending is .Some(form) {
+        sid = form.session_id.clone()
+    }
+    if sid.len() == 0 {
+        fail types.ProviderError.other("opencode: answer question $question_id: no session id")
+    }
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let path: str = "$base/api/session/${url_encode_component(sid)}/form/${url_encode_component(question_id)}"
+    let timeout_ms: u64 = provider.config.request_timeout_ms
+    if reply.cancelled {
+        let deleted: HttpReply = http_delete(path, password, timeout_ms)?
+        if deleted.status < 200 || deleted.status >= 300 {
+            fail provider_error_for_reply("DELETE", path, deleted)
+        }
+        forms_forget(provider, question_id)
+        return
+    }
+    let form: PendingForm = match pending {
+        .Some(value) => value,
+        .None => fail types.ProviderError.other("opencode: answer question $question_id: form is not pending"),
+    }
+    let body: str = answer_body(form.fields, reply)
+    let replied: HttpReply = http_post_json("$path/reply", password, body, timeout_ms)?
+    if replied.status < 200 || replied.status >= 300 {
+        fail provider_error_for_reply("POST", "$path/reply", replied)
+    }
+    forms_forget(provider, question_id)
+    ()
+}

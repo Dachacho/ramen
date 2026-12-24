@@ -1,0 +1,186 @@
+namespace provider_opencode
+
+/// Field lookup on an arbitrary decoded JSON value; owned copy of the value's
+/// text representation for strings/numbers/booleans.
+pub fn json_value_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        _ => .None,
+    }
+}
+
+pub fn json_value_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_value_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match json_value_field(v, key) {
+        .Some(child) => json_value_str(child),
+        .None => .None,
+    }
+}
+
+pub fn json_value_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    match json_value_field(v, key) {
+        .Some(child) => match child {
+            .Number { value } => try { .Some(std.num.parse_i64(value.text.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_value_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    match json_value_field(v, key) {
+        .Some(child) => match child {
+            .Number { value } => try { .Some(std.num.parse_f64(value.text.trim())?) } catch { std.Malformed { .. } => .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_value_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    match json_value_field(v, key) {
+        .Some(child) => match child {
+            .Bool { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Extracts human-readable text from an OpenCode tool `input` / `content` /
+/// `output` JSON value (`string | number | content-part[] | {text|output|content}`).
+pub fn json_value_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .List { items } => {
+            let out: str = ""
+            let i: u64 = 0
+            while i < items.len() && out.len() == 0 {
+                let text: str = json_value_text(items[i])
+                if text.len() > 0 {
+                    out.push(text)
+                }
+                i += 1
+            }
+            out
+        },
+        .Object { keys, values } => {
+            let preferred: [str; 4] = ["text", "output", "content", "message"]
+            for want in preferred {
+                let i: u64 = 0
+                while i < keys.len() {
+                    if keys[i] == want {
+                        let text: str = json_value_text(values[i])
+                        if text.len() > 0 {
+                            return text
+                        }
+                    }
+                    i += 1
+                }
+            }
+            ""
+        },
+        .Null => "",
+    }
+}
+
+/// One-line `name: summary` tool result line matching Go's 200-rune cap.
+pub fn tool_completion_line(start_summary: str, output: str) -> str {
+    let clean_start: str = truncate_line(start_summary, 200)
+    let clean_output: str = truncate_line(output, 200)
+    if clean_start.len() > 0 {
+        clean_start
+    } else if clean_output.len() > 0 {
+        clean_output
+    } else {
+        "no output"
+    }
+}
+
+pub fn tool_summary_line(name: str, start_summary: str, output: str) -> str {
+    let line: str = tool_completion_line(start_summary, output)
+    let out: str = ""
+    out.push(name)
+    out.push(": ")
+    out.push(line)
+    truncate_chars(out, 200)
+}
+
+pub fn summarize_tool_input(input: Option<std.json.Value>) -> str {
+    let raw: std.json.Value = match input {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let keys: [str; 8] = ["description", "command", "cmd", "path", "filePath", "pattern", "query", "url"]
+    for key in keys {
+        match json_value_str_field(raw, key) {
+            .Some(value) => {
+                let cleaned: str = truncate_line(value, 160)
+                if cleaned.len() > 0 {
+                    return cleaned
+                }
+            },
+            .None => (),
+        }
+    }
+    let fallback: str = std.json.encode(raw)
+    truncate_line(fallback, 160)
+}
+
+pub fn infer_tool_name(name: Option<str>, input: Option<std.json.Value>) -> str {
+    if name is .Some(given) {
+        let trimmed: str = given.trim()
+        if trimmed.len() > 0 {
+            return trimmed
+        }
+    }
+    let raw: std.json.Value = match input {
+        .Some(v) => v,
+        .None => return "tool",
+    }
+    if json_value_str_field(raw, "command").is_some() || json_value_str_field(raw, "cmd").is_some() {
+        return "bash"
+    }
+    if json_value_str_field(raw, "filePath").is_some()
+        || json_value_str_field(raw, "file_path").is_some()
+        || json_value_str_field(raw, "path").is_some() {
+        return "file"
+    }
+    if json_value_str_field(raw, "pattern").is_some() {
+        return "grep"
+    }
+    if json_value_str_field(raw, "query").is_some() {
+        return "search"
+    }
+    if json_value_str_field(raw, "url").is_some() || json_value_str_field(raw, "URL").is_some() {
+        return "fetch"
+    }
+    "tool"
+}
+
+pub fn decode_json_value(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode<std.json.Value>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn encode_json_value(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}

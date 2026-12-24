@@ -1,0 +1,472 @@
+namespace provider_opencode
+
+priv struct ProviderName {
+    id: str = ""
+    name: str = ""
+}
+
+priv struct ModelCandidate {
+    provider_id: str = ""
+    provider_label: str = ""
+    id: str = ""
+    label: str = ""
+    is_default: bool = false
+}
+
+priv fn provider_rank(provider_id: str) -> i64 {
+    let lowered: str = std.text.ascii_lower_str(provider_id.trim())
+    if lowered == "opencode-go" {
+        0
+    } else if lowered == "opencode" {
+        1
+    } else if lowered.len() == 0 {
+        3
+    } else {
+        2
+    }
+}
+
+priv fn default_provider_label(provider_id: str) -> str {
+    let lowered: str = std.text.ascii_lower_str(provider_id.trim())
+    if lowered == "opencode-go" {
+        "OpenCode Go"
+    } else if lowered == "opencode" {
+        "OpenCode API"
+    } else if lowered.len() == 0 {
+        "OpenCode"
+    } else {
+        provider_id.trim().clone()
+    }
+}
+
+priv fn provider_name_lookup(names: Vec<ProviderName>, provider_id: str) -> str {
+    for item in names {
+        if item.id == provider_id {
+            return item.name.clone()
+        }
+    }
+    default_provider_label(provider_id)
+}
+
+priv fn provider_label_for(provider_id: str, names: Vec<ProviderName>) -> str {
+    let known: str = provider_name_lookup(names, provider_id)
+    if known.len() > 0 {
+        return known
+    }
+    default_provider_label(provider_id)
+}
+
+priv fn candidate_index(candidates: Vec<ModelCandidate>, id: str) -> Option<u64> {
+    for i in 0..candidates.len() {
+        if candidates[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn provider_names_index(names: Vec<ProviderName>, id: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_provider_name(mut names: Vec<ProviderName>, id: str, name: str) {
+    let clean_id: str = id.trim()
+    if clean_id.len() == 0 {
+        return
+    }
+    let clean_name: str = if name.trim().len() > 0 { name.trim().clone() } else { clean_id.clone() }
+    match provider_names_index(names, clean_id) {
+        .Some(i) => { names[i].name = clean_name },
+        .None => names.push(ProviderName { id: clean_id.clone(), name: clean_name }),
+    }
+}
+
+priv struct CandidateSpec {
+    provider_id: str = ""
+    model_id: str = ""
+    model_name: str = ""
+    provider_label: str = ""
+}
+
+priv fn add_candidate(
+    mut candidates: Vec<ModelCandidate>,
+    names: Vec<ProviderName>,
+    spec: CandidateSpec,
+) {
+    let pid: str = spec.provider_id.trim()
+    let mid: str = spec.model_id.trim()
+    if mid.len() == 0 {
+        return
+    }
+    let full_id: str = if pid.len() > 0 {
+        let s: str = pid.clone()
+        s.push("/")
+        s.push(mid)
+        s
+    } else {
+        mid.clone()
+    }
+    if candidate_index(candidates, full_id) is .Some(_) {
+        return
+    }
+    let label: str = if spec.model_name.trim().len() > 0 {
+        spec.model_name.trim().clone()
+    } else {
+        mid.clone()
+    }
+    let plabel: str = if spec.provider_label.trim().len() > 0 {
+        spec.provider_label.trim().clone()
+    } else {
+        provider_label_for(pid, names)
+    }
+    candidates.push(ModelCandidate {
+        provider_id: pid.clone(),
+        provider_label: plabel,
+        id: full_id,
+        label,
+        is_default: false,
+    })
+}
+
+priv fn unwrap_data_value(root: std.json.Value) -> std.json.Value {
+    match json_value_field(root, "data") {
+        .Some(inner) => inner,
+        .None => root,
+    }
+}
+
+priv fn parse_provider_models(
+    mut candidates: Vec<ModelCandidate>,
+    names: Vec<ProviderName>,
+    provider_id: str,
+    provider_label: str,
+    models_value: std.json.Value,
+) {
+    match models_value {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let item: std.json.Value = items[i].clone()
+                let id: str = json_value_str_field(item, "id")
+                    ?? (json_value_str_field(item, "modelID") ?? "")
+                let name: str = json_value_str_field(item, "name") ?? ""
+                add_candidate(mut candidates, names, CandidateSpec { provider_id: provider_id.clone(), model_id: id, model_name: name, provider_label: provider_label.clone() })
+                i += 1
+            }
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let key: str = keys[i].clone()
+                let val: std.json.Value = values[i].clone()
+                let id: str = json_value_str_field(val, "id")
+                    ?? (json_value_str_field(val, "modelID") ?? key)
+                let name: str = json_value_str_field(val, "name") ?? ""
+                add_candidate(mut candidates, names, CandidateSpec { provider_id: provider_id.clone(), model_id: id, model_name: name, provider_label: provider_label.clone() })
+                i += 1
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_providers(
+    body: str,
+    mut names: Vec<ProviderName>,
+    mut candidates: Vec<ModelCandidate>,
+) {
+    let root: std.json.Value = match decode_json_value(body) {
+        .Some(v) => unwrap_data_value(v),
+        .None => return,
+    }
+    match root {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let p: std.json.Value = items[i].clone()
+                let id: str = json_value_str_field(p, "id") ?? ""
+                let name: str = json_value_str_field(p, "name") ?? ""
+                add_provider_name(mut names, id, name)
+                let label: str = provider_label_for(id, names)
+                match json_value_field(p, "models") {
+                    .Some(models_value) => parse_provider_models(mut candidates, names, id, label, models_value),
+                    .None => (),
+                }
+                i += 1
+            }
+        },
+        .Object { .. } => {
+            match json_value_field(root, "providers") {
+                .Some(inner) => parse_providers_inner(inner, mut names, mut candidates),
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_providers_inner(
+    providers_value: std.json.Value,
+    mut names: Vec<ProviderName>,
+    mut candidates: Vec<ModelCandidate>,
+) {
+    match providers_value {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let p: std.json.Value = items[i].clone()
+                let id: str = json_value_str_field(p, "id") ?? ""
+                let name: str = json_value_str_field(p, "name") ?? ""
+                add_provider_name(mut names, id, name)
+                let label: str = provider_label_for(id, names)
+                match json_value_field(p, "models") {
+                    .Some(models_value) => parse_provider_models(mut candidates, names, id, label, models_value),
+                    .None => (),
+                }
+                i += 1
+            }
+        },
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                let id: str = keys[i].clone()
+                let p: std.json.Value = values[i].clone()
+                let name: str = json_value_str_field(p, "name") ?? ""
+                add_provider_name(mut names, id, name)
+                let label: str = provider_label_for(id, names)
+                match json_value_field(p, "models") {
+                    .Some(models_value) => parse_provider_models(mut candidates, names, id, label, models_value),
+                    .None => (),
+                }
+                i += 1
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_model_list(
+    body: str,
+    names: Vec<ProviderName>,
+    mut candidates: Vec<ModelCandidate>,
+) {
+    let root: std.json.Value = match decode_json_value(body) {
+        .Some(v) => unwrap_data_value(v),
+        .None => return,
+    }
+    let list_value: std.json.Value = match root {
+        .List { .. } => root,
+        .Object { .. } => match json_value_field(root, "models") {
+            .Some(inner) => inner,
+            .None => return,
+        },
+        _ => return,
+    }
+    match list_value {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let m: std.json.Value = items[i].clone()
+                let kind: str = json_value_str_field(m, "type") ?? ""
+                if kind.len() > 0 && kind != "chat" {
+                    i += 1
+                    continue
+                }
+                let enabled: Option<bool> = json_value_bool_field(m, "enabled")
+                if enabled is .Some(flag) && !flag {
+                    i += 1
+                    continue
+                }
+                let model_id: str = json_value_str_field(m, "modelID")
+                    ?? (json_value_str_field(m, "id") ?? "")
+                let provider_id: str = json_value_str_field(m, "providerID") ?? ""
+                let name: str = json_value_str_field(m, "name") ?? ""
+                add_candidate(mut candidates, names, CandidateSpec { provider_id, model_id, model_name: name, provider_label: "" })
+                i += 1
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_default_ref(body: str) -> (str, str) {
+    let root: std.json.Value = match decode_json_value(body) {
+        .Some(v) => unwrap_data_value(v),
+        .None => return ("", ""),
+    }
+    let provider_id: str = json_value_str_field(root, "providerID") ?? ""
+    let model_id: str = json_value_str_field(root, "id")
+        ?? (json_value_str_field(root, "modelID") ?? "")
+    match json_value_field(root, "model") {
+        .Some(inner) => {
+            if provider_id.len() == 0 {
+                provider_id = json_value_str_field(inner, "providerID") ?? ""
+            }
+            if model_id.len() == 0 {
+                model_id = json_value_str_field(inner, "id")
+                    ?? (json_value_str_field(inner, "modelID") ?? "")
+            }
+        },
+        .None => (),
+    }
+    (provider_id, model_id)
+}
+
+priv fn compare_candidates(a: ModelCandidate, b: ModelCandidate) -> std.Ordering {
+    let ra: i64 = provider_rank(a.provider_id)
+    let rb: i64 = provider_rank(b.provider_id)
+    if ra < rb {
+        return .Less
+    }
+    if ra > rb {
+        return .Greater
+    }
+    let pcmp: std.Ordering = std.text.cmp(a.provider_id, b.provider_id)
+    if pcmp != .Equal {
+        return pcmp
+    }
+    if a.is_default && !b.is_default {
+        return .Less
+    }
+    if !a.is_default && b.is_default {
+        return .Greater
+    }
+    let lcmp: std.Ordering = std.text.cmp(std.text.ascii_lower_str(a.label), std.text.ascii_lower_str(b.label))
+    if lcmp != .Equal {
+        return lcmp
+    }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn label_uses(candidates: Vec<ModelCandidate>, label_lower: str) -> u64 {
+    let n: u64 = 0
+    for c in candidates {
+        if std.text.ascii_lower_str(c.label) == label_lower {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Discovers the OpenCode model catalog from `GET /api/provider`,
+/// `GET /api/model` (with a location-free fallback) and
+/// `GET /api/model/default`. Fails `ProviderError.no_models` when nothing is
+/// available so the HTTP layer can substitute its placeholder list.
+pub fn models(
+    provider: OpenCodeProvider,
+    cwd: str,
+) -> Vec<types.ModelInfo>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    }
+    fails { types.ProviderError } {
+    ensure_server(provider)?
+    let now: i64 = now_ms()
+    match models_cache_valid(provider, cwd, now) {
+        .Some(cached) => return cached,
+        .None => (),
+    }
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let timeout_ms: u64 = provider.config.request_timeout_ms
+
+    let names: Vec<ProviderName> = []
+    let candidates: Vec<ModelCandidate> = []
+
+    let provider_reply: HttpReply = http_get("$base/api/provider", password, timeout_ms)?
+    if provider_reply.status >= 200 && provider_reply.status < 300 {
+        parse_providers(provider_reply.body, mut names, mut candidates)
+    }
+
+    let query: str = location_query(cwd)
+    let list_entries: u64 = 0
+    let model_reply: HttpReply = http_get("$base/api/model$query", password, timeout_ms)?
+    if model_reply.status >= 200 && model_reply.status < 300 {
+        let before: u64 = candidates.len()
+        parse_model_list(model_reply.body, names, mut candidates)
+        list_entries = candidates.len() - before
+    }
+    if list_entries == 0 && query.len() > 0 {
+        let fallback_reply: HttpReply = http_get("$base/api/model", password, timeout_ms)?
+        if fallback_reply.status >= 200 && fallback_reply.status < 300 {
+            parse_model_list(fallback_reply.body, names, mut candidates)
+        }
+    }
+
+    let default_reply: HttpReply = http_get("$base/api/model/default$query", password, timeout_ms)?
+    let default_id: str = ""
+    if default_reply.status >= 200 && default_reply.status < 300 {
+        let (dpid, dmid): (str, str) = parse_default_ref(default_reply.body)
+        if dmid.len() > 0 {
+            add_candidate(mut candidates, names, CandidateSpec { provider_id: dpid.clone(), model_id: dmid.clone(), model_name: "", provider_label: "" })
+            default_id = if dpid.len() > 0 {
+                let s: str = dpid.clone()
+                s.push("/")
+                s.push(dmid)
+                s
+            } else {
+                dmid.clone()
+            }
+        }
+    }
+    if default_id.len() > 0 {
+        for i in 0..candidates.len() {
+            if candidates[i].id == default_id {
+                candidates[i].is_default = true
+            }
+        }
+    }
+
+    if candidates.len() == 0 {
+        fail types.ProviderError.no_models("opencode: no models available")
+    }
+
+    // Same display label under two providers: prefix the provider name.
+    let display_labels: Vec<ModelLabel> = []
+    for c in candidates {
+        let base_label: str = c.label.clone()
+        let lower: str = std.text.ascii_lower_str(base_label)
+        let count: u64 = label_uses(candidates, lower)
+        let final_label: str = if count > 1 {
+            let s: str = c.provider_label.clone()
+            s.push(" - ")
+            s.push(base_label)
+            s
+        } else {
+            base_label
+        }
+        display_labels.push(ModelLabel { id: c.id.clone(), label: final_label })
+    }
+
+    candidates.sort_by { a, b => compare_candidates(a, b) }
+
+    let out: Vec<types.ModelInfo> = []
+    for c in candidates {
+        let label: str = model_label_for(display_labels, c.id)
+        out.push(types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: c.id.clone(),
+            label,
+        })
+    }
+    store_models(provider, cwd, out, now)
+    out
+}
+
+priv struct ModelLabel {
+    id: str = ""
+    label: str = ""
+}
+
+priv fn model_label_for(labels: Vec<ModelLabel>, id: str) -> str {
+    for item in labels {
+        if item.id == id {
+            return item.label.clone()
+        }
+    }
+    id.clone()
+}

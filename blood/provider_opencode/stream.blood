@@ -1,0 +1,352 @@
+namespace provider_opencode
+
+priv struct TextPartMemo {
+    message_id: str = ""
+    ordinal: i64 = 0
+    text: str = ""
+}
+
+priv struct StringMemo {
+    key: str = ""
+    value: str = ""
+}
+
+priv struct StreamState {
+    parts: Vec<TextPartMemo> = []
+    summaries: Vec<str> = []
+    start_summaries: Vec<StringMemo> = []
+    tool_names: Vec<StringMemo> = []
+    durable_seq: i64 = 0
+}
+
+pub enum TranslateResult {
+    Continue
+    Done
+    Failed { error: types.ProviderError }
+}
+
+priv fn new_stream_state() -> StreamState {
+    StreamState {}
+}
+
+priv fn part_index(st: StreamState, message_id: str, ordinal: i64) -> Option<u64> {
+    for i in 0..st.parts.len() {
+        if st.parts[i].message_id == message_id && st.parts[i].ordinal == ordinal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn append_part(mut st: StreamState, message_id: str, ordinal: i64, delta: str) {
+    match part_index(st, message_id, ordinal) {
+        .Some(i) => st.parts[i].text.push(delta),
+        .None => st.parts.push(TextPartMemo {
+            message_id: message_id.clone(),
+            ordinal,
+            text: delta.clone(),
+        }),
+    }
+}
+
+priv fn part_text(st: StreamState, message_id: str, ordinal: i64) -> Option<str> {
+    match part_index(st, message_id, ordinal) {
+        .Some(i) => .Some(st.parts[i].text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn set_part_text(mut st: StreamState, message_id: str, ordinal: i64, text: str) {
+    match part_index(st, message_id, ordinal) {
+        .Some(i) => st.parts[i].text = text.clone(),
+        .None => st.parts.push(TextPartMemo {
+            message_id: message_id.clone(),
+            ordinal,
+            text: text.clone(),
+        }),
+    }
+}
+
+priv fn join_parts(st: StreamState) -> str {
+    let out: str = ""
+    for part in st.parts {
+        out.push(part.text)
+    }
+    out
+}
+
+priv fn memo_lookup(items: Vec<StringMemo>, key: str) -> str {
+    for item in items {
+        if item.key == key {
+            return item.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn memo_set(mut items: Vec<StringMemo>, key: str, value: str) {
+    for i in 0..items.len() {
+        if items[i].key == key {
+            items[i].value = value.clone()
+            return
+        }
+    }
+    items.push(StringMemo { key: key.clone(), value: value.clone() })
+}
+
+/// Decodes one SSE JSON frame leniently; terminal events survive a partial
+/// optional-field decode error by falling back to an event with only `type`.
+pub fn decode_event_envelope(text: str) -> EventEnvelope {
+    let decoded: Option<EventEnvelope> = try { .Some(std.json.decode<EventEnvelope>(text)?) } catch { std.json.Bad { .. } => .None }
+    match decoded {
+        .Some(ev) => ev,
+        .None => {
+            let trimmed: str = text.trim()
+            let typ: str = ""
+            if trimmed.starts_with("{") {
+                let root: Option<std.json.Value> = decode_json_value(trimmed)
+                if root is .Some(v) {
+                    typ = json_value_str_field(v, "type") ?? ""
+                }
+            }
+            EventEnvelope { typ, data: .None, durable: .None }
+        },
+    }
+}
+
+/// Translates one OpenCode v2 SSE event into normalized `StreamEvent`s.
+pub fn translate_event(
+    provider: OpenCodeProvider,
+    ev: EventEnvelope,
+    mut st: StreamState,
+    session_id: str,
+    thread_id: str,
+    model: str,
+    now: i64,
+    mut active_forms: Vec<str>,
+    emit: (types.StreamEvent) -> (),
+) -> TranslateResult {
+    match ev.durable {
+        .Some(durable) => {
+            if durable.seq > st.durable_seq {
+                st.durable_seq = durable.seq
+            }
+        },
+        .None => (),
+    }
+    let data: EventData = match ev.data {
+        .Some(value) => value,
+        .None => EventData {},
+    }
+    let ev_type: str = ev.typ.clone()
+    if ev_type == "session.created" {
+        let parent_matches: bool = match data.parent_id {
+            .Some(pid) => pid == session_id,
+            .None => false,
+        }
+        let child: str = data.session_id ?? ""
+        if parent_matches && child.len() > 0 {
+            emit(types.StreamEvent {
+                r#type: .ChildSession,
+                thread_id: thread_id.clone(),
+                child_session_id: child,
+                tool_name: data.title ?? "",
+            })
+        }
+        return .Continue
+    }
+    if ev_type == "form.created" {
+        forms_on_created(provider, data.form, session_id, thread_id, now, mut active_forms, emit)
+        return .Continue
+    }
+    if ev_type == "form.replied" || ev_type == "form.cancelled" {
+        let form_id: str = data.id ?? ""
+        if form_id.len() > 0 {
+            forms_forget(provider, form_id)
+            remove_active_form(mut active_forms, form_id)
+            emit(types.StreamEvent {
+                r#type: .QuestionResolved,
+                thread_id: thread_id.clone(),
+                tool_id: form_id,
+            })
+        }
+        return .Continue
+    }
+    if ev_type == "session.text.delta" {
+        let message_id: str = data.assistant_message_id ?? ""
+        let ordinal: i64 = data.ordinal ?? 0i64
+        let delta: str = data.delta ?? ""
+        if delta.len() > 0 {
+            append_part(mut st, message_id, ordinal, delta)
+            emit(types.StreamEvent {
+                r#type: .TextDelta,
+                thread_id: thread_id.clone(),
+                text: delta,
+            })
+        }
+        return .Continue
+    }
+    if ev_type == "session.text.ended" {
+        let message_id: str = data.assistant_message_id ?? ""
+        let ordinal: i64 = data.ordinal ?? 0i64
+        let ended_text: str = data.text ?? ""
+        match part_text(st, message_id, ordinal) {
+            .None => {
+                set_part_text(mut st, message_id, ordinal, ended_text)
+                if ended_text.len() > 0 {
+                    emit(types.StreamEvent {
+                        r#type: .TextDelta,
+                        thread_id: thread_id.clone(),
+                        text: ended_text,
+                    })
+                }
+            },
+            .Some(prev) => {
+                if ended_text.starts_with(prev) {
+                    let rest: str = ended_text[prev.len()..].clone()
+                    if rest.len() > 0 {
+                        set_part_text(mut st, message_id, ordinal, ended_text)
+                        emit(types.StreamEvent {
+                            r#type: .TextDelta,
+                            thread_id: thread_id.clone(),
+                            text: rest,
+                        })
+                    }
+                } else if ended_text.len() > 0 {
+                    set_part_text(mut st, message_id, ordinal, ended_text)
+                }
+            },
+        }
+        return .Continue
+    }
+    if ev_type == "session.reasoning.delta" {
+        let delta: str = data.delta ?? ""
+        if delta.len() > 0 {
+            emit(types.StreamEvent {
+                r#type: .ThoughtDelta,
+                thread_id: thread_id.clone(),
+                text: delta,
+            })
+        }
+        return .Continue
+    }
+    if ev_type == "session.tool.called" {
+        let tool_id: str = data.id ?? ""
+        if tool_id.len() == 0 {
+            return .Continue
+        }
+        let tool_name: str = infer_tool_name(data.name, data.input)
+        let summary: str = summarize_tool_input(data.input)
+        memo_set(mut st.tool_names, tool_id, tool_name)
+        memo_set(mut st.start_summaries, tool_id, summary)
+        emit(types.StreamEvent {
+            r#type: .ToolStart,
+            thread_id: thread_id.clone(),
+            tool_id,
+            tool_name,
+            summary,
+        })
+        return .Continue
+    }
+    if ev_type == "session.tool.success" || ev_type == "session.tool.failed" {
+        let tool_id: str = data.id ?? ""
+        if tool_id.len() == 0 {
+            return .Continue
+        }
+        let tool_name: str = memo_lookup(st.tool_names, tool_id)
+        if tool_name.len() == 0 {
+            tool_name = infer_tool_name(data.name, data.input)
+        }
+        let start_summary: str = memo_lookup(st.start_summaries, tool_id)
+        let status: str = if ev_type == "session.tool.failed" { "failed" } else { "completed" }
+        let output: str = match data.content {
+            .Some(value) => json_value_text(value),
+            .None => "",
+        }
+        let line: str = tool_summary_line(tool_name, start_summary, output)
+        emit(types.StreamEvent {
+            r#type: .ToolEnd,
+            thread_id: thread_id.clone(),
+            tool_id,
+            tool_name,
+            status,
+            summary: truncate_line(output, 200),
+        })
+        if line.len() > 0 {
+            st.summaries.push(line)
+        }
+        return .Continue
+    }
+    if ev_type == "session.step.ended" {
+        let cost: f64 = data.cost ?? 0.0
+        let has_usage: bool = data.tokens is .Some(_) || cost > 0.0
+        if has_usage {
+            let in_tok: i64 = 0
+            let out_tok: i64 = 0
+            let reason_tok: i64 = 0
+            let cache_read: i64 = 0
+            let cache_write: i64 = 0
+            if data.tokens is .Some(tokens) {
+                in_tok = tokens.input
+                out_tok = tokens.output
+                reason_tok = tokens.reasoning
+                if tokens.cache is .Some(cache) {
+                    cache_read = cache.read
+                    cache_write = cache.write
+                }
+            }
+            let total: i64 = in_tok + out_tok + reason_tok
+            let context_used: i64 = in_tok + cache_read
+            emit(types.StreamEvent {
+                r#type: .UsageUpdate,
+                thread_id: thread_id.clone(),
+                usage: .Some(types.UsageInfo {
+                    provider: .Some(types.ProviderKind.Opencode),
+                    model: model.clone(),
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cached_read_tokens: cache_read,
+                    cached_write_tokens: cache_write,
+                    thought_tokens: reason_tok,
+                    total_tokens: total,
+                    context_used,
+                    context_size: 0,
+                    cost_usd: cost,
+                    final: true,
+                }),
+            })
+        }
+        return .Continue
+    }
+    if ev_type == "session.execution.succeeded" {
+        return .Done
+    }
+    if ev_type == "session.execution.interrupted" {
+        return .Failed { error: types.ProviderError.new(.Cancelled, "opencode: turn interrupted") }
+    }
+    if ev_type == "session.execution.failed" {
+        let err_text: str = match data.error {
+            .Some(value) => json_value_text(value),
+            .None => "",
+        }
+        let msg: str = err_text.trim().clone()
+        if msg.len() == 0 {
+            msg = data.reason ?? ""
+        }
+        if msg.len() == 0 {
+            msg = "execution failed"
+        }
+        return .Failed { error: types.ProviderError.other("opencode: execution failed: $msg") }
+    }
+    .Continue
+}
+
+priv fn remove_active_form(mut active: Vec<str>, form_id: str) {
+    active.retain { id => id != form_id }
+}
+
+pub fn is_terminal_event(typ: str) -> bool {
+    typ == "session.execution.succeeded"
+        || typ == "session.execution.failed"
+        || typ == "session.execution.interrupted"
+}

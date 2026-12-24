@@ -1,0 +1,361 @@
+namespace provider_opencode
+
+pub struct ReconcileResult {
+    pub ok: bool = false
+    pub outcome: str = ""
+    pub tool_active: bool = false
+    pub final_text: str = ""
+    pub summaries: Vec<str> = []
+}
+
+pub struct Transcript {
+    pub final_text: str = ""
+    pub summaries: Vec<str> = []
+    pub outcome: str = ""
+}
+
+pub fn fetch_messages(provider: OpenCodeProvider, session_id: str) -> Vec<MessageRecord>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    }
+    fails { types.ProviderError } {
+    ensure_server(provider)?
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}/message"
+    let reply: HttpReply = http_get(path, provider.password(), provider.config.request_timeout_ms)?
+    if reply.status == 404 {
+        fail types.ProviderError.missing_session("opencode: session $session_id not found")
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail provider_error_for_reply("GET", path, reply)
+    }
+    let list: MessageListEnvelope = try {
+        std.json.decode<MessageListEnvelope>(reply.body)?
+    } catch {
+        _ => fail types.ProviderError.new(.Protocol, "opencode: malformed message list for session $session_id")
+    }
+    list.data
+}
+
+pub fn newest_idle_id(messages: Vec<MessageRecord>) -> str {
+    for msg in messages {
+        let typ: str = msg.typ ?? ""
+        if typ == "idle" {
+            let outcome: str = msg.outcome ?? ""
+            if outcome.len() > 0 {
+                return msg.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn persisted_tool_summary(part: ContentPart) -> str {
+    let input: Option<std.json.Value> = part.input
+    let output: str = ""
+    match part.state {
+        .Some(state) => {
+            if input is .None {
+                input = state.input
+            }
+            match state.output {
+                .Some(value) => output = json_value_text(value),
+                .None => (),
+            }
+            if output.len() == 0 {
+                match state.content {
+                    .Some(value) => output = json_value_text(value),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let name: str = infer_tool_name(part.name, input)
+    let start: str = summarize_tool_input(input)
+    tool_summary_line(name, start, output)
+}
+
+priv fn newest_idle_outcome(messages: Vec<MessageRecord>) -> str {
+    for msg in messages {
+        let typ: str = match msg.typ {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        if typ == "idle" {
+            match msg.outcome {
+                .Some(v) => {
+                    if v.len() > 0 {
+                        return v.clone()
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    ""
+}
+
+pub fn reconstruct_transcript(mut messages: Vec<MessageRecord>) -> Transcript {
+    let outcome: str = newest_idle_outcome(messages)
+    if outcome.len() == 0 {
+        outcome = "succeeded"
+    }
+    messages.reverse()
+    let final_text: str = ""
+    let summaries: Vec<str> = []
+    for msg in messages {
+        let typ: str = msg.typ ?? ""
+        if typ != "assistant" {
+            continue
+        }
+        for part in msg.content {
+            let ptyp: str = part.typ ?? ""
+            if ptyp == "text" {
+                match part.text {
+                    .Some(text) => final_text.push(text),
+                    .None => (),
+                }
+            } else if ptyp == "tool" {
+                let line: str = persisted_tool_summary(part)
+                if line.len() > 0 {
+                    summaries.push(line)
+                }
+            }
+        }
+    }
+    Transcript { final_text, summaries, outcome }
+}
+
+priv fn running_tool_since(messages: Vec<MessageRecord>, prompted_at: i64) -> bool {
+    for msg in messages {
+        let typ: str = msg.typ ?? ""
+        if typ != "assistant" {
+            continue
+        }
+        let created: i64 = match msg.time {
+            .Some(t) => t.created,
+            .None => 0i64,
+        }
+        if prompted_at > 0 && created < prompted_at - 1000 {
+            return false
+        }
+        for part in msg.content {
+            let ptyp: str = part.typ ?? ""
+            if ptyp == "tool" {
+                match part.state {
+                    .Some(state) => match state.status {
+                        .Some(status) => {
+                            if status == "running" {
+                                return true
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        }
+        return false
+    }
+    false
+}
+
+/// Reconciles a turn against the persisted message list after an SSE drop or
+/// silent idle. A new idle record means the turn finished; a running tool
+/// since the prompt is live work.
+pub fn reconcile_outcome(
+    provider: OpenCodeProvider,
+    session_id: str,
+    baseline_idle: str,
+    prompted_at: i64,
+) -> ReconcileResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    } {
+    let fetched: std.Result<Vec<MessageRecord>, types.ProviderError> = try {
+        .Ok(fetch_messages(provider, session_id)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let messages: Vec<MessageRecord> = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return ReconcileResult {},
+    }
+    let finished: bool = false
+    let outcome: str = ""
+    for msg in messages {
+        let typ: str = msg.typ ?? ""
+        if typ != "idle" {
+            continue
+        }
+        let idle_outcome: str = match msg.outcome {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        if idle_outcome.len() == 0 {
+            continue
+        }
+        if baseline_idle.len() > 0 {
+            if msg.id == baseline_idle {
+                break
+            }
+            finished = true
+            outcome = idle_outcome
+            break
+        }
+        let created: i64 = match msg.time {
+            .Some(t) => t.created,
+            .None => 0i64,
+        }
+        if created >= prompted_at - 1000 {
+            finished = true
+            outcome = idle_outcome
+        }
+        break
+    }
+    if finished {
+        let transcript: Transcript = reconstruct_transcript(mut messages)
+        return ReconcileResult {
+            ok: true,
+            outcome,
+            tool_active: false,
+            final_text: transcript.final_text,
+            summaries: transcript.summaries,
+        }
+    }
+    let tool_active: bool = running_tool_since(messages, prompted_at)
+    ReconcileResult { ok: false, outcome: "", tool_active, final_text: "", summaries: [] }
+}
+
+pub fn latest_idle_message_id(provider: OpenCodeProvider, session_id: str) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    } {
+    let fetched: std.Result<Vec<MessageRecord>, types.ProviderError> = try {
+        .Ok(fetch_messages(provider, session_id)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let messages: Vec<MessageRecord> = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return "",
+    }
+    for msg in messages {
+        let typ: str = msg.typ ?? ""
+        if typ == "idle" {
+            let outcome: str = msg.outcome ?? ""
+            if outcome.len() > 0 {
+                return msg.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn reconcile_finished_transcript(provider: OpenCodeProvider, session_id: str) -> Transcript
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    } {
+    let fetched: std.Result<Vec<MessageRecord>, types.ProviderError> = try {
+        .Ok(fetch_messages(provider, session_id)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let messages: Vec<MessageRecord> = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return Transcript {},
+    }
+    reconstruct_transcript(mut messages)
+}
+
+pub fn session_running(provider: OpenCodeProvider, session_id: str) -> bool
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}"
+    let fetched: std.Result<HttpReply, types.ProviderError> = try {
+        .Ok(http_get(path, provider.password(), provider.config.request_timeout_ms)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let reply: HttpReply = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return false
+    }
+    let root: std.json.Value = match decode_json_value(reply.body) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let data: std.json.Value = match json_value_field(root, "data") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let time_value: std.json.Value = match json_value_field(data, "time") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let busy: i64 = json_value_i64_field(time_value, "busy") ?? 0i64
+    let idle: i64 = json_value_i64_field(time_value, "idle") ?? 0i64
+    busy > 0 && idle < busy
+}
+
+pub fn outcome_error(outcome: str) -> Option<types.ProviderError> {
+    if outcome == "succeeded" {
+        .None
+    } else if outcome == "interrupted" || outcome == "cancelled" {
+        .Some(types.ProviderError.new(.Cancelled, "opencode: turn interrupted"))
+    } else {
+        .Some(types.ProviderError.other("opencode: execution $outcome"))
+    }
+}
+
+pub fn announce_children(
+    provider: OpenCodeProvider,
+    session_id: str,
+    thread_id: str,
+    emit: (types.StreamEvent) -> (),
+) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let base: str = provider.base_url()
+    let fetched: std.Result<HttpReply, types.ProviderError> = try {
+        .Ok(http_get("$base/api/session", provider.password(), provider.config.request_timeout_ms)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let reply: HttpReply = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return
+    }
+    let decoded: std.Result<SessionListEnvelope, std.json.Bad> = try {
+        .Ok(std.json.decode<SessionListEnvelope>(reply.body)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let list: SessionListEnvelope = match decoded {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    for session in list.data {
+        if session.id.len() == 0 {
+            continue
+        }
+        let matches_parent: bool = match session.parent_id {
+            .Some(pid) => pid == session_id,
+            .None => false,
+        }
+        if !matches_parent {
+            continue
+        }
+        let child_title: str = match session.title {
+            .Some(v) => v.clone(),
+            .None => "",
+        }
+        emit(types.StreamEvent {
+            r#type: .ChildSession,
+            thread_id: thread_id.clone(),
+            child_session_id: session.id.clone(),
+            tool_name: child_title,
+        })
+    }
+}

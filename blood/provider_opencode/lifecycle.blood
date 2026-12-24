@@ -1,0 +1,208 @@
+namespace provider_opencode
+
+pub fn parse_base_url_port(url: str) -> u16 {
+    let rest: str = url.trim()
+    if rest.starts_with("http://") {
+        rest = rest[7..].clone()
+    } else if rest.starts_with("https://") {
+        rest = rest[8..].clone()
+    }
+    // Strip path/query.
+    let slash: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    if slash < rest.len() {
+        rest = rest[0..slash].clone()
+    }
+    // Strip userinfo if present.
+    let at: u64 = try { rest.find("@")? } catch { std.NotFound { .. } => 0u64 }
+    if at > 0 && at < rest.len() {
+        rest = rest[at + 1..].clone()
+    }
+    let colon: Option<u64> = last_colon_outside_brackets(rest)
+    match colon {
+        .Some(idx) => {
+            let raw_port: str = rest[idx + 1..].clone()
+            let parsed: u64 = try { std.num.parse_u64(raw_port.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if parsed > 0 && parsed <= 65535u64 {
+                parsed.to_u16()
+            } else {
+                4096u16
+            }
+        },
+        .None => 4096u16,
+    }
+}
+
+priv fn last_colon_outside_brackets(text: str) -> Option<u64> {
+    let depth: i64 = 0
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if b == ':' && depth == 0 {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn generate_password() -> str
+    needs { std.sys.Random }
+    fails { types.ProviderError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(24u64)?
+    } catch {
+        err => fail types.ProviderError.new(.Transport, "opencode: generate password: ${std.text.show(err)}")
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn build_spawn_env(password: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key: str = pair.0.clone()
+        if key != "OPENCODE_PASSWORD" {
+            let entry: str = key
+            entry.push("=")
+            entry.push(pair.1)
+            entries.push(entry)
+        }
+    }
+    let pw_entry: str = "OPENCODE_PASSWORD="
+    pw_entry.push(password)
+    entries.push(pw_entry)
+    entries
+}
+
+priv fn detach_error_to_provider(move err: std.sys.IoDetachError) -> types.ProviderError
+    needs { std.sys.Process } {
+    let std.sys.IoDetachError { child, error } = move err
+    let detail: str = std.text.show(error)
+    std.sys.IoChild.abort(move child)
+    types.ProviderError.new(.Transport, "opencode: detach spawned server: $detail")
+}
+
+/// Starts `opencode serve --hostname 127.0.0.1 --port <port>` detached with
+/// the configured/generated `OPENCODE_PASSWORD`, and waits bounded for it to
+/// answer.
+pub fn spawn_server(provider: OpenCodeProvider) -> u32
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random,
+    }
+    fails { types.ProviderError } {
+    let existing: u32 = child_pid_of(provider)
+    if existing != 0 {
+        return existing
+    }
+    let password: str = provider.password()
+    if password.len() == 0 {
+        password = generate_password()?
+        set_effective_password(provider, password)
+    }
+    let base: str = provider.base_url()
+    let port: u16 = parse_base_url_port(base)
+    let port_text: str = ""
+    port_text.push_u64(port.to_u64())
+
+    let cmd: std.sys.Command = std.sys.command(provider.config.binary)
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--hostname")
+    std.sys.arg(mut cmd, "127.0.0.1")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, port_text)
+    cmd.env = .Some(build_spawn_env(password))
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        err => fail types.ProviderError.new(.Transport, "opencode: spawn ${provider.config.binary}: ${std.text.show(err)}")
+    }
+    let detached: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+    let pid: u32 = match move detached {
+        .Ok(value) => value,
+        .Err(err) => fail detach_error_to_provider(move err),
+    }
+    set_child_pid(provider, pid)
+
+    // Bounded wait for the server to accept requests.
+    let started: u64 = monotonic_ms()
+    let deadline: u64 = started + 8_000u64
+    loop {
+        let reachable: bool = try {
+            let _ = http_get("$base/api/info", password, 500u64)?
+            true
+        } catch {
+            types.ProviderError { .. } => false
+        }
+        if reachable {
+            return pid
+        }
+        if monotonic_ms() >= deadline {
+            kill_child(provider)
+            fail types.ProviderError.new(.Transport, "opencode: spawned server did not become reachable on port $port")
+        }
+        std.time.sleep(std.time.millis(50i64))
+    }
+}
+
+priv fn kill_child(provider: OpenCodeProvider) -> bool needs { std.sys.Process } {
+    let pid: u32 = child_pid_of(provider)
+    if pid == 0 {
+        return false
+    }
+    let killed: bool = try {
+        std.sys.Process.kill(pid.to_u64(), 15i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    set_child_pid(provider, 0u32)
+    killed
+}
+
+/// Ensures the configured OpenCode server is reachable, auto-spawning it when
+/// `auto_spawn` is enabled and the probe fails.
+pub fn ensure_server(provider: OpenCodeProvider)
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random,
+    }
+    fails { types.ProviderError } {
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let reachable: bool = try {
+        let _ = http_get("$base/api/info", password, 2_000u64)?
+        true
+    } catch {
+        types.ProviderError { .. } => false
+    }
+    if reachable {
+        return
+    }
+    if !provider.config.auto_spawn {
+        fail types.ProviderError.new(.Transport, "opencode: server unreachable at $base and auto_spawn is disabled")
+    }
+    let _ = spawn_server(provider)?
+}
+
+/// Interrupts a running server child and releases this provider handle.
+pub fn close_provider(move provider: OpenCodeProvider) -> ()
+    needs { std.sys.Process } {
+    let _ = kill_child(provider)
+    provider.release()
+}

@@ -1,4 +1,4 @@
-# Ramen — Blood 0.0.19 workspace
+# Ramen — Blood 0.0.22 workspace
 
 Native desktop rewrite of Ramen (`Ramen.app` via `pkg/ui`) with the same
 SQLite store, four provider adapters, MCP delegation, and mobile HTTP/SSE API.
@@ -39,9 +39,9 @@ existing Go files under `cmd/`, `internal/`, `web/`, or `e2e/`.
 ## Commands
 
 ```sh
-BLOOD_TOOLCHAIN=0.0.19 ~/.blood/bin/blood check
-BLOOD_TOOLCHAIN=0.0.19 ~/.blood/bin/blood lint
-BLOOD_TOOLCHAIN=0.0.19 ~/.blood/bin/blood test
+BLOOD_TOOLCHAIN=0.0.22 ~/.blood/bin/blood check
+BLOOD_TOOLCHAIN=0.0.22 ~/.blood/bin/blood lint
+BLOOD_TOOLCHAIN=0.0.22 ~/.blood/bin/blood test
 ```
 
 Never run two `blood` commands in the same package concurrently. `package.lock`

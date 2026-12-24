@@ -1,0 +1,227 @@
+namespace provider_opencode
+
+/// Configuration for the OpenCode v2 HTTP/SSE adapter.
+pub struct OpenCodeConfig {
+    pub base_url: str = "http://127.0.0.1:4096"
+    pub password: str = ""
+    pub auto_spawn: bool = true
+    pub binary: str = "opencode"
+    pub turn_idle_ms: u64 = 240_000
+    pub silent_cap_ms: u64 = 1_800_000
+    pub connect_wait_ms: u64 = 5_000
+    pub cancel_drain_ms: u64 = 3_000
+    pub reconnect_backoff_ms: u64 = 100
+    pub request_timeout_ms: u64 = 30_000
+    pub quota_ttl_ms: u64 = 60_000
+    pub quota_error_ttl_ms: u64 = 30_000
+    pub quota_timeout_ms: u64 = 4_000
+    pub models_ttl_ms: u64 = 30_000
+    pub default_provider_id: str = "opencode-go"
+}
+
+pub fn OpenCodeConfig.default() -> OpenCodeConfig {
+    OpenCodeConfig {}
+}
+
+/// Reads `OPENCODE_URL` / `OPENCODE_PASSWORD` / `RAMEN_AUTO_OPENCODE` (with the
+/// pre-rename `ACP_CONNECTOR_*` fallback names) into a config.
+pub fn OpenCodeConfig.from_env() -> OpenCodeConfig needs { std.sys.Env } {
+    let cfg = OpenCodeConfig {}
+    cfg.base_url = std.sys.Env.var("OPENCODE_URL") ?? (std.sys.Env.var("RAMEN_OPENCODE_URL") ?? (std.sys.Env.var("ACP_CONNECTOR_OPENCODE_URL") ?? cfg.base_url))
+    cfg.password = std.sys.Env.var("OPENCODE_PASSWORD") ?? cfg.password
+    let flag1: Option<str> = std.sys.Env.var("RAMEN_AUTO_OPENCODE")
+    let flag2: Option<str> = std.sys.Env.var("ACP_CONNECTOR_AUTO_OPENCODE")
+    let flag: Option<str> = match flag1 { .Some(v) => .Some(v), .None => flag2 }
+    if flag is .Some(raw) {
+        let lowered: str = std.text.ascii_lower_str(raw.trim())
+        cfg.auto_spawn = !(lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off")
+    }
+    cfg
+}
+
+priv struct PendingFormField {
+    key: str = ""
+    typ: str = ""
+    prompt: str = ""
+    options: Vec<FormDisplayOption> = []
+}
+
+priv struct FormDisplayOption {
+    display: str = ""
+    label: str = ""
+    value: str = ""
+}
+
+priv struct PendingForm {
+    id: str = ""
+    session_id: str = ""
+    fields: Vec<PendingFormField> = []
+}
+
+priv struct OpenCodeShared {
+    effective_password: str = ""
+    password_initialized: bool = false
+    child_pid: u32 = 0
+    pending_forms: Vec<PendingForm> = []
+    quota_cache: Option<types.QuotaSnapshot> = .None
+    quota_cached_at_ms: i64 = 0
+    quota_neg_until_ms: i64 = 0
+    models_cache: Vec<types.ModelInfo> = []
+    models_cache_cwd: str = ""
+    models_cached_at_ms: i64 = 0
+}
+
+/// OpenCode v2 provider handle. Dynamic runtime state is shared through an
+/// atomic reference-counted mutex so clones created with `share` cooperate on
+/// quota cache, pending forms and the auto-spawned server process.
+pub struct OpenCodeProvider {
+    pub config: OpenCodeConfig = OpenCodeConfig {}
+    priv state: std.sync.Shared<std.sync.Mutex<OpenCodeShared>>
+}
+
+pub fn OpenCodeProvider.new(config: OpenCodeConfig) -> OpenCodeProvider {
+    OpenCodeProvider {
+        config: config.clone(),
+        state: std.sync.Shared.new_mutex(OpenCodeShared {}),
+    }
+}
+
+pub fn OpenCodeProvider.new_default() -> OpenCodeProvider {
+    OpenCodeProvider.new(OpenCodeConfig {})
+}
+
+/// Creates another handle to the same runtime state.
+pub fn OpenCodeProvider.share(p: OpenCodeProvider) -> OpenCodeProvider {
+    OpenCodeProvider {
+        config: p.config.clone(),
+        state: std.sync.Shared.share(p.state),
+    }
+}
+
+/// Releases one handle. The last handle drops the shared runtime state.
+pub fn OpenCodeProvider.release(move p: OpenCodeProvider) {
+    std.sync.Shared.release_mutex(move p.state)
+}
+
+pub fn OpenCodeProvider.base_url(p: OpenCodeProvider) -> str {
+    normalize_base_url(p.config.base_url)
+}
+
+/// Effective password, including a generated password from auto-spawn.
+pub fn OpenCodeProvider.password(p: OpenCodeProvider) -> str {
+    std.sync.Shared.with_mutex(p.state, { mut st => {
+        if st.password_initialized { st.effective_password.clone() } else { p.config.password.clone() }
+    } })
+}
+
+priv fn set_effective_password(p: OpenCodeProvider, password: str) {
+    std.sync.Shared.with_mutex(p.state, { mut st => {
+        st.effective_password = password.clone()
+        st.password_initialized = true
+    } })
+}
+
+priv fn child_pid_of(p: OpenCodeProvider) -> u32 {
+    std.sync.Shared.with_mutex(p.state, { mut st => st.child_pid })
+}
+
+priv fn set_child_pid(p: OpenCodeProvider, pid: u32) {
+    std.sync.Shared.with_mutex(p.state, { mut st => { st.child_pid = pid } })
+}
+
+priv fn cached_models(p: OpenCodeProvider) -> Vec<types.ModelInfo> {
+    std.sync.Shared.with_mutex(p.state, { mut st => st.models_cache.clone() })
+}
+
+priv fn store_models(p: OpenCodeProvider, cwd: str, models: Vec<types.ModelInfo>, now: i64) {
+    std.sync.Shared.with_mutex(p.state, { mut st => {
+        st.models_cache = models.clone()
+        st.models_cache_cwd = cwd.clone()
+        st.models_cached_at_ms = now
+    } })
+}
+
+priv fn cached_quota(p: OpenCodeProvider) -> Option<types.QuotaSnapshot> {
+    std.sync.Shared.with_mutex(p.state, { mut st => st.quota_cache.clone() })
+}
+
+priv fn models_cache_valid(p: OpenCodeProvider, cwd: str, now: i64) -> Option<Vec<types.ModelInfo>> {
+    std.sync.Shared.with_mutex(p.state, { mut st => {
+        if st.models_cache.len() > 0 && st.models_cache_cwd == cwd && now - st.models_cached_at_ms < p.config.models_ttl_ms.to_i64() {
+            .Some(st.models_cache.clone())
+        } else {
+            .None
+        }
+    } })
+}
+
+impl types.Provider for OpenCodeProvider {
+    fn kind(p: OpenCodeProvider) -> types.ProviderKind {
+        .Opencode
+    }
+
+    fn capabilities(p: OpenCodeProvider) -> types.Capabilities {
+        types.Capabilities {
+            supports_mcp: false,
+            persistent_sessions: true,
+            supports_images: true,
+        }
+    }
+
+    fn models(mut p: OpenCodeProvider, cwd: str) -> Vec<types.ModelInfo> fails { types.ProviderError } {
+        let cached: Vec<types.ModelInfo> = cached_models(p)
+        if cached.len() > 0 {
+            return cached
+        }
+        fail types.ProviderError.no_models("opencode: models require a capability-bearing scope; call provider_opencode.models(provider, cwd)")
+    }
+
+    fn send(
+        mut p: OpenCodeProvider,
+        params: types.SendParams,
+        recover_context: () -> Option<str>,
+        busy: () -> bool,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("opencode: Provider.send is pure in Blood's frozen Provider trait; call provider_opencode.send(provider, params, recover_context, busy, emit) from a needs-bearing scope")
+    }
+
+    fn cancel(mut p: OpenCodeProvider, session_id: str) fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("opencode: Provider.cancel is pure in Blood's frozen Provider trait; call provider_opencode.cancel(provider, session_id) from a needs-bearing scope")
+    }
+
+    fn watch_session(
+        mut p: OpenCodeProvider,
+        session_id: str,
+        thread_id: str,
+        model: str,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("opencode: Provider.watch_session is pure in Blood's frozen Provider trait; call provider_opencode.watch_session(provider, session_id, thread_id, model, emit) from a needs-bearing scope")
+    }
+
+    fn answer_question(
+        mut p: OpenCodeProvider,
+        session_id: str,
+        question_id: str,
+        reply: types.QuestionReply,
+    ) fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("opencode: Provider.answer_question is pure in Blood's frozen Provider trait; call provider_opencode.answer_question(provider, session_id, question_id, reply) from a needs-bearing scope")
+    }
+
+    fn quota(mut p: OpenCodeProvider) -> Option<types.QuotaSnapshot> fails { types.ProviderError } {
+        let cached: Option<types.QuotaSnapshot> = cached_quota(p)
+        if cached is .Some(_) {
+            return cached
+        }
+        fail types.ProviderError.other("opencode: quota requires a capability-bearing scope; call provider_opencode.quota(provider)")
+    }
+
+    fn passive_quota(p: OpenCodeProvider) -> Option<types.QuotaSnapshot> {
+        cached_quota(p)
+    }
+
+    fn close(move p: OpenCodeProvider) fails { types.ProviderError } {
+        std.sync.Shared.release_mutex(move p.state)
+    }
+}

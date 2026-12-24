@@ -1,0 +1,88 @@
+namespace store
+
+@derive(sql.Row)
+priv struct QuotaRow {
+    priv provider: str,
+    priv quota_json: str,
+}
+
+@derive(sql.Row)
+priv struct SettingValueRow {
+    priv value: str,
+}
+
+priv fn save_provider_quota_db(
+    provider: str,
+    quota_json: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms();
+    let _ = sql.exec(
+        """
+INSERT INTO provider_quotas (provider, quota_json, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(provider) DO UPDATE SET quota_json = excluded.quota_json, updated_at = excluded.updated_at
+""",
+        [sql.text(provider), sql.text(quota_json), sql.int(now)],
+    )?;
+}
+
+/// Upsert the last-known quota snapshot JSON for a provider. The payload stays
+/// opaque to the store so it is decoupled from provider wire types.
+pub fn Store.save_provider_quota(
+    s: Store,
+    provider: types.ProviderKind,
+    quota_json: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try save_provider_quota_db(provider_wire(provider), quota_json)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn load_provider_quotas_db() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<QuotaRow>("SELECT provider, quota_json FROM provider_quotas", [])?;
+    let out: Map<str, str> = Map.new<str, str>();
+    for row in rows {
+        out.insert(row.provider.clone(), row.quota_json.clone())
+    }
+    out
+}
+
+pub fn Store.load_provider_quotas(s: Store) -> Map<str, str> needs { sql.Db } fails { Error } {
+    match (try load_provider_quotas_db()) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_setting_db(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<SettingValueRow>("SELECT value FROM settings WHERE key = ?", [sql.text(key)])?;
+    match row {
+        .Some(value) => .Some(value.value),
+        .None => .None,
+    }
+}
+
+pub fn Store.get_setting(s: Store, key: str) -> Option<str> needs { sql.Db } fails { Error } {
+    match (try get_setting_db(key)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_setting_db(key: str, value: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms();
+    let _ = sql.exec(
+        """
+INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+""",
+        [sql.text(key), sql.text(value), sql.int(now)],
+    )?;
+}
+
+pub fn Store.set_setting(s: Store, key: str, value: str) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try set_setting_db(key, value)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}

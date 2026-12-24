@@ -1,0 +1,508 @@
+namespace store
+
+@derive(sql.Row)
+priv struct MessageRow {
+    priv id: str,
+    priv thread_id: str,
+    priv seq: i64,
+    priv role: str,
+    priv provider: Option<str>,
+    priv model: Option<str>,
+    priv content: str,
+    priv created_at: i64,
+}
+
+@derive(sql.Row)
+priv struct AttachmentRow {
+    priv id: str,
+    priv thread_id: str,
+    priv message_id: str,
+    priv name: str,
+    priv mime_type: str,
+    priv size_bytes: i64,
+    priv rel_path: str,
+    priv created_at: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct SeqRow {
+    priv seq: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct ExistingThreadRow {
+    priv one: i64,
+}
+
+@derive(sql.Row)
+priv struct LatestUserRow {
+    priv id: str,
+}
+
+@derive(sql.Row)
+priv struct RoleSeqRow {
+    priv seq: i64,
+    priv role: str,
+}
+
+priv fn row_to_attachment(row: AttachmentRow) -> StoredAttachment {
+    let AttachmentRow { id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at } = row.clone();
+    StoredAttachment { id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at }
+}
+
+priv fn row_to_message(row: MessageRow) -> types.Message fails { sql.Error } {
+    let MessageRow { id, thread_id, seq, role, provider, model, content, created_at } = row.clone();
+    let role_value = match types.MessageRole.parse(role) {
+        .Some(value) => value,
+        .None => fail sql.Error.Decode,
+    };
+    let provider_value: Option<types.ProviderKind> = match provider {
+        .Some(text) => .Some(map_provider_wire(text)?),
+        .None => .None,
+    };
+    let model_value = match model {
+        .Some(text) => text,
+        .None => "",
+    };
+    types.Message {
+        id,
+        thread_id,
+        seq,
+        role: role_value,
+        provider: provider_value,
+        model: model_value,
+        content,
+        attachments: [],
+        created_at,
+    }
+}
+
+/// Hydrate attachments for a batch of messages with a bounded IN lookup for
+/// pages, or a single thread query for full transcripts.
+priv fn hydrate_attachments(
+    move messages: Vec<types.Message>,
+    bounded: bool,
+) -> Vec<types.Message> needs { sql.Db } fails { sql.Error } {
+    if messages.len() == 0u64 {
+        return messages
+    }
+    let thread_id = messages[0u64].thread_id.clone();
+    let rows: Vec<AttachmentRow> = if bounded && messages.len() <= 200u64 {
+        let ids: Vec<str> = Vec.with_capacity<str>(messages.len());
+        for m in messages {
+            ids.push(m.id.clone())
+        }
+        sql"""
+            SELECT id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at
+            FROM message_attachments
+            WHERE thread_id = $thread_id AND message_id IN ${sql.list(ids)}
+            ORDER BY created_at ASC, id ASC
+        """.query_as<AttachmentRow>()?
+    } else {
+        sql"""
+            SELECT id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at
+            FROM message_attachments
+            WHERE thread_id = $thread_id
+            ORDER BY created_at ASC, id ASC
+        """.query_as<AttachmentRow>()?
+    };
+    if rows.len() == 0u64 {
+        return messages
+    }
+    let by_message: Map<str, Vec<types.Attachment>> = Map.new<str, Vec<types.Attachment>>();
+    for row in rows {
+        let stored = row_to_attachment(row);
+        let message_id = stored.message_id.clone();
+        let attachment = stored.to_attachment();
+        match by_message.lookup(message_id) {
+            .Some(existing) => {
+                existing.push(attachment);
+                by_message.insert(message_id, move existing)
+            }
+            .None => {
+                let bucket: Vec<types.Attachment> = [];
+                bucket.push(attachment);
+                by_message.insert(message_id, move bucket)
+            }
+        }
+    }
+    for m in mut messages {
+        if m.attachments.is_empty() {
+            match by_message.lookup(m.id) {
+                .Some(list) => m.attachments = list,
+                .None => (),
+            }
+        }
+    }
+    messages
+}
+
+priv fn append_message_db(
+    queue_id: str,
+    msg: types.Message,
+    plan_attachments: Vec<StoredAttachment>,
+) -> types.Message needs { sql.Db } fails { sql.Error } {
+    let msg_id = msg.id.clone();
+    let thread_id = msg.thread_id.clone();
+    let role_wire = types.MessageRole.wire(msg.role);
+    let provider_opt: Option<str> = match msg.provider {
+        .Some(p) => .Some(provider_wire(p)),
+        .None => .None,
+    };
+    let model_opt: Option<str> = null_text(msg.model);
+    let content = msg.content.clone();
+    let created_at = msg.created_at;
+    let saved_role = msg.role;
+    let saved_provider = msg.provider;
+    let saved_model = match model_opt {
+        .Some(text) => text.clone(),
+        .None => "",
+    };
+    sql.tx_write(|mut tx: sql.Tx| -> types.Message {
+        if !queue_id.is_empty() {
+            let removed = tx.exec(sql"DELETE FROM queued_prompts WHERE thread_id = $thread_id AND id = $queue_id")?;
+            if removed != 1i64 {
+                fail sql.Error.NotFound
+            }
+        }
+        let exists = tx.query_opt<ExistingThreadRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if exists is .None {
+            fail sql.Error.NotFound
+        }
+        let seq_row = tx.returning_one<SeqRow>(
+            sql"""
+            INSERT INTO messages
+                (id, thread_id, seq, role, provider, model, content, created_at)
+            SELECT $msg_id, $thread_id, COALESCE(MAX(seq), 0) + 1, $role_wire, $provider_opt, $model_opt, $content, $created_at
+            FROM messages WHERE thread_id = $thread_id
+            RETURNING seq
+            """,
+        )?;
+        let saved_attachments: Vec<types.Attachment> = Vec.with_capacity<types.Attachment>(plan_attachments.len());
+        for att in plan_attachments {
+            let att_id = att.id.clone();
+            let att_thread_id = att.thread_id.clone();
+            let att_message_id = att.message_id.clone();
+            let att_name = att.name.clone();
+            let att_mime = att.mime_type.clone();
+            let att_size = att.size_bytes;
+            let att_rel = att.rel_path.clone();
+            let att_created = att.created_at;
+            let _ = tx.exec(
+                sql"""
+                INSERT INTO message_attachments
+                    (id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at)
+                VALUES ($att_id, $att_thread_id, $att_message_id, $att_name, $att_mime, $att_size, $att_rel, $att_created)
+                """,
+            )?;
+            let saved = att.clone().to_attachment();
+            saved_attachments.push(move saved)
+        }
+        let _ = tx.exec(sql"UPDATE threads SET updated_at = $created_at WHERE id = $thread_id")?;
+        types.Message {
+            id: msg_id,
+            thread_id,
+            seq: seq_row.seq,
+            role: saved_role,
+            provider: saved_provider,
+            model: saved_model,
+            content,
+            attachments: saved_attachments,
+            created_at,
+        }
+    })?
+}
+
+pub fn Store.append_message(
+    s: Store,
+    params: AppendMessageParams,
+) -> types.Message needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let owned_params = params.clone();
+    let thread_id_raw = owned_params.thread_id.clone();
+    if thread_id_raw.trim().is_empty() {
+        fail Error.Invalid { message: "store: thread id is required" }
+    }
+    let msg_id = new_id("msg");
+    let created_at = now_ms();
+    let model_trimmed = owned_params.model.trim().clone();
+    let plan: Vec<StoredAttachment> = Vec.with_capacity<StoredAttachment>(owned_params.attachments.len());
+    for input in move owned_params.attachments {
+        let att_id = if input.id.trim().is_empty() { new_id("att") } else { input.id.clone() };
+        let att_created = if input.created_at <= 0i64 { created_at } else { input.created_at };
+        plan.push(StoredAttachment {
+            id: att_id,
+            thread_id: thread_id_raw.clone(),
+            message_id: msg_id.clone(),
+            name: input.name.trim().clone(),
+            mime_type: input.mime_type.trim().clone(),
+            size_bytes: input.size_bytes,
+            rel_path: input.rel_path.clone(),
+            created_at: att_created,
+        });
+    }
+    let msg = types.Message {
+        id: msg_id,
+        thread_id: thread_id_raw,
+        seq: 0i64,
+        role: owned_params.role,
+        provider: owned_params.provider,
+        model: model_trimmed,
+        content: owned_params.content,
+        attachments: [],
+        created_at,
+    };
+    match (try append_message_db(owned_params.queue_id, msg, plan)) {
+        .Ok(saved) => saved,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn list_messages_db(thread_id: str) -> Vec<types.Message> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, thread_id, seq, role, provider, model, content, created_at
+        FROM messages WHERE thread_id = $thread_id ORDER BY seq ASC
+    """.query_as<MessageRow>()?;
+    let messages: Vec<types.Message> = Vec.with_capacity<types.Message>(rows.len());
+    for row in rows {
+        messages.push(row_to_message(row)?)
+    }
+    hydrate_attachments(move messages, false)?
+}
+
+pub fn Store.list_messages(s: Store, thread_id: str) -> Vec<types.Message> needs { sql.Db } fails { Error } {
+    match (try list_messages_db(thread_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_message_db(thread_id: str, message_id: str) -> types.Message needs { sql.Db } fails { sql.Error } {
+    if thread_id.trim().is_empty() || message_id.trim().is_empty() {
+        fail sql.Error.NotFound
+    }
+    let row = sql"""
+        SELECT id, thread_id, seq, role, provider, model, content, created_at
+        FROM messages WHERE thread_id = $thread_id AND id = $message_id
+    """.query_opt<MessageRow>()?;
+    let message = match row {
+        .Some(value) => row_to_message(value)?,
+        .None => fail sql.Error.NotFound,
+    };
+    let bucket: Vec<types.Message> = [];
+    bucket.push(message);
+    let hydrated = hydrate_attachments(move bucket, true)?;
+    hydrated[0u64].clone()
+}
+
+pub fn Store.get_message(s: Store, thread_id: str, message_id: str) -> types.Message needs { sql.Db } fails { Error } {
+    match (try get_message_db(thread_id, message_id)) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn message_page_db(thread_id: str, before: i64) -> (Vec<types.Message>, bool) needs { sql.Db } fails { sql.Error } {
+    let limit: i64 = MESSAGE_PAGE_SIZE + 1i64;
+    let rows: Vec<MessageRow> = if before > 0i64 {
+        sql"""
+            SELECT id, thread_id, seq, role, provider, model, content, created_at
+            FROM messages WHERE thread_id = $thread_id AND seq < $before
+            ORDER BY seq DESC LIMIT $limit
+        """.query_as<MessageRow>()?
+    } else {
+        sql"""
+            SELECT id, thread_id, seq, role, provider, model, content, created_at
+            FROM messages WHERE thread_id = $thread_id
+            ORDER BY seq DESC LIMIT $limit
+        """.query_as<MessageRow>()?
+    };
+    let more = rows.len() > MESSAGE_PAGE_SIZE.to_u64();
+    let messages: Vec<types.Message> = Vec.with_capacity<types.Message>(rows.len());
+    for row in rows {
+        messages.push(row_to_message(row)?)
+    }
+    if more {
+        messages.truncate(MESSAGE_PAGE_SIZE.to_u64())
+    }
+    messages.reverse();
+    let hydrated = hydrate_attachments(move messages, true)?;
+    (hydrated, more)
+}
+
+pub fn Store.message_page(
+    s: Store,
+    thread_id: str,
+    before: i64,
+) -> (Vec<types.Message>, bool) needs { sql.Db } fails { Error } {
+    match (try message_page_db(thread_id, before)) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn update_message_content_db(id: str, content: str) -> () needs { sql.Db } fails { sql.Error } {
+    let changed = sql.exec("UPDATE messages SET content = ? WHERE id = ?", [sql.text(content), sql.text(id)])?;
+    if changed == 0i64 {
+        fail sql.Error.NotFound
+    }
+}
+
+pub fn Store.update_message_content(
+    s: Store,
+    id: str,
+    content: str,
+) -> () needs { sql.Db } fails { Error } {
+    match (try update_message_content_db(id, content)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn latest_user_db(thread_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql"""
+        SELECT id FROM messages WHERE thread_id = $thread_id AND role = 'user'
+        ORDER BY seq DESC LIMIT 1
+    """.query_opt<LatestUserRow>()?;
+    match row {
+        .Some(value) => .Some(value.id),
+        .None => .None,
+    }
+}
+
+pub fn Store.check_latest_user(s: Store, thread_id: str, message_id: str) -> () needs { sql.Db } fails { Error } {
+    match (try latest_user_db(thread_id)) {
+        .Ok(latest) => match latest {
+            .Some(id) => if id != message_id { fail Error.NotLatestUser },
+            .None => fail Error.NotLatestUser,
+        },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv enum TruncateOutcome {
+    Done { deleted: Vec<StoredAttachment>, kept: Vec<StoredAttachment> }
+    MissingThread
+    MissingMessage
+    NotUser
+    NotLatest
+}
+
+priv fn truncate_messages_from_db(
+    thread_id: str,
+    message_id: str,
+) -> TruncateOutcome needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> TruncateOutcome {
+        let thread_exists = tx.query_opt<ExistingThreadRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if thread_exists is .None {
+            return TruncateOutcome.MissingThread
+        }
+        let target = tx.query_opt<RoleSeqRow>(
+            sql"SELECT seq, role FROM messages WHERE id = $message_id AND thread_id = $thread_id",
+        )?;
+        let target_row = match target {
+            .Some(value) => value,
+            .None => return TruncateOutcome.MissingMessage,
+        };
+        if target_row.role != "user" {
+            return TruncateOutcome.NotUser
+        }
+        let latest = tx.query_opt<LatestUserRow>(
+            sql"SELECT id FROM messages WHERE thread_id = $thread_id AND role = 'user' ORDER BY seq DESC LIMIT 1",
+        )?;
+        match latest {
+            .Some(value) => if value.id != message_id {
+                return TruncateOutcome.NotLatest
+            },
+            .None => return TruncateOutcome.NotLatest,
+        }
+        let target_seq = target_row.seq;
+        let att_rows = tx.query_as<AttachmentRow>(
+            sql"""
+            SELECT a.id, a.thread_id, a.message_id, a.name, a.mime_type,
+                a.size_bytes, a.rel_path, a.created_at
+            FROM message_attachments a
+            JOIN messages m ON m.id = a.message_id
+            WHERE a.thread_id = $thread_id AND m.thread_id = $thread_id AND m.seq >= $target_seq
+            ORDER BY m.seq ASC, a.created_at ASC, a.id ASC
+            """,
+        )?;
+        let deleted: Vec<StoredAttachment> = Vec.with_capacity<StoredAttachment>(att_rows.len());
+        let kept: Vec<StoredAttachment> = [];
+        for row in att_rows {
+            let stored = row_to_attachment(row);
+            if stored.message_id == message_id {
+                kept.push(stored.clone())
+            }
+            deleted.push(stored)
+        }
+        let _ = tx.exec(
+            sql"DELETE FROM messages WHERE thread_id = $thread_id AND seq >= $target_seq",
+        )?;
+        let _ = tx.exec(
+            sql"""
+            UPDATE thread_sessions SET session_id = NULL, synced_seq = 0, updated_at = $now
+            WHERE thread_id = $thread_id
+            """,
+        )?;
+        let _ = tx.exec(
+            sql"""
+            UPDATE threads SET
+                opencode_session_id = NULL,
+                acp_session_id = NULL,
+                codex_session_id = NULL,
+                opencode_synced_seq = 0,
+                acp_synced_seq = 0,
+                codex_synced_seq = 0,
+                updated_at = $now
+            WHERE id = $thread_id
+            """,
+        )?;
+        TruncateOutcome.Done { deleted, kept }
+    })?
+}
+
+pub fn Store.truncate_messages_from(
+    s: Store,
+    thread_id: str,
+    message_id: str,
+) -> (Vec<StoredAttachment>, Vec<StoredAttachment>) needs { sql.Db, std.sys.Clock } fails { Error } {
+    if thread_id.trim().is_empty() || message_id.trim().is_empty() {
+        fail Error.NotFound
+    }
+    match (try truncate_messages_from_db(thread_id, message_id)) {
+        .Ok(outcome) => match move outcome {
+            .Done { deleted, kept } => (deleted, kept),
+            .MissingThread => fail Error.NotFound,
+            .MissingMessage => fail Error.NotFound,
+            .NotUser => fail Error.NotUserMessage,
+            .NotLatest => fail Error.NotLatestUser,
+        },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_attachment_db(thread_id: str, attachment_id: str) -> StoredAttachment needs { sql.Db } fails { sql.Error } {
+    if thread_id.trim().is_empty() || attachment_id.trim().is_empty() {
+        fail sql.Error.NotFound
+    }
+    let row = sql"""
+        SELECT id, thread_id, message_id, name, mime_type, size_bytes, rel_path, created_at
+        FROM message_attachments WHERE thread_id = $thread_id AND id = $attachment_id
+    """.query_opt<AttachmentRow>()?;
+    match row {
+        .Some(value) => row_to_attachment(value),
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+pub fn Store.get_attachment(
+    s: Store,
+    thread_id: str,
+    attachment_id: str,
+) -> StoredAttachment needs { sql.Db } fails { Error } {
+    match (try get_attachment_db(thread_id, attachment_id)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}

@@ -1,0 +1,60 @@
+namespace store
+
+/// Current wall-clock time in Unix milliseconds.
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+/// Generate a prefixed random identifier: `<prefix>_<24 lowercase hex chars>`.
+priv fn new_id(prefix: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 25u64);
+    out.push_str(prefix);
+    out.push_byte('_');
+    match (try std.sys.Random.bytes(12u64)) {
+        .Ok(bytes) => {
+            if bytes.len() >= 12u64 {
+                let hi = std.bytes.load_u64_le(bytes, 0u64);
+                let lo = std.bytes.load_u32_le(bytes, 8u64);
+                out.push_hex(hi, 16u64, .Lower);
+                out.push_hex(lo.to_u64(), 8u64, .Lower);
+            } else {
+                out.push_hex(std.time.wall_ns().to_u64(), 16u64, .Lower);
+                out.push_hex(std.sys.Clock.now(), 8u64, .Lower);
+            }
+        }
+        .Err(_) => {
+            out.push_hex(std.time.wall_ns().to_u64(), 16u64, .Lower);
+            out.push_hex(std.sys.Clock.now() & 0xffff_ffffu64, 8u64, .Lower);
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => prefix.clone(),
+    }
+}
+
+/// Strict JSON decode mapped into `sql.Error.Decode`.
+priv fn decode_json<T: std.Json>(text: str) -> T fails { sql.Error } {
+    match (try std.json.decode<T>(text)) {
+        .Ok(value) => value,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+/// UTF-8 conversion for BLOB columns mapped into `sql.Error.Decode`.
+priv fn bytes_to_str(data: Vec<u8>) -> str fails { sql.Error } {
+    match (try std.bytes.to_str(data)) {
+        .Ok(text) => text,
+        .Err(_) => fail sql.Error.Decode,
+    }
+}
+
+priv fn map_provider_wire(text: str) -> types.ProviderKind fails { sql.Error } {
+    let .Some(p) = types.ProviderKind.parse(text) else { fail sql.Error.Decode };
+    p
+}
+
+priv fn provider_wire(p: types.ProviderKind) -> str {
+    types.ProviderKind.wire(p)
+}
+

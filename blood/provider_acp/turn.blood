@@ -1,0 +1,669 @@
+namespace provider_acp
+
+pub struct NativeSubagent {
+    pub id: str = ""
+    pub title: str = "Subagent"
+    pub status: str = "running"
+    pub summary: str = ""
+}
+
+pub struct InvokeRecord {
+    pub id: str = ""
+    pub role: str = ""
+    pub type_name: str = ""
+    pub prompt: str = ""
+}
+
+/// Mutable per-turn streaming state. Never stored across turns.
+pub struct TurnState {
+    pub provider_kind: types.ProviderKind = types.ProviderKind.Acp
+    pub thread_id: str = ""
+    pub model: str = ""
+    pub text_buf: str = ""
+    pub summaries: Vec<str> = []
+    pub tool_names: Vec<(str, str)> = []
+    pub tool_summary: Vec<(str, str)> = []
+    pub tool_started: Vec<str> = []
+    pub active_tools: Vec<str> = []
+    pub context_used: i64 = 0
+    pub context_size: i64 = 0
+    pub cost_seen: f64 = 0.0
+    pub turn_cost: f64 = 0.0
+    pub native_subagents: Vec<NativeSubagent> = []
+    pub invokes: Vec<InvokeRecord> = []
+}
+
+pub fn TurnState.new(kind: types.ProviderKind, thread_id: str, model: str) -> TurnState {
+    TurnState {
+        provider_kind: kind,
+        thread_id: thread_id.clone(),
+        model: model.clone(),
+    }
+}
+
+pub fn TurnState.final_text(t: TurnState) -> str {
+    t.text_buf.clone()
+}
+
+pub fn TurnState.tool_summaries(t: TurnState) -> Vec<str> {
+    let out: Vec<str> = []
+    for summary in t.summaries {
+        out.push(summary.clone())
+    }
+    out
+}
+
+pub fn TurnState.has_active_tools(t: TurnState) -> bool {
+    t.active_tools.len() > 0
+}
+
+priv fn own_slice(s: str, a: u64, b: u64) -> str {
+    let out = ""
+    if b > a {
+        out.push(s[a..b])
+    }
+    out
+}
+
+priv fn find_index(s: str, needle: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        .Some(s.find(needle)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    r
+}
+
+priv fn shorten_tool_name(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.starts_with("mcp__") {
+        let rest = own_slice(trimmed, 5, trimmed.len())
+        if find_index(rest, "__") is .Some(idx) {
+            if idx + 2 < rest.len() {
+                return own_slice(rest, idx + 2, rest.len())
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn is_terminal_status(status: str) -> bool {
+    let s = std.text.ascii_lower_str(status.trim())
+    s == "completed" || s == "failed" || s == "cancelled" || s == "canceled" || s == "error"
+}
+
+priv fn is_placeholder_title(title: str) -> bool {
+    title == "Terminal" || title.ends_with("…") || title.ends_with("...")
+}
+
+priv fn content_text(update: std.json.Cursor) -> str {
+    match c_opt_field(update, "content") {
+        .None => ""
+        .Some(content) => {
+            let t = c_str_or(content, "text", "")
+            t
+        }
+    }
+}
+
+priv fn arg_string_in(container: std.json.Cursor, keys: [str]) -> str {
+    for key in keys {
+        if c_opt_str(container, key) is .Some(v) {
+            if !v.trim().is_empty() {
+                return v.trim()
+            }
+        }
+    }
+    ""
+}
+
+priv fn summarize_args_cursor(container: std.json.Cursor) -> str {
+    let value = arg_string_in(container, [
+        "toolSummary",
+        "CommandLine",
+        "command",
+        "cmd",
+        "Path",
+        "path",
+        "filePath",
+        "file_path",
+        "Target",
+        "target",
+        "pattern",
+        "Pattern",
+        "query",
+        "Query",
+        "url",
+        "Url",
+        "URL",
+        "Directory",
+        "directory",
+        "Prompt",
+        "prompt",
+        "Description",
+        "description",
+    ])
+    if value.is_empty() {
+        return ""
+    }
+    truncate_line(value, 160)
+}
+
+priv fn summarize_update_args(update: std.json.Cursor) -> str {
+    match c_opt_field(update, "args") {
+        .Some(args) => summarize_args_cursor(args),
+        .None => "",
+    }
+}
+
+priv fn summarize_update_raw_input(update: std.json.Cursor) -> str {
+    match c_opt_field(update, "rawInput") {
+        .Some(raw) => summarize_args_cursor(raw),
+        .None => "",
+    }
+}
+
+priv fn tool_label(update: std.json.Cursor, title: str) -> str {
+    let from_args = summarize_update_args(update)
+    if !from_args.is_empty() {
+        return from_args
+    }
+    let from_raw = summarize_update_raw_input(update)
+    if !from_raw.is_empty() {
+        return from_raw
+    }
+    truncate_line(title, 160)
+}
+
+priv fn tool_output_content(update: std.json.Cursor) -> str {
+    let content_opt = c_opt_field(update, "content")
+    match content_opt {
+        .None => ""
+        .Some(content) => {
+            let kind: std.json.Kind = try {
+                content.kind()?
+            } catch {
+                std.json.Bad { .. } => .Null,
+            }
+            if kind is .Array {
+                let cursor = content
+                let running = true
+                while running {
+                    let next: Option<std.json.Cursor> = try {
+                        cursor.next_elem()?
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    match next {
+                        .None => {
+                            running = false
+                        }
+                        .Some(part) => {
+                            let pkind: std.json.Kind = try {
+                                part.kind()?
+                            } catch {
+                                std.json.Bad { .. } => .Null,
+                            }
+                            if pkind is .Object {
+                                let inner_opt = c_opt_field(part, "content")
+                                if inner_opt is .Some(inner) {
+                                    let inner_text = c_str_or(inner, "text", "")
+                                    if !inner_text.is_empty() {
+                                        return inner_text
+                                    }
+                                }
+                                let direct = c_str_or(part, "text", "")
+                                if !direct.is_empty() {
+                                    return direct
+                                }
+                            }
+                        }
+                    }
+                }
+                return ""
+            }
+            if kind is .Object {
+                let direct = c_str_or(content, "text", "")
+                return direct
+            }
+            ""
+        }
+    }
+}
+
+priv fn tool_output(update: std.json.Cursor) -> str {
+    let from_content = tool_output_content(update)
+    if !from_content.is_empty() {
+        return from_content
+    }
+    match c_get_field(update, "rawOutput") {
+        .None => ""
+        .Some(raw) => {
+            let as_str_opt: Option<str> = try {
+                .Some(raw.as_str()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match as_str_opt {
+                .Some(s) => s,
+                .None => c_raw_text(raw),
+            }
+        }
+    }
+}
+
+priv fn tool_completion_line(a: str, b: str, c: str) -> str {
+    for value in [a.clone(), b.clone(), c.clone()] {
+        let line = one_line(value)
+        if !line.is_empty() {
+            return truncate_chars(line, 200)
+        }
+    }
+    "no output"
+}
+
+priv fn event_base(kind: types.EventType, thread_id: str) -> types.StreamEvent {
+    types.StreamEvent {
+        r#type: kind,
+        thread_id: thread_id.clone(),
+        ..types.StreamEvent {}
+    }
+}
+
+priv fn start_tool(mut t: TurnState, update: std.json.Cursor, emit: (types.StreamEvent) -> ()) {
+    let id = c_str_or(update, "toolCallId", "").trim()
+    let mut_name = c_str_or(update, "name", "")
+    let short_name = shorten_tool_name(mut_name)
+    let mut_name2 = if short_name.is_empty() {
+        vec_lookup_str(t.tool_names, id) ?? "tool"
+    } else {
+        short_name
+    }
+    let name = if mut_name2.is_empty() { "tool" } else { mut_name2 }
+    let title = c_str_or(update, "title", "")
+    let summary = tool_label(update, title)
+    if !id.is_empty() {
+        vec_set_str(mut t.tool_names, id, name)
+        vec_set_str(mut t.tool_summary, id, summary)
+        if !vec_contains_str(t.tool_started, id) {
+            t.tool_started.push(id.clone())
+        }
+        if !vec_contains_str(t.active_tools, id) {
+            t.active_tools.push(id.clone())
+        }
+    }
+    let ev = event_base(.ToolStart, t.thread_id)
+    ev.tool_id = id.clone()
+    ev.tool_name = name
+    ev.summary = summary
+    emit(ev)
+}
+
+priv fn finish_tool(mut t: TurnState, update: std.json.Cursor, emit: (types.StreamEvent) -> ()) {
+    let id = c_str_or(update, "toolCallId", "").trim()
+    vec_remove_str(mut t.active_tools, id)
+    let raw_name = c_str_or(update, "name", "")
+    let short = shorten_tool_name(raw_name)
+    let name = if !short.is_empty() {
+        short
+    } else {
+        let stored = vec_lookup_str(t.tool_names, id) ?? ""
+        if stored.is_empty() { "tool" } else { stored }
+    }
+    let status = c_str_or(update, "status", "")
+    let title = c_str_or(update, "title", "")
+    let output = tool_output(update)
+    let emit_summary = truncate_line(output, 200)
+    if emit_summary.is_empty() {
+        emit_summary = truncate_line(title, 200)
+    }
+    let ev = event_base(.ToolEnd, t.thread_id)
+    ev.tool_id = id.clone()
+    ev.tool_name = name.clone()
+    ev.status = status
+    ev.summary = emit_summary
+    emit(ev)
+
+    let prev_summary = vec_lookup_str(t.tool_summary, id) ?? ""
+    let line = tool_completion_line(prev_summary, output, title)
+    t.summaries.push(truncate_line("$name: $line", 200))
+}
+
+priv fn split_native_id(t: TurnState, tool_call_id: str) -> Option<(str, str)> {
+    let id = tool_call_id.trim()
+    let colon = match find_index(id, ":") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if colon == 0 || colon + 1 >= id.len() {
+        return .None
+    }
+    let left = own_slice(id, 0, colon)
+    let right = own_slice(id, colon + 1, id.len())
+    if is_uuid(left) {
+        return .Some((left, right))
+    }
+    for sub in t.native_subagents {
+        if sub.id == left {
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+priv fn ensure_native_index(mut t: TurnState, sub_id: str) -> u64 {
+    for i in 0..t.native_subagents.len() {
+        if t.native_subagents[i].id == sub_id {
+            return i
+        }
+    }
+    t.native_subagents.push(NativeSubagent { id: sub_id.clone() })
+    t.native_subagents.len() - 1
+}
+
+priv fn emit_subagent_event(t: TurnState, sub: NativeSubagent, emit: (types.StreamEvent) -> ()) {
+    let ev = event_base(.SubagentUpdate, t.thread_id)
+    ev.tool_id = sub.id.clone()
+    ev.tool_name = sub.title.clone()
+    ev.status = sub.status.clone()
+    ev.summary = sub.summary.clone()
+    ev.native = true
+    emit(ev)
+}
+
+priv fn handle_invoke_subagent(
+    mut t: TurnState,
+    update: std.json.Cursor,
+    emit: (types.StreamEvent) -> (),
+) {
+    let id = c_str_or(update, "toolCallId", "").trim()
+    let index: u64 = 0
+    let found = false
+    for i in 0..t.invokes.len() {
+        if t.invokes[i].id == id {
+            index = i
+            found = true
+        }
+    }
+    if !found {
+        t.invokes.push(InvokeRecord { id: id.clone() })
+        index = t.invokes.len() - 1
+    }
+    let args_opt = c_opt_field(update, "args")
+    match args_opt {
+        .None => {}
+        .Some(args) => {
+            let role = arg_string_in(args, ["Role", "role"])
+            if !role.is_empty() {
+                t.invokes[index].role = role
+            }
+            let type_name = arg_string_in(args, ["TypeName", "typeName", "type_name"])
+            if !type_name.is_empty() {
+                t.invokes[index].type_name = type_name
+            }
+            let prompt = arg_string_in(args, ["Prompt", "prompt"])
+            if !prompt.is_empty() {
+                t.invokes[index].prompt = prompt
+            }
+        }
+    }
+    let status = c_str_or(update, "status", "")
+    let terminal = is_terminal_status(status)
+    if !terminal {
+        return
+    }
+    let role = t.invokes[index].role.clone()
+    let type_name = t.invokes[index].type_name.clone()
+    let prompt = t.invokes[index].prompt.clone()
+
+    let sub_id = ""
+    if status != "failed" {
+        sub_id = extract_subagent_uuid(tool_output(update))
+    }
+    if sub_id.is_empty() {
+        if !vec_contains_str(t.tool_started, id) {
+            start_tool(mut t, update, emit)
+        }
+        finish_tool(mut t, update, emit)
+        return
+    }
+    let idx = ensure_native_index(mut t, sub_id)
+    let title = first_non_empty(role, type_name, "Subagent")
+    if title != "Subagent" {
+        t.native_subagents[idx].title = title
+    }
+    let sub = t.native_subagents[idx].clone()
+    let ev = event_base(.SubagentUpdate, t.thread_id)
+    ev.tool_id = sub.id
+    ev.tool_name = sub.title
+    ev.status = sub.status
+    ev.summary = truncate_line(prompt, 160)
+    ev.native = true
+    emit(ev)
+}
+
+priv fn handle_native_tool(
+    mut t: TurnState,
+    update: std.json.Cursor,
+    sub_id: str,
+    call_id: str,
+    name: str,
+    emit: (types.StreamEvent) -> (),
+) {
+    let full_id = c_str_or(update, "toolCallId", "").trim()
+    let idx = ensure_native_index(mut t, sub_id)
+    let title = c_str_or(update, "title", "")
+    let summary = summarize_update_args(update)
+    if summary.is_empty() {
+        summary = summarize_update_raw_input(update)
+    }
+    if summary.is_empty() {
+        summary = truncate_line(title, 160)
+    }
+    let status = c_str_or(update, "status", "")
+    let terminal = is_terminal_status(status)
+    let output = if terminal { tool_output(update) } else { "" }
+    if terminal {
+        let finish_summary = truncate_line(output, 200)
+        if !finish_summary.is_empty() {
+            summary = finish_summary
+        }
+    }
+    if !summary.is_empty() {
+        vec_set_str(mut t.tool_summary, full_id, summary)
+    }
+    let effective_status = if status.trim().is_empty() { "running" } else { status.trim() }
+    let event_summary = name.clone()
+    if !summary.is_empty() {
+        event_summary = truncate_line("$name: $summary", 200)
+    }
+    let title_owned = t.native_subagents[idx].title.clone()
+    let sub_status = t.native_subagents[idx].status.clone()
+    t.native_subagents[idx].summary = event_summary.clone()
+
+    let ev = event_base(.SubagentUpdate, t.thread_id)
+    ev.tool_id = sub_id.clone()
+    ev.tool_name = title_owned.clone()
+    ev.status = sub_status
+    ev.summary = event_summary.clone()
+    ev.native = true
+    ev.subagent_tool = .Some(types.SubagentToolUpdate {
+        id: call_id.clone(),
+        name: name.clone(),
+        status: effective_status,
+        summary: summary.clone(),
+    })
+    emit(ev)
+
+    if terminal {
+        let stored = vec_lookup_str(t.tool_summary, full_id) ?? ""
+        let line = tool_completion_line(output, stored, summary)
+        t.summaries.push(truncate_line("$title_owned · $name: $line", 200))
+    }
+}
+
+priv fn handle_manage_subagents(mut t: TurnState, update: std.json.Cursor, emit: (types.StreamEvent) -> ()) {
+    let args_opt = c_opt_field(update, "args")
+    let args = match args_opt {
+        .Some(a) => a,
+        .None => return,
+    }
+    let action_raw = arg_string_in(args, ["Action", "action"])
+    let action = std.text.ascii_lower_str(action_raw.trim())
+    if action != "kill" && action != "kill_all" {
+        return
+    }
+    let target = arg_string_in(args, [
+        "SubagentId",
+        "subagentId",
+        "subagent_id",
+        "ConversationId",
+        "conversationId",
+        "conversation_id",
+        "Target",
+        "target",
+        "Id",
+        "id",
+    ])
+    for i in 0..t.native_subagents.len() {
+        if t.native_subagents[i].status != "running" {
+            continue
+        }
+        let sid = t.native_subagents[i].id.clone()
+        let title = t.native_subagents[i].title.clone()
+        if action == "kill" && !target.is_empty()
+            && !std.text.eq_ignore_ascii_case(target, sid)
+            && !std.text.eq_ignore_ascii_case(target, title) {
+            continue
+        }
+        t.native_subagents[i].status = "cancelled"
+        let ev = event_base(.SubagentUpdate, t.thread_id)
+        ev.tool_id = sid
+        ev.tool_name = title
+        ev.status = "cancelled"
+        ev.native = true
+        emit(ev)
+    }
+}
+
+pub fn TurnState.finalize_subagents(mut t: TurnState, final_status: str, emit: (types.StreamEvent) -> ()) {
+    for i in 0..t.native_subagents.len() {
+        if t.native_subagents[i].status != "running" {
+            continue
+        }
+        t.native_subagents[i].status = final_status.clone()
+        let sub = t.native_subagents[i].clone()
+        emit_subagent_event(t, sub, emit)
+    }
+}
+
+/// Apply one `session/update` payload to the active turn and emit normalized
+/// StreamEvents. `update` is the inner `update` object cursor.
+pub fn TurnState.apply_update(
+    mut t: TurnState,
+    update: std.json.Cursor,
+    session_update: str,
+    emit: (types.StreamEvent) -> (),
+) {
+    if session_update == "agent_message_chunk" {
+        let text = content_text(update)
+        if text.is_empty() {
+            return
+        }
+        t.text_buf.push(text.clone())
+        let ev = event_base(.TextDelta, t.thread_id)
+        ev.text = text
+        emit(ev)
+    } else if session_update == "agent_thought_chunk" {
+        let text = content_text(update)
+        if text.is_empty() {
+            return
+        }
+        let ev = event_base(.ThoughtDelta, t.thread_id)
+        ev.text = text
+        emit(ev)
+    } else if session_update == "usage_update" {
+        let used = c_opt_i64(update, "used") ?? 0
+        let size = c_opt_i64(update, "size") ?? 0
+        if used > 0 || size > 0 {
+            t.context_used = used
+            t.context_size = size
+            match c_opt_field(update, "cost") {
+                .None => {}
+                .Some(cost) => {
+                    let amount = c_opt_f64(cost, "amount") ?? 0.0
+                    let currency = c_str_or(cost, "currency", "")
+                    if (currency.is_empty() || currency == "USD") && amount > t.cost_seen {
+                        t.turn_cost += amount - t.cost_seen
+                        t.cost_seen = amount
+                    }
+                }
+            }
+            let usage = types.UsageInfo {
+                provider: .Some(t.provider_kind),
+                model: t.model.clone(),
+                context_used: used,
+                context_size: size,
+                cost_usd: t.turn_cost,
+                ..types.UsageInfo {}
+            }
+            let ev = event_base(.UsageUpdate, t.thread_id)
+            ev.usage = .Some(usage)
+            emit(ev)
+        }
+    } else if session_update == "tool_call" || session_update == "tool_call_update" {
+        let initial = session_update == "tool_call"
+        let raw_id = c_str_or(update, "toolCallId", "")
+        let id = raw_id.trim()
+        let raw_name = c_str_or(update, "name", "")
+        let short_name = shorten_tool_name(raw_name)
+        if !id.is_empty() && !short_name.is_empty() {
+            vec_set_str(mut t.tool_names, id, short_name.clone())
+        }
+        let name = short_name
+        if name.is_empty() {
+            name = vec_lookup_str(t.tool_names, id) ?? ""
+        }
+        if name.is_empty() {
+            name = "tool"
+        }
+
+        match split_native_id(t, id) {
+            .Some(parts) => {
+                handle_native_tool(mut t, update, parts.0, parts.1, name, emit)
+                return
+            }
+            .None => {}
+        }
+        let lower_name = std.text.ascii_lower_str(name)
+        if lower_name.contains("invoke_subagent") {
+            handle_invoke_subagent(mut t, update, emit)
+            return
+        }
+
+        let status = c_str_or(update, "status", "")
+        let terminal = is_terminal_status(status)
+        let started = vec_contains_str(t.tool_started, id)
+        if initial || (!terminal && !started) {
+            start_tool(mut t, update, emit)
+        } else if !terminal && !id.is_empty() {
+            let title = c_str_or(update, "title", "")
+            let summary = tool_label(update, title)
+            let previous = vec_lookup_str(t.tool_summary, id) ?? ""
+            if !summary.is_empty() && summary != previous && !is_placeholder_title(summary) {
+                vec_set_str(mut t.tool_summary, id, summary)
+                let ev = event_base(.ToolStart, t.thread_id)
+                ev.tool_id = id.clone()
+                ev.tool_name = name.clone()
+                ev.summary = summary
+                emit(ev)
+            }
+        }
+        if terminal {
+            finish_tool(mut t, update, emit)
+            if lower_name.contains("manage_subagents") {
+                handle_manage_subagents(mut t, update, emit)
+            }
+        }
+    }
+}

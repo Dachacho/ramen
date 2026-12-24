@@ -1,0 +1,170 @@
+namespace store
+
+/// Advisory exclusive lock on `<db>.lock`. The lock file remains after close.
+pub linear struct Lock {
+    priv fd: std.os.Fd
+}
+
+/// Open or create the database file with private 0600 permissions before
+/// SQLite touches it, so the file is never briefly world-readable.
+priv fn ensure_private_file(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    match (try std.sys.Fs.open(path, .ReadWriteCreateNoFollow)) {
+        .Ok(fd) => {
+            match (try std.sys.set_file_mode(fd, 0o600u32)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => fail Error.Io { message: "store: cannot create database file" },
+    }
+}
+
+/// Create missing parent directories for an on-disk database path.
+priv fn ensure_parent(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let parent: str = std.path.parent(path) ?? "";
+    if parent.is_empty() || parent == "." || parent == "/" {
+        return
+    }
+    match (try std.sys.Fs.make_dir_all(parent)) {
+        .Ok(_) => (),
+        .Err(_) => fail Error.Io { message: "store: cannot create database directory" },
+    }
+}
+
+/// Best-effort tighten permissions on the database and its WAL sidecars.
+priv fn chmod_quiet(path: str) -> () needs { std.sys.Fs } {
+    match (try std.sys.Fs.open(path, .ReadWrite)) {
+        .Ok(fd) => {
+            match (try std.sys.set_file_mode(fd, 0o600u32)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => (),
+    }
+}
+
+/// Validate/prepare an on-disk database path and return its handle without
+/// opening SQLite. Call this before wiring `provide { sql.sqlite.Open(...) }`
+/// at the process root so the database file is created 0600 first.
+pub fn prepare_database(path: str) -> Store needs { std.sys.Fs } fails { Error } {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        fail Error.Invalid { message: "store: database path is required" }
+    }
+    ensure_parent(trimmed)?;
+    ensure_private_file(trimmed)?;
+    Store { path: trimmed.clone() }
+}
+
+priv fn migrate_db() -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000")?;
+    migrate_schema()?
+}
+
+/// Apply the required pragmas and all pending additive migrations against the
+/// provided `sql.Db` service. Call once after wiring `sql.sqlite.Open`.
+pub fn migrate(s: Store) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try migrate_db()) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+/// Prepare the database path, apply pragmas/migrations against the provided
+/// SQLite service, tighten sidecar file modes, and return the store handle.
+/// Callers wire `provide { sql.sqlite.Open(path, .{}) }` once at the root.
+pub fn open(path: str) -> Store needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { Error } {
+    let handle = prepare_database(path)?;
+    migrate(handle)?;
+    let db_path = handle.path.clone();
+    chmod_quiet(db_path);
+    chmod_quiet("${db_path}-wal");
+    chmod_quiet("${db_path}-shm");
+    handle
+}
+
+/// Default database path: `~/.local/share/ramen/state.db`, falling back to
+/// `~/.local/share/acp-connector/state.db` when only the pre-rename file exists.
+pub fn default_db_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? "";
+    if home.is_empty() {
+        return "state.db"
+    }
+    let primary = std.path.join(home, ".local/share/ramen/state.db");
+    let legacy = std.path.join(home, ".local/share/acp-connector/state.db");
+    let primary_exists = match (try std.sys.Fs.exists(primary)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    };
+    if primary_exists {
+        return primary
+    }
+    let legacy_exists = match (try std.sys.Fs.exists(legacy)) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    };
+    if legacy_exists { legacy } else { primary }
+}
+
+/// Open the default state database path against the provided SQLite service.
+pub fn open_default() -> Store needs { std.sys.Env, std.sys.Fs, sql.Db, std.sys.Clock } fails { Error } {
+    open(default_db_path())?
+}
+
+/// Acquire an exclusive non-blocking advisory lock on `<db>.lock`.
+pub fn lock_exclusive(db_path: str) -> Lock needs { std.sys.Fs } fails { Error } {
+    let trimmed = db_path.trim();
+    if trimmed.is_empty() {
+        fail Error.Invalid { message: "store: database path is required" }
+    }
+    let lock_path = "${trimmed}.lock";
+    let fd = match (try std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)) {
+        .Ok(handle) => handle,
+        .Err(_) => fail Error.Io { message: "store: cannot open database lock" },
+    };
+    match (try std.sys.set_file_mode(fd, 0o600u32)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => Lock { fd },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd);
+            fail Error.Locked
+        }
+    }
+}
+
+/// Release the advisory lock and close its descriptor.
+pub fn Lock.close(move lock: Lock) needs { std.sys.Fs } {
+    let Lock { fd } = move lock;
+    match (try std.sys.Fs.lock(fd, .Unlock)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Runtime pragmas observed on the root SQLite service.
+pub struct Pragmas {
+    pub journal_mode: str = ""
+    pub foreign_keys: i64 = 0
+    pub busy_timeout: i64 = 0
+}
+
+priv fn pragmas_db() -> Pragmas needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    let journal = sql.sqlite.Sqlite.pragma_str("journal_mode")?;
+    let foreign_keys = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?;
+    let busy_timeout = sql.sqlite.Sqlite.pragma_i64("busy_timeout")?;
+    Pragmas { journal_mode: journal, foreign_keys, busy_timeout }
+}
+
+pub fn Store.pragmas(s: Store) -> Pragmas needs { sql.sqlite.Sqlite } fails { Error } {
+    match (try pragmas_db()) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}

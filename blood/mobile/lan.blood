@@ -1,0 +1,195 @@
+namespace mobile
+
+/// A parsed `host:port` listen address. An empty host (or `0.0.0.0`, `::`)
+/// means the primary listener already accepts traffic on every interface.
+@derive(Eq)
+pub struct ListenAddr {
+    pub host: str = ""
+    pub port: u16 = 0
+}
+
+/// How the mobile LAN mode should be served.
+@derive(Eq)
+pub struct LanBindPlan {
+    pub ip: str = ""
+    pub requested_port: u16 = 0
+    pub reuse_primary: bool = false
+    pub secondary_addr: str = ""
+    pub fallback_addr: str = ""
+}
+
+pub fn LanBindPlan.primary_url(p: LanBindPlan) -> str {
+    lan_url(p.ip, p.requested_port)
+}
+
+pub fn LanBindPlan.url_for_port(p: LanBindPlan, port: u16) -> str {
+    lan_url(p.ip, port)
+}
+
+/// Parses a listen address such as `127.0.0.1:7337`, `0.0.0.0:7337`,
+/// `[::]:7337`, or `:7337`.
+pub fn parse_listen_addr(addr: str) -> ListenAddr fails { MobileError } {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        fail MobileError.InvalidListenAddr { detail: "listen address is empty" }
+    }
+    let host = ""
+    let port_text = ""
+    if trimmed.starts_with("[") {
+        let close = try { std.text.find(trimmed, "]")? } catch {
+            std.NotFound {} => fail MobileError.InvalidListenAddr { detail: "invalid listen address" }
+        }
+        if close <= 1 || close + 1 >= trimmed.len() {
+            fail MobileError.InvalidListenAddr { detail: "invalid listen address" }
+        }
+        let hs: view str = trimmed[1..close]
+        host = hs.to_owned()
+        let rest: view str = trimmed[close + 1..]
+        if !rest.starts_with(":") || rest.len() <= 1 {
+            fail MobileError.InvalidListenAddr { detail: "listen address has no port" }
+        }
+        let ps: view str = rest[1..]
+        port_text = ps.to_owned()
+    } else {
+        let colon = try { std.text.rfind(trimmed, ":")? } catch {
+            std.NotFound {} => fail MobileError.InvalidListenAddr { detail: "invalid listen address" }
+        }
+        let hs: view str = trimmed[..colon]
+        let ps: view str = trimmed[colon + 1..]
+        host = hs.to_owned()
+        port_text = ps.to_owned()
+    }
+    if port_text.is_empty() {
+        fail MobileError.InvalidListenAddr { detail: "listen address has no port" }
+    }
+    if host.contains(":") && !trimmed.starts_with("[") {
+        fail MobileError.InvalidListenAddr { detail: "IPv6 listen addresses must be bracketed" }
+    }
+    let port = try { std.text.parse_u64(port_text)? } catch {
+        std.Malformed {} => fail MobileError.InvalidListenAddr { detail: "listen address has an invalid port" },
+        std.Overflow {} => fail MobileError.InvalidListenAddr { detail: "listen address has an invalid port" },
+    }
+    if port > 65535 {
+        fail MobileError.InvalidListenAddr { detail: "listen address has an invalid port" }
+    }
+    ListenAddr { host: host, port: port.to_u16() }
+}
+
+/// True when a host accepts connections on every interface.
+pub fn is_wildcard_host(host: str) -> bool {
+    host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+/// Accepts only RFC1918 private IPv4 addresses. Loopback, Tailscale CGNAT
+/// (100.64.0.0/10), link-local and public addresses are rejected.
+pub fn is_private_lan_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let a = o[0]
+    let b = o[1]
+    if a == 127 || a == 0 || a >= 224 {
+        return false
+    }
+    if a == 100 && b >= 64 && b <= 127 {
+        return false
+    }
+    if a == 169 && b == 254 {
+        return false
+    }
+    if a == 10 {
+        return true
+    }
+    if a == 172 && b >= 16 && b <= 31 {
+        return true
+    }
+    a == 192 && b == 168
+}
+
+pub fn is_private_lan_ipv4_str(ip: str) -> bool {
+    let parsed = try { std.sys.Ipv4Addr.parse(ip)? } catch {
+        std.Malformed {} => return false,
+    }
+    is_private_lan_ipv4(parsed)
+}
+
+priv fn lan_ip_score(ip: std.sys.Ipv4Addr) -> u64 {
+    let o = ip.octets()
+    if o[0] == 192 && o[1] == 168 { 2 } else { 0 }
+}
+
+/// Selects the best private LAN IPv4 address: 192.168.x.x wins, otherwise the
+/// first acceptable address is kept.
+pub fn select_lan_ip(addresses: [std.sys.Ipv4Addr]) -> Option<std.sys.Ipv4Addr> {
+    let best: Option<std.sys.Ipv4Addr> = .None
+    let best_score: u64 = 0
+    for ip in addresses {
+        if !is_private_lan_ipv4(ip) {
+            continue
+        }
+        let score = lan_ip_score(ip)
+        if best is .None || score > best_score {
+            best = .Some(ip)
+            best_score = score
+        }
+    }
+    best
+}
+
+/// Detects the best private LAN IPv4 address on this machine, or `""`.
+pub fn detect_lan_ip() -> str needs { std.sys.Net } {
+    let addrs = try { std.sys.Net.local_addrs()? } catch {
+        std.sys.IoError { kind: _, path: _ } => return "",
+    }
+    match select_lan_ip(addrs.view_of()) {
+        .Some(ip) => ip.text(),
+        .None => "",
+    }
+}
+
+/// Builds an `http://` LAN URL for an IPv4 address and port.
+pub fn lan_url(ip: str, port: u16) -> str {
+    let out = "http://"
+    if ip.contains(":") {
+        out.push("[")
+        out.push(ip)
+        out.push("]")
+    } else {
+        out.push(ip)
+    }
+    out.push(":")
+    out.push_u64(port.to_u64())
+    out
+}
+
+/// Computes the LAN listener plan. A wildcard primary listener already serves
+/// the LAN URL; otherwise a secondary listener binds `secondary_addr` (falling
+/// back to `fallback_addr` on a port conflict).
+pub fn plan_lan(listen_addr: str, lan_ip: str) -> LanBindPlan fails { MobileError } {
+    let ip = lan_ip.trim()
+    if ip.is_empty() {
+        fail MobileError.NoLanIp
+    }
+    let addr = parse_listen_addr(listen_addr)?
+    if is_wildcard_host(addr.host) {
+        return LanBindPlan {
+            ip: ip.clone(),
+            requested_port: addr.port,
+            reuse_primary: true,
+            secondary_addr: "",
+            fallback_addr: "",
+        }
+    }
+    let secondary = ""
+    secondary.push(ip)
+    secondary.push(":")
+    secondary.push_u64(addr.port.to_u64())
+    let fallback = ""
+    fallback.push(ip)
+    fallback.push(":0")
+    LanBindPlan {
+        ip: ip.clone(),
+        requested_port: addr.port,
+        reuse_primary: false,
+        secondary_addr: secondary,
+        fallback_addr: fallback,
+    }
+}

@@ -1,0 +1,49 @@
+namespace mobile
+
+/// Failure raised by mobile access helpers.
+@derive(Eq, Show)
+pub enum MobileError {
+    InvalidListenAddr { detail: str }
+    NoLanIp
+    Tailscale { detail: str }
+    Qr { detail: str }
+    Io { detail: str }
+    Random { code: i32 }
+}
+
+pub fn MobileError.message(move e: MobileError) -> str {
+    match move e {
+        .InvalidListenAddr { detail } => {
+            let out = "invalid listen address: "
+            out.push(detail)
+            out
+        }
+        .NoLanIp => "no private LAN IP available",
+        .Tailscale { detail } => detail,
+        .Qr { detail } => {
+            let out = "qr: "
+            out.push(detail)
+            out
+        }
+        .Io { detail } => detail,
+        .Random { code } => {
+            let out = "random source unavailable: "
+            out.push_i64(code.to_i64())
+            out
+        }
+    }
+}
+
+/// Why a mobile token rotation request was refused.
+@derive(Copy, Eq, Show)
+pub enum TokenRotateError {
+    NotLoopback
+    FixedToken
+}
+
+pub fn TokenRotateError.message(move e: TokenRotateError) -> str {
+    match move e {
+        .NotLoopback => "signing out devices is only allowed from this computer",
+        .FixedToken => "a fixed --token is configured; change it to sign out devices",
+    }
+}

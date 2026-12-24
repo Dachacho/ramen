@@ -1,0 +1,145 @@
+namespace provider_codex
+
+/// Codex CLI app-server adapter. Each request spawns a short-lived app-server
+/// in its own process group, resumes Codex's persisted thread if available, and
+/// streams normalized events until `turn/completed`.
+pub struct CodexProvider {
+    pub binary: str = ""
+    /// Abort a turn that receives no app-server events for this long.
+    pub turn_idle_timeout_ns: u64 = DEFAULT_TURN_IDLE_NS
+    /// Last rate-limit snapshot observed during a turn or quota probe.
+    quota: Option<types.QuotaSnapshot> = .None
+}
+
+pub fn CodexProvider.new(binary: str) -> CodexProvider {
+    CodexProvider { binary: binary.clone() }
+}
+
+pub fn CodexProvider.with_binary(binary: str) -> CodexProvider {
+    CodexProvider { binary: binary.clone() }
+}
+
+/// Locate Codex without API-key fallback: `CODEX_BIN` wins; otherwise the
+/// newer of `codex` on PATH and the macOS ChatGPT app bundle copy.
+pub fn discover() -> Option<CodexProvider> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match discover_binary() {
+        .Some(binary) => .Some(CodexProvider.new(binary)),
+        .None => .None,
+    }
+}
+
+pub fn from_env() -> CodexProvider needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { types.ProviderError } {
+    match discover_binary() {
+        .Some(binary) => CodexProvider.new(binary),
+        .None => fail types.ProviderError.new(
+            .Transport,
+            "Codex CLI not found. Install Codex, set CODEX_BIN, or run `codex login`",
+        ),
+    }
+}
+
+// ── Effectful inherent API ──────────────────────────────────────────────────
+// Blood 0.0.19 traits are strictly pure, so capability-bearing operations live
+// here with explicit `needs { std.sys.Process, std.sys.Clock }`. Because these
+// are declared as `CodexProvider.*` companions they win dot-call resolution on
+// a concrete CodexProvider even though `types.Provider` is also implemented.
+
+pub fn CodexProvider.models(mut p: CodexProvider, cwd: str) -> Vec<types.ModelInfo> needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    execute_models(mut p, cwd)?
+}
+
+pub fn CodexProvider.send(
+    mut p: CodexProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    execute_send(mut p, params, recover_context, busy, emit)?
+}
+
+/// Probe ChatGPT rate limits with `account/rateLimits/read`.
+pub fn CodexProvider.quota(mut p: CodexProvider) -> Option<types.QuotaSnapshot> needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    execute_quota(mut p)?
+}
+
+// ── types.Provider contract impl ────────────────────────────────────────────
+
+pub fn pure_effect_error(operation: str) -> types.ProviderError {
+    let message = "Codex ${operation} needs host capabilities; Blood 0.0.19 traits are strictly pure. Call the concrete CodexProvider.${operation} method directly"
+    types.ProviderError.new(.Unsupported, message)
+}
+
+impl types.Provider for CodexProvider {
+    fn kind(p: Self) -> types.ProviderKind {
+        let _ = p
+        types.ProviderKind.Codex
+    }
+    fn capabilities(p: Self) -> types.Capabilities {
+        let _ = p
+        types.Capabilities {
+            supports_mcp: true
+            persistent_sessions: true
+            supports_images: true
+        }
+    }
+    fn models(mut p: Self, cwd: str) -> Vec<types.ModelInfo> fails { types.ProviderError } {
+        let _ = p
+        let _ = cwd
+        fail pure_effect_error("models")
+    }
+    fn send(
+        mut p: Self,
+        params: types.SendParams,
+        recover_context: () -> Option<str>,
+        busy: () -> bool,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        let _ = p
+        let _ = params
+        fail pure_effect_error("send")
+    }
+    /// Codex app-server turns are owned by the in-flight `send` process; a
+    /// synchronous cancel has no handle to reach it. Cooperative task-scope
+    /// cancellation is handled inside `send`, which writes `turn/interrupt`
+    /// and aborts the process group.
+    fn cancel(mut p: Self, session_id: str) fails { types.ProviderError } {
+        let _ = p
+        let _ = session_id
+    }
+    fn watch_session(
+        mut p: Self,
+        session_id: str,
+        thread_id: str,
+        model: str,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        let _ = p
+        let _ = session_id
+        let _ = thread_id
+        let _ = model
+        fail types.ProviderError.unsupported("Codex does not support passive session watching")
+    }
+    fn answer_question(
+        mut p: Self,
+        session_id: str,
+        question_id: str,
+        reply: types.QuestionReply,
+    ) fails { types.ProviderError } {
+        let _ = p
+        let _ = session_id
+        let _ = question_id
+        let _ = reply
+        fail types.ProviderError.unsupported("Codex does not support interactive questions")
+    }
+    fn quota(mut p: Self) -> Option<types.QuotaSnapshot> fails { types.ProviderError } {
+        let _ = p
+        fail pure_effect_error("quota")
+    }
+    fn passive_quota(p: Self) -> Option<types.QuotaSnapshot> {
+        p.quota.clone()
+    }
+    fn close(move p: Self) fails { types.ProviderError } {
+        let _ = p
+    }
+}

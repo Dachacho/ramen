@@ -1,0 +1,47 @@
+namespace store
+
+/// Unified failure type returned by the store API.
+@derive(Eq, Show)
+pub enum Error {
+    NotFound
+    Busy
+    Locked
+    NotUserMessage
+    NotLatestUser
+    Io { message: str }
+    Sql { message: str }
+    Invalid { message: str }
+    Conflict { message: str }
+    Decode { message: str }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotFound => "not found"
+        .Busy => "database is busy"
+        .Locked => "database is locked by another daemon"
+        .NotUserMessage => "message is not a user message"
+        .NotLatestUser => "only the latest user message can be edited"
+        .Io { message } => message.clone()
+        .Sql { message } => message.clone()
+        .Invalid { message } => message.clone()
+        .Conflict { message } => message.clone()
+        .Decode { message } => message.clone()
+    }
+}
+
+/// Map a `sql.Error` into the store failure set without losing the distinction
+/// between missing rows, busy databases, and constraint conflicts.
+pub fn map_sql_error(e: sql.Error) -> Error {
+    match e {
+        .Busy => .Busy,
+        .NotFound => .NotFound,
+        .UniqueViolation => .Conflict { message: "unique constraint violated" },
+        .ForeignKeyViolation => .Conflict { message: "foreign key constraint violated" },
+        .Constraint => .Conflict { message: "constraint violated" },
+        .Decode => .Decode { message: "database value decode failed" },
+        .Syntax { at } => .Invalid { message: "database syntax error" },
+        .Usage => .Invalid { message: "invalid database usage" },
+        _ => .Sql { message: std.text.show(e) },
+    }
+}

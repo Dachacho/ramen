@@ -1,0 +1,409 @@
+namespace provider_acp
+
+/// Configuration for one generic ACP provider (Antigravity `agy` or Claude Code).
+/// Closures are deliberately absent: Blood closures are second-class and cannot
+/// live in struct fields; runtime callbacks are passed at call time instead.
+pub struct AcpConfig {
+    pub name: str = "acp"
+    pub kind: types.ProviderKind = types.ProviderKind.Acp
+    pub binary: str = ""
+    pub install_hint: str = ""
+    pub args: Vec<str> = []
+    pub app_data_dir: str = ".acp-appdata"
+    pub no_app_data_dir: bool = false
+    pub session_mode: str = ""
+    pub auth_hint: str = ""
+    pub persistent_sessions: bool = false
+    pub session_idle_timeout_ns: u64 = 0
+    pub idle_timeout_ns: u64 = 600_000_000_000
+    pub turn_idle_timeout_ns: u64 = 240_000_000_000
+    pub turn_silent_cap_ns: u64 = 1_800_000_000_000
+    pub cancel_wait_ns: u64 = 10_000_000_000
+    pub drain_wait_ns: u64 = 60_000_000_000
+    pub write_timeout_ns: u64 = 10_000_000_000
+    pub work_dir: str = ""
+    pub child_env: Vec<str> = []
+    pub usage_env: Vec<str> = []
+    pub no_usage_probe: bool = false
+    pub usage_probe_timeout_ns: u64 = 10_000_000_000
+    pub max_line_bytes: u64 = 16_777_216
+    pub read_timeout_ns: u64 = 5_000_000
+}
+
+/// Antigravity defaults: `antigravity acp` with a RELATIVE --app-data-dir.
+pub fn AcpConfig.acp() -> AcpConfig {
+    AcpConfig {
+        name: "acp",
+        kind: types.ProviderKind.Acp,
+        args: ["acp"],
+        app_data_dir: ".acp-appdata",
+        no_app_data_dir: false,
+        persistent_sessions: false,
+        session_idle_timeout_ns: 0,
+        no_usage_probe: false,
+    }
+}
+
+/// Claude Code defaults: no subcommand, no --app-data-dir, full-access mode,
+/// persistent sessions and a 3 minute per-session idle close.
+pub fn AcpConfig.claude() -> AcpConfig {
+    AcpConfig {
+        name: "claude",
+        kind: types.ProviderKind.Claude,
+        args: [],
+        no_app_data_dir: true,
+        session_mode: "bypassPermissions",
+        auth_hint: "Sign in once with `claude-agent-acp --cli auth login --claudeai` (or --console), then retry.",
+        persistent_sessions: true,
+        session_idle_timeout_ns: 180_000_000_000,
+        no_usage_probe: true,
+    }
+}
+
+pub fn default_work_dir_from(home: str, tmp: str) -> str {
+    if !home.trim().is_empty() {
+        return home.trim().clone()
+    }
+    if !tmp.trim().is_empty() {
+        return std.path.join(tmp.trim(), "ramen-acp")
+    }
+    "/tmp/ramen-acp"
+}
+
+pub fn default_work_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let tmp = std.sys.Env.var("TMPDIR") ?? ""
+    default_work_dir_from(home, tmp)
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if !(st.kind is .File) {
+        return false
+    }
+    (st.mode & 73) != 0
+}
+
+priv fn which_in(prog: str, path_env: str) -> str needs { std.sys.Fs } {
+    if prog.is_empty() {
+        return ""
+    }
+    let dirs = std.path.split_paths(path_env)
+    for dir in dirs {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, prog)
+        if is_executable(cand) {
+            return cand
+        }
+    }
+    ""
+}
+
+priv fn newest_version_binary(versions_dir: str) -> str needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(versions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let best = ""
+    let best_ns: i64 = 0
+    let have = false
+    for entry in entries {
+        let cand = std.path.join(std.path.join(versions_dir, entry.name), "antigravity")
+        if !is_executable(cand) {
+            continue
+        }
+        let st = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !have || st.modified.ns > best_ns {
+            best = cand
+            best_ns = st.modified.ns
+            have = true
+        }
+    }
+    best
+}
+
+/// Explicit-path discovery for tests. Override wins, then `agy` on PATH, then
+/// the newest vendored T3 antigravity binary.
+pub fn detect_acp_binary_in(override_bin: str, path_env: str, home: str) -> str needs { std.sys.Fs } {
+    let ov = override_bin.trim()
+    if !ov.is_empty() {
+        return ov.clone()
+    }
+    let on_path = which_in("agy", path_env)
+    if !on_path.is_empty() {
+        return on_path
+    }
+    if home.trim().is_empty() {
+        return ""
+    }
+    let versions = std.path.join(
+        std.path.join(
+            std.path.join(
+                std.path.join(home.trim(), ".t3"),
+                "tools",
+            ),
+            "antigravity-acp",
+        ),
+        "darwin-arm64",
+    )
+    let versions_dir = std.path.join(versions, "versions")
+    newest_version_binary(versions_dir)
+}
+
+pub fn detect_acp_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    let ov = std.sys.Env.var("ACP_BIN") ?? ""
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    detect_acp_binary_in(ov, path_env, home)
+}
+
+priv fn fallback_bin_dirs(home: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if !home.trim().is_empty() {
+        let h = home.trim()
+        dirs.push(std.path.join(std.path.join(h, ".npm-global"), "bin"))
+        dirs.push(std.path.join(std.path.join(h, ".local"), "bin"))
+        dirs.push(std.path.join(std.path.join(h, ".volta"), "bin"))
+        dirs.push(std.path.join(std.path.join(h, ".bun"), "bin"))
+    }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    dirs
+}
+
+priv fn newest_nvm_binary(home: str, name: str) -> str needs { std.sys.Fs } {
+    if home.trim().is_empty() {
+        return ""
+    }
+    let node_dir = std.path.join(
+        std.path.join(
+            std.path.join(home.trim(), ".nvm"),
+            "versions",
+        ),
+        "node",
+    )
+    let entries = try {
+        std.sys.Fs.list(node_dir)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let best = ""
+    let best_ns: i64 = 0
+    let have = false
+    for entry in entries {
+        let cand = std.path.join(std.path.join(std.path.join(node_dir, entry.name), "bin"), name)
+        if !is_executable(cand) {
+            continue
+        }
+        let st = try {
+            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand))?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if !have || st.modified.ns > best_ns {
+            best = cand
+            best_ns = st.modified.ns
+            have = true
+        }
+    }
+    best
+}
+
+/// Explicit-path discovery for tests. `override_bin == "off"` disables Claude.
+pub fn detect_claude_binary_in(override_bin: str, path_env: str, home: str) -> str needs { std.sys.Fs } {
+    let ov = override_bin.trim()
+    if !ov.is_empty() {
+        if std.text.eq_ignore_ascii_case(ov, "off") {
+            return ""
+        }
+        return ov.clone()
+    }
+    let names: Vec<str> = ["claude-agent-acp", "claude-code-acp"]
+    for name in names {
+        let on_path = which_in(name, path_env)
+        if !on_path.is_empty() {
+            return on_path
+        }
+    }
+    let dirs = fallback_bin_dirs(home)
+    for name in names {
+        for dir in dirs {
+            let cand = std.path.join(dir, name)
+            if is_executable(cand) {
+                return cand
+            }
+        }
+        let nvm = newest_nvm_binary(home, name)
+        if !nvm.is_empty() {
+            return nvm
+        }
+    }
+    ""
+}
+
+pub fn detect_claude_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    let ov = std.sys.Env.var("CLAUDE_ACP_BIN") ?? ""
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    detect_claude_binary_in(ov, path_env, home)
+}
+
+priv fn is_secret_key(key: str) -> bool {
+    key == "RAMEN_TOKEN" || key == "ACP_CONNECTOR_TOKEN" || key == "OPENCODE_PASSWORD"
+}
+
+priv fn usage_blocked_key(key: str) -> bool {
+    let upper = std.text.ascii_upper_str(key)
+    if upper == "AGY_ACP_CCPA_PROJECT" || upper == "AGY_ACP_ENABLE_OAUTH"
+        || upper == "AGY_ACP_FORCE_FILE_STORAGE" || upper == "AGY_CLI_DISABLE_AUTO_UPDATE"
+        || upper == "CLOUDSDK_CORE_PROJECT" || upper == "GCLOUD_PROJECT"
+        || upper == "GEMINI_API_KEY" || upper == "GEMINI_HOME"
+        || upper == "GOOGLE_API_KEY" || upper == "GOOGLE_APPLICATION_CREDENTIALS"
+        || upper == "GOOGLE_CLOUD_LOCATION" || upper == "GOOGLE_CLOUD_PROJECT"
+        || upper == "GOOGLE_CLOUD_QUOTA_PROJECT" || upper == "GOOGLE_GENAI_USE_VERTEXAI" {
+        return true
+    }
+    false
+}
+
+priv fn prepend_path_dir(value: str, dir: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return value.clone()
+    }
+    let parts = std.path.split_paths(value)
+    for p in parts {
+        if p == dir {
+            return value.clone()
+        }
+    }
+    "$dir:$value"
+}
+
+priv fn build_envs(vars: Vec<(str, str)>, binary: str, work_dir: str) -> (Vec<str>, Vec<str>) {
+    let bin_dir = match std.path.parent_view(binary) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+    let child: Vec<str> = []
+    let usage: Vec<str> = []
+    let found_child_path = false
+    for pair in vars {
+        let (key, value) = pair
+        if key == "PATH" {
+            let new_path = prepend_path_dir(value, bin_dir)
+            if !is_secret_key(key) {
+                child.push("PATH=$new_path")
+            }
+            found_child_path = true
+            if !is_secret_key(key) && !usage_blocked_key(key) {
+                usage.push("PATH=$new_path")
+            }
+            continue
+        }
+        if key == "PWD" {
+            continue
+        }
+        if !is_secret_key(key) {
+            child.push("$key=$value")
+            if !usage_blocked_key(key) {
+                usage.push("$key=$value")
+            }
+        }
+    }
+    if !found_child_path && !bin_dir.is_empty() && bin_dir != "." {
+        child.push("PATH=$bin_dir")
+        usage.push("PATH=$bin_dir")
+    }
+    child.push("PWD=$work_dir")
+    usage.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    (child, usage)
+}
+
+/// Resolve env-derived defaults (binary discovery, work dir, sanitized child
+/// and out-of-band probe environments, Claude defaults). Constructors call
+/// this once so the pure Provider trait methods never need Env/Clock.
+pub fn resolve_config(move cfg: AcpConfig) -> AcpConfig needs { std.sys.Env, std.sys.Fs } {
+    let is_claude = match cfg.kind {
+        .Claude => true,
+        _ => false,
+    }
+    if is_claude {
+        if cfg.name.is_empty() || cfg.name == "acp" {
+            cfg.name = "claude"
+        }
+        cfg.no_app_data_dir = true
+        let env_mode = std.sys.Env.var("CLAUDE_ACP_MODE") ?? ""
+        if !env_mode.trim().is_empty() {
+            cfg.session_mode = env_mode.trim().clone()
+        } else if cfg.session_mode.trim().is_empty() {
+            cfg.session_mode = "bypassPermissions"
+        }
+        if cfg.auth_hint.is_empty() {
+            cfg.auth_hint = "Sign in once with `claude-agent-acp --cli auth login --claudeai` (or --console), then retry."
+        }
+        cfg.persistent_sessions = true
+        if cfg.session_idle_timeout_ns == 0 {
+            cfg.session_idle_timeout_ns = 180_000_000_000
+        }
+        cfg.no_usage_probe = true
+    } else {
+        if cfg.name.is_empty() {
+            cfg.name = "acp"
+        }
+        if cfg.args.len() == 0 {
+            cfg.args = ["acp"]
+        }
+        if cfg.app_data_dir.is_empty() {
+            cfg.app_data_dir = ".acp-appdata"
+        }
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    if cfg.binary.trim().is_empty() {
+        if is_claude {
+            let ov = std.sys.Env.var("CLAUDE_ACP_BIN") ?? ""
+            cfg.binary = detect_claude_binary_in(ov, path_env, home)
+        } else {
+            let ov = std.sys.Env.var("ACP_BIN") ?? ""
+            cfg.binary = detect_acp_binary_in(ov, path_env, home)
+        }
+    }
+    if cfg.work_dir.trim().is_empty() {
+        let tmp = std.sys.Env.var("TMPDIR") ?? ""
+        cfg.work_dir = default_work_dir_from(home, tmp)
+    }
+    let vars = std.sys.Env.vars()
+    let res = build_envs(vars, cfg.binary, cfg.work_dir)
+    cfg.child_env = res.0
+    cfg.usage_env = res.1
+    cfg
+}
+
+/// Build the sanitized environment used by the `agy usage --json` probe from
+/// explicit env pairs (exposed for tests and deterministic verification).
+pub fn usage_env_from(vars: Vec<(str, str)>) -> Vec<str> {
+    let pair = build_envs(vars, "", "")
+    let child = pair.0
+    let usage = pair.1
+    let _ = child
+    usage
+}
+
+pub fn child_env_from(vars: Vec<(str, str)>, binary: str, work_dir: str) -> Vec<str> {
+    let pair = build_envs(vars, binary, work_dir)
+    let child = pair.0
+    let usage = pair.1
+    let _ = usage
+    child
+}

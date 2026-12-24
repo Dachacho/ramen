@@ -1,0 +1,138 @@
+namespace store
+
+@derive(sql.Row)
+priv struct PrefRow {
+    priv value: str,
+}
+
+@derive(sql.Row)
+priv struct PrefEntryRow {
+    priv key: str,
+    priv value: str,
+}
+
+priv fn get_pref_db(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<PrefRow>("SELECT value FROM app_prefs WHERE key = ?", [sql.text(key)])?;
+    match row {
+        .Some(value) => .Some(value.value),
+        .None => .None,
+    }
+}
+
+pub fn Store.get_pref(s: Store, key: str) -> Option<str> needs { sql.Db } fails { Error } {
+    match (try get_pref_db(key)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_prefs_db(entries: Vec<(str, str)>) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if entries.len() == 0u64 {
+        return
+    }
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for entry in entries {
+            let key = entry.0.clone();
+            let value = entry.1.clone();
+            let _ = tx.exec(
+                sql"""
+INSERT INTO app_prefs (key, value, updated_at) VALUES ($key, $value, $now)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+""",
+            )?;
+        }
+    })?
+}
+
+pub fn Store.set_pref(s: Store, key: str, value: str) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    let entries: Vec<(str, str)> = [(key.clone(), value.clone())];
+    match (try set_prefs_db(entries)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+/// Upsert several preferences atomically in one immediate transaction.
+pub fn Store.set_prefs(s: Store, entries: Vec<(str, str)>) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try set_prefs_db(entries)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn list_prefs_db() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<PrefEntryRow>("SELECT key, value FROM app_prefs", [])?;
+    let out: Map<str, str> = Map.new<str, str>();
+    for row in rows {
+        out.insert(row.key.clone(), row.value.clone())
+    }
+    out
+}
+
+pub fn Store.list_prefs(s: Store) -> Map<str, str> needs { sql.Db } fails { Error } {
+    match (try list_prefs_db()) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn decode_pinned_models_db(raw: str) -> Vec<str> fails { sql.Error } {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return []
+    }
+    decode_json<Vec<str>>(trimmed)?
+}
+
+pub fn Store.get_prefs(s: Store) -> types.Prefs needs { sql.Db } fails { Error } {
+    let raw = s.list_prefs()?;
+    let pinned_raw = raw.lookup(PREF_PINNED_MODELS) ?? "";
+    let pinned = match (try decode_pinned_models_db(pinned_raw)) {
+        .Ok(list) => list,
+        .Err(e) => fail map_sql_error(e),
+    };
+    types.Prefs {
+        pinned_models: pinned,
+        default_delegate_provider: raw.lookup(PREF_DEFAULT_DELEGATE_PROVIDER) ?? "",
+        default_delegate_model: raw.lookup(PREF_DEFAULT_DELEGATE_MODEL) ?? "",
+        git_provider: raw.lookup(PREF_GIT_PROVIDER) ?? "",
+        git_model: raw.lookup(PREF_GIT_MODEL) ?? "",
+    }
+}
+
+/// Apply a partial prefs patch atomically, then return the stored preferences.
+pub fn Store.patch_prefs(
+    s: Store,
+    patch: types.PrefsPatch,
+) -> types.Prefs needs { sql.Db, std.sys.Clock } fails { Error } {
+    let owned = patch.clone();
+    let entries: Vec<(str, str)> = [];
+    match owned.pinned_models {
+        .Some(list) => {
+            let encoded = std.json.encode(list);
+            entries.push((PREF_PINNED_MODELS.clone(), encoded))
+        }
+        .None => (),
+    }
+    match owned.default_delegate_provider {
+        .Some(value) => entries.push((PREF_DEFAULT_DELEGATE_PROVIDER.clone(), value.trim().clone())),
+        .None => (),
+    }
+    match owned.default_delegate_model {
+        .Some(value) => entries.push((PREF_DEFAULT_DELEGATE_MODEL.clone(), value.trim().clone())),
+        .None => (),
+    }
+    match owned.git_provider {
+        .Some(value) => entries.push((PREF_GIT_PROVIDER.clone(), value.trim().clone())),
+        .None => (),
+    }
+    match owned.git_model {
+        .Some(value) => entries.push((PREF_GIT_MODEL.clone(), value.trim().clone())),
+        .None => (),
+    }
+    if entries.len() > 0u64 {
+        s.set_prefs(entries)?
+    }
+    s.get_prefs()?
+}

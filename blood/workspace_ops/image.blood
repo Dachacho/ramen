@@ -1,0 +1,428 @@
+namespace workspace_ops
+
+pub const MAX_PREVIEW_BYTES: u64 = 20 << 20
+pub const MAX_PREVIEW_PIXELS: i64 = 12_582_912
+pub const UNAVAILABLE_IMAGE: str = "Image not found or outside the allowed image folders."
+
+@derive(Eq, Show)
+pub struct ImageInfo {
+    pub path: str = ""
+    pub mime: str = ""
+    pub size: u64 = 0
+    pub modified_ns: i64 = 0
+    pub project: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ImageCheck {
+    Ok { info: ImageInfo }
+    Forbidden { message: str }
+    Unsupported { message: str }
+    TooLarge { message: str }
+}
+
+priv fn env_compat(suffix: str) -> Option<str> needs { std.sys.Env } {
+    let primary = std.sys.Env.var("RAMEN_$suffix")
+    match primary {
+        .Some(v) => return .Some(v),
+        .None => {}
+    }
+    match std.sys.Env.var("ACP_CONNECTOR_$suffix") {
+        .Some(v) => {
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn parse_bool_env(value: str, fallback: bool) -> bool {
+    let low = std.text.ascii_lower_str(value.trim())
+    if low == "1" || low == "t" || low == "true" {
+        return true
+    }
+    if low == "0" || low == "f" || low == "false" {
+        return false
+    }
+    fallback
+}
+
+/// Builds image-only preview roots, adding provider/temp roots when defaults is enabled.
+pub fn preview_roots(extra: Vec<str>, defaults: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = []
+    if defaults {
+        let home_raw = std.sys.Env.var("HOME") ?? ""
+        if !home_raw.is_empty() {
+            let home = resolve_cwd_path(home_raw)
+            for dir in [
+                ".codex/generated_images",
+                ".gemini/.acp-appdata/brain",
+                ".gemini/agy-appdata/brain",
+                ".gemini/antigravity-cli/brain",
+                ".gemini/antigravity/brain",
+            ] {
+                roots.push(join_path(home, dir))
+            }
+        }
+    }
+    let all_extra: Vec<str> = []
+    if defaults {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        all_extra.push(if tmp.is_empty() { "/tmp" } else { tmp })
+        all_extra.push("/tmp")
+    }
+    for dir in extra {
+        all_extra.push(dir.clone())
+    }
+    for dir in all_extra {
+        match canonical_existing(dir) {
+            .Some(root) => {
+                if unsafe_cwd(root) is .None {
+                    roots.push(root)
+                }
+            }
+            .None => {}
+        }
+    }
+    roots
+}
+
+/// Builds preview roots from RAMEN_DEFAULT_IMAGE_ROOTS and RAMEN_IMAGE_ROOTS.
+pub fn preview_roots_from_env() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let mut_defaults = true
+    match env_compat("DEFAULT_IMAGE_ROOTS") {
+        .Some(v) => {
+            mut_defaults = parse_bool_env(v, true)
+        }
+        .None => {}
+    }
+    let extra: Vec<str> = []
+    match env_compat("IMAGE_ROOTS") {
+        .Some(v) => {
+            if !v.is_empty() {
+                for part in v.split(":") {
+                    extra.push(part.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    preview_roots(extra, mut_defaults)
+}
+
+/// Validates a linked local image against canonical open and image-only roots.
+pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_roots_list: Vec<str>) -> ImageCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = try {
+        resolve_open_target(target, cwd)?
+    } catch {
+        Error { .. } => return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
+    }
+    let path = resolved.path
+    let mut_project_root = matching_root(path, open_roots_list)
+    let mut_project = !mut_project_root.is_empty()
+    if !mut_project {
+        mut_project_root = matching_root(path, image_roots_list)
+        if mut_project_root.is_empty() {
+            return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() }
+        }
+    }
+    let info = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
+    }
+    if info.kind == .Dir {
+        if mut_project {
+            return ImageCheck.Unsupported { message: "Expected an image file." }
+        }
+        return ImageCheck.Forbidden { message: "Image must be a regular file." }
+    }
+    if info.kind != .File {
+        return ImageCheck.Forbidden { message: "Image must be a regular file." }
+    }
+    if info.len > MAX_PREVIEW_BYTES {
+        return ImageCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: "Cannot open image." },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let actual = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: "Image changed while opening." },
+    }
+    if actual.kind != .File {
+        return ImageCheck.Forbidden { message: "Image changed while opening." }
+    }
+    if actual.inode != info.inode || actual.dev != info.dev || actual.inode_hi != info.inode_hi || actual.kind != info.kind {
+        return ImageCheck.Forbidden { message: "Image changed while opening." }
+    }
+    let size = actual.len
+    if !mut_project {
+        let link_info = match stat_link_info(path) {
+            .Some(v) => v,
+            .None => return ImageCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." },
+        }
+        let (owner, nlink, dev, ino) = link_info
+        let current = std.os.current_euid()
+        let owns = match current {
+            .Some(uid) => uid.to_u64() == owner,
+            .None => false,
+        }
+        if !owns || nlink != 1 || dev != actual.dev || ino != actual.inode {
+            return ImageCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." }
+        }
+    }
+    if size > MAX_PREVIEW_BYTES {
+        return ImageCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
+    }
+    let ext_start = extension_lower(path)
+    let mut_ext = ext_start
+    let mut_mime = ""
+    if mut_project {
+        if mut_ext == ".ico" {
+            mut_mime = "image/x-icon"
+        } else if mut_ext == ".avif" {
+            mut_mime = "image/avif"
+        } else if mut_ext == ".svg" {
+            mut_mime = "image/svg+xml"
+        }
+    }
+    if mut_mime.is_empty() {
+        let read_limit = std.num.min(size, 1 << 20)
+        let header = match read_prefix_nofollow(path, read_limit) {
+            .Some(v) => v,
+            .None => return ImageCheck.Forbidden { message: "Cannot open image." },
+        }
+        let parsed = raster_header(header)
+        let (kind, width, height) = parsed
+        let expected = if kind == "image/png" {
+            ".png"
+        } else if kind == "image/jpeg" {
+            ".jpg"
+        } else if kind == "image/gif" {
+            ".gif"
+        } else if kind == "image/webp" {
+            ".webp"
+        } else if kind == "image/bmp" {
+            if mut_project { ".bmp" } else { "" }
+        } else {
+            ""
+        }
+        if mut_ext == ".jpeg" {
+            mut_ext = ".jpg"
+        } else if mut_ext == ".apng" {
+            mut_ext = ".png"
+        }
+        if expected.is_empty() || expected != mut_ext {
+            return ImageCheck.Unsupported { message: "Expected a valid PNG, JPEG, GIF or WebP image with a matching extension." }
+        }
+        if width <= 0 || height <= 0 {
+            return ImageCheck.Unsupported { message: "Invalid image dimensions." }
+        }
+        if width > MAX_PREVIEW_PIXELS / height {
+            return ImageCheck.TooLarge { message: "Image exceeds the 12.6 megapixel preview limit." }
+        }
+        mut_mime = kind
+    }
+    ImageCheck.Ok {
+        info: ImageInfo {
+            path,
+            mime: mut_mime,
+            size,
+            modified_ns: actual.modified.ns,
+            project: mut_project,
+        },
+    }
+}
+
+priv fn stat_link_info(path: str) -> Option<(u64, u64, u64, u64)> needs { std.sys.Process } {
+    let args: Vec<str> = if std.os.target() is .MacOs {
+        ["-f", "%u %l %d %i", path.clone()]
+    } else {
+        ["-c", "%u %h %d %i", path.clone()]
+    }
+    let cmd = std.sys.command("stat")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                return .None
+            }
+        }
+        .Signal { number: _ } => return .None,
+        .Unknown => return .None,
+    }
+    let fields = out.stdout.split_whitespace()
+    if fields.len() < 4 {
+        return .None
+    }
+    let owner = match (try { std.text.parse_u64(fields.get(0) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) { v => v }
+    let nlink = match (try { std.text.parse_u64(fields.get(1) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) { v => v }
+    let dev = match (try { std.text.parse_u64(fields.get(2) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) { v => v }
+    let ino = match (try { std.text.parse_u64(fields.get(3) ?? "")? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }) { v => v }
+    .Some((owner, nlink, dev, ino))
+}
+
+/// Convenience wrapper that builds roots from env and DB thread cwds.
+pub fn validate_image_env(
+    target: str,
+    cwd: str,
+    project_roots: Vec<str>,
+    thread_cwds: Vec<str>,
+) -> ImageCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let roots = open_roots(project_roots, thread_cwds)
+    let image_roots_list = preview_roots_from_env()
+    validate_image(target, cwd, roots, image_roots_list)
+}
+
+priv fn le16(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn le32(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1].to_u64() << 8)
+        | (data[at + 2].to_u64() << 16)
+        | (data[at + 3].to_u64() << 24)
+}
+
+priv fn le32_signed(data: Vec<u8>, at: u64) -> i64 {
+    le32(data, at).to_u32().to_i32().to_i64()
+}
+
+priv fn be16(data: Vec<u8>, at: u64) -> u64 {
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+
+priv fn be32(data: Vec<u8>, at: u64) -> u64 {
+    (data[at].to_u64() << 24)
+        | (data[at + 1].to_u64() << 16)
+        | (data[at + 2].to_u64() << 8)
+        | data[at + 3].to_u64()
+}
+
+priv fn byte_eq(data: Vec<u8>, at: u64, want: [u8]) -> bool {
+    if at + want.len() > data.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if data[at + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses image type and dimensions from a header prefix without decoding pixels.
+pub fn raster_header(data: Vec<u8>) -> (str, i64, i64) {
+    let n = data.len()
+    if n >= 26 && data[0] == 0x42 && data[1] == 0x4d {
+        let dib = le32(data, 14)
+        if dib == 12 {
+            return ("image/bmp", le16(data, 18).to_i64(), le16(data, 20).to_i64())
+        }
+        if dib >= 40 {
+            let mut_h = le32_signed(data, 22)
+            if mut_h < 0 {
+                mut_h = -mut_h
+            }
+            return ("image/bmp", le32_signed(data, 18), mut_h)
+        }
+    }
+    if n >= 25 && byte_eq(data, 0, b"RIFF") && byte_eq(data, 8, b"WEBP") {
+        if byte_eq(data, 12, b"VP8 ") {
+            if n >= 30 && (data[20] & 1) == 0 && byte_eq(data, 23, b"\x9d\x01\x2a") {
+                let w = (le16(data, 26) & 0x3fff).to_i64()
+                let h = (le16(data, 28) & 0x3fff).to_i64()
+                return ("image/webp", w, h)
+            }
+            return ("", 0, 0)
+        }
+        if byte_eq(data, 12, b"VP8L") {
+            if n >= 25 && data[20] == 0x2f && (data[24] & 0xe0) == 0 {
+                let bits = le32(data, 21)
+                let w = ((bits & 0x3fff) + 1).to_i64()
+                let h = (((bits >> 14) & 0x3fff) + 1).to_i64()
+                return ("image/webp", w, h)
+            }
+            return ("", 0, 0)
+        }
+        if byte_eq(data, 12, b"VP8X") {
+            if n < 30 {
+                return ("", 0, 0)
+            }
+            let w = ((le32(data, 24) & 0xffffff) + 1).to_i64()
+            let h = ((le32(data, 26) >> 8) + 1).to_i64()
+            return ("image/webp", w, h)
+        }
+        return ("", 0, 0)
+    }
+    if n >= 8 && byte_eq(data, 0, b"\x89PNG\r\n\x1a\n") {
+        if n >= 24 && byte_eq(data, 12, b"IHDR") {
+            let w = be32(data, 16).to_i64()
+            let h = be32(data, 20).to_i64()
+            return ("image/png", w, h)
+        }
+        return ("", 0, 0)
+    }
+    if n >= 10 && (byte_eq(data, 0, b"GIF87a") || byte_eq(data, 0, b"GIF89a")) {
+        let w = le16(data, 6).to_i64()
+        let h = le16(data, 8).to_i64()
+        return ("image/gif", w, h)
+    }
+    if n >= 4 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+        let mut_at: u64 = 2
+        while mut_at + 1 < n {
+            if data[mut_at] != 0xff {
+                mut_at += 1
+                continue
+            }
+            let marker = data[mut_at + 1]
+            if marker == 0xd8 {
+                mut_at += 2
+                continue
+            }
+            if marker == 0xd9 || marker == 0xda {
+                break
+            }
+            if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+                mut_at += 2
+                continue
+            }
+            if mut_at + 4 > n {
+                break
+            }
+            let seg_len = be16(data, mut_at + 2)
+            if seg_len < 2 {
+                break
+            }
+            let is_sof = marker == 0xc0 || marker == 0xc1 || marker == 0xc2
+                || marker == 0xc3 || marker == 0xc5 || marker == 0xc6 || marker == 0xc7
+                || marker == 0xc9 || marker == 0xca || marker == 0xcb
+                || marker == 0xcd || marker == 0xce || marker == 0xcf
+            if is_sof {
+                if seg_len < 8 || mut_at + 2 + seg_len > n {
+                    return ("", 0, 0)
+                }
+                let h = be16(data, mut_at + 5).to_i64()
+                let w = be16(data, mut_at + 7).to_i64()
+                return ("image/jpeg", w, h)
+            }
+            mut_at += 2 + seg_len
+        }
+    }
+    ("", 0, 0)
+}

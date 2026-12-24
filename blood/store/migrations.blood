@@ -1,0 +1,218 @@
+namespace store
+
+/// Latest additive schema version known to this package.
+pub const SCHEMA_VERSION: u64 = 14
+
+/// Statements for one additive migration, verbatim in schema semantics from
+/// `internal/store/migrations.go`. Never edit an already-released migration.
+priv fn migration_statements(version: u64) -> Vec<str> {
+    match version {
+        1 => [
+            """
+CREATE TABLE IF NOT EXISTS threads (
+                id                  TEXT PRIMARY KEY,
+                title               TEXT NOT NULL,
+                cwd                 TEXT NOT NULL,
+                worktree_branch     TEXT,
+                parent_thread_id    TEXT,
+                active_provider     TEXT NOT NULL,
+                active_model        TEXT NOT NULL,
+                opencode_session_id TEXT,
+                acp_session_id      TEXT,
+                opencode_synced_seq INTEGER NOT NULL DEFAULT 0,
+                acp_synced_seq      INTEGER NOT NULL DEFAULT 0,
+                status              TEXT NOT NULL DEFAULT 'idle',
+                created_at          INTEGER NOT NULL,
+                updated_at          INTEGER NOT NULL
+            )
+""",
+            """
+CREATE TABLE IF NOT EXISTS messages (
+                id         TEXT PRIMARY KEY,
+                thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                seq        INTEGER NOT NULL,
+                role       TEXT NOT NULL,
+                provider   TEXT,
+                model      TEXT,
+                content    TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(thread_id, seq)
+            )
+""",
+            "CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id)",
+        ],
+        2 => [
+            "ALTER TABLE threads ADD COLUMN resolved_at INTEGER",
+        ],
+        3 => [
+            """
+CREATE TABLE IF NOT EXISTS usage_events (
+                id                  TEXT PRIMARY KEY,
+                thread_id           TEXT NOT NULL,
+                provider            TEXT NOT NULL,
+                model               TEXT NOT NULL,
+                input_tokens        INTEGER NOT NULL DEFAULT 0,
+                output_tokens       INTEGER NOT NULL DEFAULT 0,
+                cached_read_tokens  INTEGER NOT NULL DEFAULT 0,
+                cached_write_tokens INTEGER NOT NULL DEFAULT 0,
+                thought_tokens      INTEGER NOT NULL DEFAULT 0,
+                total_tokens        INTEGER NOT NULL DEFAULT 0,
+                context_used        INTEGER NOT NULL DEFAULT 0,
+                context_size        INTEGER NOT NULL DEFAULT 0,
+                cost_usd            REAL NOT NULL DEFAULT 0,
+                created_at          INTEGER NOT NULL
+            )
+""",
+            "CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events(created_at)",
+            """
+CREATE TABLE IF NOT EXISTS settings (
+                key        TEXT PRIMARY KEY,
+                value      TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+""",
+        ],
+        4 => [
+            """
+CREATE TABLE IF NOT EXISTS message_attachments (
+                id         TEXT PRIMARY KEY,
+                thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                name       TEXT NOT NULL,
+                mime_type  TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                rel_path   TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+""",
+            "CREATE INDEX IF NOT EXISTS idx_message_attachments_thread ON message_attachments(thread_id, message_id)",
+        ],
+        5 => [
+            "ALTER TABLE threads ADD COLUMN worktree_repo TEXT",
+        ],
+        6 => [
+            "ALTER TABLE threads ADD COLUMN codex_session_id TEXT",
+            "ALTER TABLE threads ADD COLUMN codex_synced_seq INTEGER NOT NULL DEFAULT 0",
+        ],
+        7 => [
+            """
+CREATE TABLE IF NOT EXISTS checkpoints (
+                root      TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                record    BLOB NOT NULL
+            )
+""",
+            "CREATE INDEX IF NOT EXISTS checkpoints_thread ON checkpoints(thread_id)",
+        ],
+        8 => [
+            "CREATE INDEX IF NOT EXISTS idx_threads_opencode_session ON threads(opencode_session_id) WHERE opencode_session_id IS NOT NULL",
+            "CREATE INDEX IF NOT EXISTS idx_threads_list ON threads(parent_thread_id, updated_at DESC, created_at DESC, id ASC)",
+            "CREATE INDEX IF NOT EXISTS idx_threads_cwd ON threads(cwd) WHERE cwd <> ''",
+        ],
+        9 => [
+            """
+CREATE TABLE IF NOT EXISTS queued_prompts (
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                attachments BLOB NOT NULL,
+                PRIMARY KEY(thread_id, id)
+            )
+""",
+        ],
+        10 => [
+            """
+CREATE TABLE IF NOT EXISTS thread_sessions (
+                thread_id  TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                provider   TEXT NOT NULL,
+                session_id TEXT,
+                synced_seq INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (thread_id, provider)
+            )
+""",
+            "CREATE INDEX IF NOT EXISTS idx_thread_sessions_lookup ON thread_sessions(provider, session_id) WHERE session_id IS NOT NULL",
+            """
+INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+             SELECT id, 'opencode', opencode_session_id, opencode_synced_seq, updated_at
+             FROM threads
+             WHERE opencode_session_id IS NOT NULL OR opencode_synced_seq > 0
+""",
+            """
+INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+             SELECT id, 'acp', acp_session_id, acp_synced_seq, updated_at
+             FROM threads
+             WHERE acp_session_id IS NOT NULL OR acp_synced_seq > 0
+""",
+            """
+INSERT OR IGNORE INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+             SELECT id, 'codex', codex_session_id, codex_synced_seq, updated_at
+             FROM threads
+             WHERE codex_session_id IS NOT NULL OR codex_synced_seq > 0
+""",
+        ],
+        11 => [
+            "ALTER TABLE threads ADD COLUMN worktree_base TEXT",
+        ],
+        12 => [
+            "CREATE INDEX IF NOT EXISTS idx_messages_thread_role_seq ON messages(thread_id, role, seq DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_message_attachments_thread_order ON message_attachments(thread_id, created_at, id)",
+        ],
+        13 => [
+            """
+CREATE TABLE IF NOT EXISTS app_prefs (
+                key        TEXT PRIMARY KEY,
+                value      TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+""",
+            "ALTER TABLE queued_prompts ADD COLUMN model_mentions TEXT NOT NULL DEFAULT ''",
+        ],
+        14 => [
+            """
+CREATE TABLE IF NOT EXISTS provider_quotas (
+                provider   TEXT PRIMARY KEY,
+                quota_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+""",
+        ],
+        _ => [],
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct MigrationVersionRow {
+    priv version: i64,
+}
+
+/// Apply every pending additive migration inside one immediate transaction,
+/// matching the Go `migrate(db)` contract.
+priv fn migrate_schema() needs { std.sys.Clock, sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql.frag("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)"))?;
+        let rows = tx.query_as<MigrationVersionRow>(sql.frag("SELECT version FROM schema_migrations"))?;
+        let applied: Set<u64> = Set.new<u64>();
+        for row in rows {
+            if row.version >= 0i64 {
+                applied.insert(row.version.to_u64());
+            }
+        }
+        for version in 1u64..=SCHEMA_VERSION {
+            if applied.contains(version) {
+                continue
+            }
+            let stmts = migration_statements(version);
+            for stmt in stmts {
+                let _ = tx.exec(sql.frag(stmt))?;
+            }
+            let now = std.time.wall_ns() / 1_000_000i64;
+            let v_i64: i64 = version.to_i64();
+            let _ = tx.exec(sql"INSERT INTO schema_migrations (version, applied_at) VALUES ($v_i64, $now)")?;
+        }
+    })?
+}

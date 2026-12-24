@@ -1,0 +1,288 @@
+namespace provider_opencode
+
+/// One bounded JSON HTTP response from the OpenCode v2 API.
+pub struct HttpReply {
+    pub status: u16 = 0
+    pub body: str = ""
+}
+
+pub fn normalize_base_url(url: str) -> str {
+    let out: str = url.trim()
+    while out.len() > 0 && out.ends_with("/") {
+        out = out[0..out.len() - 1].trim_end()
+    }
+    out
+}
+
+/// `Authorization: Basic base64("opencode:" + password)`, or empty when no
+/// password is configured.
+pub fn basic_auth_header(password: str) -> str {
+    if password.len() == 0 {
+        return ""
+    }
+    let raw: str = "opencode:"
+    raw.push(password)
+    let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+    let token: str = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
+    let header: str = "Basic "
+    header.push(token)
+    header
+}
+
+/// Percent-encodes one URL query component (RFC 3986 unreserved set kept).
+pub fn url_encode_component(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        let keep: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            push_upper_hex_byte(mut out, b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_upper_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi: u8 = (b >> 4) & 15
+    let lo: u8 = b & 15
+    out.push_byte(hex_digit_u8(hi))
+    out.push_byte(hex_digit_u8(lo))
+}
+
+priv fn hex_digit_u8(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// `?location[directory]=<encoded abs path>` or empty for a blank cwd.
+pub fn location_query(cwd: str) -> str {
+    if cwd.len() == 0 {
+        return ""
+    }
+    let out: str = "?location%5Bdirectory%5D="
+    out.push(url_encode_component(cwd))
+    out
+}
+
+pub struct ModelRef {
+    pub provider_id: str = ""
+    pub model_id: str = ""
+}
+
+/// Splits `providerID/modelID` on the first `/`; falls back to the configured
+/// default provider for a bare model id.
+pub fn split_model_ref(ref_text: str, default_provider: str) -> ModelRef
+    fails { types.ProviderError } {
+    let trimmed: str = ref_text.trim()
+    if trimmed.len() == 0 {
+        fail types.ProviderError.other("opencode: empty model reference")
+    }
+    let at: u64 = try { trimmed.find("/")? } catch { std.NotFound { .. } => trimmed.len() }
+    if at > 0 && at < trimmed.len() - 1 {
+        let provider_id: str = trimmed[0..at].clone()
+        let model_id: str = trimmed[at + 1..].clone()
+        return ModelRef { provider_id, model_id }
+    }
+    ModelRef { provider_id: default_provider.clone(), model_id: trimmed.clone() }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+pub fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Truncates `s` to at most `n` Unicode scalar values, appending `...`.
+pub fn truncate_chars(s: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    if std.text.char_count(s) <= n {
+        return s.clone()
+    }
+    let keep: u64 = if n > 3 { n - 3 } else { n }
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < s.len() && seen < keep {
+        let decoded: std.text.Decoded = std.text.decode_char(s, at)
+        at += decoded.len
+        seen += 1
+    }
+    let out: str = s[0..at].clone()
+    if n > 3 {
+        out.push("...")
+    }
+    out
+}
+
+/// Collapses all whitespace runs to single spaces and trims the ends.
+pub fn one_line(s: str) -> str {
+    let words: Vec<str> = std.text.split_whitespace(s)
+    std.text.join(words, " ")
+}
+
+pub fn truncate_line(s: str, n: u64) -> str {
+    truncate_chars(one_line(s), n)
+}
+
+/// Strict JSON string body for one string field; used for dynamic JSON where
+/// no derived struct shape exists.
+pub fn json_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8)
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+priv fn apply_auth(move req: http.ClientRequest, password: str) -> http.ClientRequest fails { types.ProviderError } {
+    let auth: str = basic_auth_header(password)
+    if auth.len() == 0 {
+        return req
+    }
+    try {
+        req.with_header("Authorization", auth)?
+    } catch {
+        err => fail types.ProviderError.other("opencode: auth header: ${std.text.show(err)}")
+    }
+}
+
+priv fn apply_accept_json(move req: http.ClientRequest) -> http.ClientRequest fails { types.ProviderError } {
+    try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        err => fail types.ProviderError.other("opencode: accept header: ${std.text.show(err)}")
+    }
+}
+
+/// Buffered HTTP request against the OpenCode v2 API. Non-2xx responses are
+/// returned as `HttpReply` so callers can distinguish 404 session recovery
+/// from transport failures.
+pub fn http_request(
+    method: http.Method,
+    url: str,
+    password: str,
+    json_body: Option<str>,
+    timeout_ms: u64,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    let req0: http.ClientRequest = http.ClientRequest.new(method, url)
+    let req1: http.ClientRequest = apply_accept_json(move req0)?
+    let req2: http.ClientRequest = apply_auth(move req1, password)?
+    let req3: http.ClientRequest = match json_body {
+        .Some(body) => req2.with_json_body(body),
+        .None => req2,
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: std.num.min<u64>(timeout_ms, 10_000),
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req: http.ClientRequest = req3.with_timeout(timeout)
+    let cfg: http.StreamConfig = http.StreamConfig.default()
+    cfg.allow_http = true
+    cfg.allow_private_ips = true
+    cfg.max_body_bytes = .Some(16u64 * 1024u64 * 1024u64)
+    let stream: http.HttpStream = try {
+        http.HttpStream.open(req, cfg)?
+    } catch {
+        err => fail types.ProviderError.new(.Transport, "opencode: request failed: ${std.text.show(err)}")
+    }
+    defer http.HttpStream.close(move stream)
+    let status: u16 = http.HttpStream.status(stream)
+    let body: str = try {
+        http.HttpStream.read_all_text(mut stream)?
+    } catch {
+        err => fail types.ProviderError.new(.Transport, "opencode: response read failed: ${std.text.show(err)}")
+    }
+    HttpReply { status, body }
+}
+
+pub fn http_get(
+    url: str,
+    password: str,
+    timeout_ms: u64,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    http_request(.Get, url, password, .None, timeout_ms)?
+}
+
+pub fn http_post_json(
+    url: str,
+    password: str,
+    body: str,
+    timeout_ms: u64,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    http_request(.Post, url, password, .Some(body.clone()), timeout_ms)?
+}
+
+pub fn open_event_stream(
+    url: str,
+    password: str,
+    cancel: std.tasks.CancelToken,
+) -> http.HttpStream
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { types.ProviderError } {
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+    let req1: http.ClientRequest = try {
+        req0.with_header("Accept", "text/event-stream")?
+    } catch {
+        err => fail types.ProviderError.other("opencode: event accept header: ${std.text.show(err)}")
+    }
+    let req2: http.ClientRequest = try {
+        req1.with_header("Cache-Control", "no-cache")?
+    } catch {
+        err => fail types.ProviderError.other("opencode: event cache header: ${std.text.show(err)}")
+    }
+    let req3: http.ClientRequest = apply_auth(move req2, password)?
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: 10_000,
+        headers_ms: 120_000,
+        total_ms: 0,
+        idle_ms: 0,
+    }
+    let req4: http.ClientRequest = req3.with_timeout(timeout)
+    let cfg: http.StreamConfig = http.StreamConfig.default()
+    cfg.allow_http = true
+    cfg.allow_private_ips = true
+    try {
+        http.HttpStream.open_with_cancel(req4, cfg, cancel)?
+    } catch {
+        err => fail types.ProviderError.new(.Transport, "opencode: event stream connect failed: ${std.text.show(err)}")
+    }
+}
+
+/// Maps a non-2xx API reply into the normalized provider failure taxonomy.
+pub fn provider_error_for_reply(method: str, path: str, reply: HttpReply) -> types.ProviderError {
+    let kind: types.ProviderErrorKind = if reply.status == 401 || reply.status == 403 {
+        .Auth
+    } else if reply.status == 404 {
+        .MissingSession
+    } else if reply.status >= 500 {
+        .Transport
+    } else {
+        .Other
+    }
+    let msg: str = "opencode: $method $path: HTTP ${reply.status}: ${truncate_chars(reply.body.trim(), 400)}"
+    types.ProviderError.new(kind, msg)
+}
+
+pub fn http_delete(
+    url: str,
+    password: str,
+    timeout_ms: u64,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    http_request(.Delete, url, password, .None, timeout_ms)?
+}

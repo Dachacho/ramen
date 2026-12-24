@@ -1,0 +1,207 @@
+namespace provider_opencode
+
+priv struct QuotaCacheProbe {
+    pub value: Option<types.QuotaSnapshot> = .None
+    pub fetch: bool = true
+}
+
+priv fn probe_quota_cache(provider: OpenCodeProvider, now: i64) -> QuotaCacheProbe {
+    std.sync.Shared.with_mutex(provider.state, { mut st => {
+        let ttl: i64 = provider.config.quota_ttl_ms.to_i64()
+        if st.quota_cache is .Some(_) && now - st.quota_cached_at_ms < ttl {
+            return QuotaCacheProbe { value: st.quota_cache.clone(), fetch: false }
+        }
+        if now < st.quota_neg_until_ms {
+            return QuotaCacheProbe { value: st.quota_cache.clone(), fetch: false }
+        }
+        QuotaCacheProbe { value: .None, fetch: true }
+    } })
+}
+
+priv fn store_quota(provider: OpenCodeProvider, snapshot: Option<types.QuotaSnapshot>, now: i64) {
+    std.sync.Shared.with_mutex(provider.state, { mut st => {
+        match snapshot {
+            .Some(value) => {
+                st.quota_cache = .Some(value.clone())
+                st.quota_cached_at_ms = now
+                st.quota_neg_until_ms = 0
+            },
+            .None => {
+                st.quota_neg_until_ms = now + provider.config.quota_error_ttl_ms.to_i64()
+            },
+        }
+    } })
+}
+
+priv fn clamp_percent(value: f64) -> f64 {
+    if value < 0.0 {
+        0.0
+    } else if value > 100.0 {
+        100.0
+    } else {
+        value
+    }
+}
+
+priv fn make_quota_window(label: str, percent: f64, limited: bool, resets_at: i64) -> types.QuotaWindow {
+    let used: f64 = clamp_percent(percent)
+    types.QuotaWindow {
+        label: label.clone(),
+        used_percent: used,
+        remaining_percent: 100.0 - used,
+        limited,
+        resets_at,
+    }
+}
+
+priv fn add_windows_from_go(
+    mut windows: Vec<types.QuotaWindow>,
+    go: std.json.Value,
+    label: str,
+    key: str,
+) {
+    let raw: std.json.Value = match json_value_field(go, key) {
+        .Some(v) => v,
+        .None => return,
+    }
+    match raw {
+        .Null => (),
+        .Object { .. } => {
+            let percent: f64 = json_value_f64_field(raw, "percent") ?? 0.0
+            let limited: bool = json_value_bool_field(raw, "limited") ?? false
+            let resets_at: i64 = json_value_i64_field(raw, "resetsAt") ?? 0i64
+            windows.push(make_quota_window(label, percent, limited, resets_at))
+        },
+        _ => (),
+    }
+}
+
+/// Decodes `GET /api/experimental/usage/limits`; returns `None` for signed-out
+/// (`data: null`) or empty payloads.
+pub fn parse_quota_limits(body: str, now: i64) -> Option<types.QuotaSnapshot> {
+    let root: std.json.Value = match decode_json_value(body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let data: std.json.Value = match json_value_field(root, "data") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match data {
+        .Null => return .None,
+        .Object { .. } => (),
+        _ => return .None,
+    }
+    let plan: str = ""
+    let usage_url: str = ""
+    match json_value_field(data, "workspace") {
+        .Some(workspace) => {
+            plan = json_value_str_field(workspace, "name") ?? ""
+            usage_url = json_value_str_field(workspace, "usageURL") ?? ""
+        },
+        .None => (),
+    }
+    let windows: Vec<types.QuotaWindow> = []
+    match json_value_field(data, "go") {
+        .Some(go) => match go {
+            .Object { .. } => {
+                plan = "OpenCode Go"
+                add_windows_from_go(mut windows, go, "Rolling", "rolling")
+                add_windows_from_go(mut windows, go, "Weekly", "weekly")
+                add_windows_from_go(mut windows, go, "Monthly", "monthly")
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let budgets: Vec<types.QuotaBudget> = []
+    match json_value_field(data, "budgets") {
+        .Some(raw_budgets) => match raw_budgets {
+            .List { items } => {
+                let i: u64 = 0
+                while i < items.len() {
+                    let item: std.json.Value = items[i].clone()
+                    let id: str = json_value_str_field(item, "id") ?? ""
+                    let limit: f64 = json_value_f64_field(item, "limit") ?? 0.0
+                    let spent: f64 = json_value_f64_field(item, "spent") ?? 0.0
+                    let resets_at: i64 = json_value_i64_field(item, "resetsAt") ?? 0i64
+                    budgets.push(types.QuotaBudget {
+                        id: id.trim().clone(),
+                        limit_usd: limit,
+                        spent_usd: spent,
+                        resets_at,
+                    })
+                    i += 1
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    if plan.len() == 0 && windows.len() == 0 && budgets.len() == 0 && usage_url.len() == 0 {
+        return .None
+    }
+    .Some(types.QuotaSnapshot {
+        provider: types.ProviderKind.Opencode,
+        plan: plan.trim().clone(),
+        source: "live",
+        usage_url: usage_url.trim().clone(),
+        windows,
+        budgets,
+        fetched_at: now,
+    })
+}
+
+priv fn fetch_quota_snapshot(provider: OpenCodeProvider, now: i64) -> Option<types.QuotaSnapshot>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    } {
+    let ensured: std.Result<(), types.ProviderError> = try {
+        .Ok(ensure_server(provider)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    match ensured {
+        .Ok(()) => (),
+        .Err(_) => return .None,
+    }
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let timeout_ms: u64 = provider.config.quota_timeout_ms
+    let fetched: std.Result<HttpReply, types.ProviderError> = try {
+        .Ok(http_get("$base/api/experimental/usage/limits", password, timeout_ms)?)
+    } catch {
+        err => .Err { error: err }
+    }
+    let reply: HttpReply = match fetched {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return .None
+    }
+    parse_quota_limits(reply.body, now)
+}
+
+/// Fetches OpenCode Go subscription limits with TTL caching. Signed-out or
+/// unavailable upstream degrades to the last good snapshot (or `None`) without
+/// failing usage polling.
+pub fn quota(provider: OpenCodeProvider) -> Option<types.QuotaSnapshot>
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    } {
+    let now: i64 = now_ms()
+    let probe: QuotaCacheProbe = probe_quota_cache(provider, now)
+    if !probe.fetch {
+        return probe.value
+    }
+    let snapshot: Option<types.QuotaSnapshot> = fetch_quota_snapshot(provider, now)
+    store_quota(provider, snapshot, now)
+    match snapshot {
+        .Some(value) => .Some(value),
+        .None => cached_quota(provider),
+    }
+}
+
+/// Last cached quota snapshot without any network I/O.
+pub fn passive_quota(provider: OpenCodeProvider) -> Option<types.QuotaSnapshot> {
+    cached_quota(provider)
+}

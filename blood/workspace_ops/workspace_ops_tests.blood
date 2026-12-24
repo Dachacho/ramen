@@ -1,0 +1,694 @@
+namespace workspace_ops
+
+priv fn mkdirs(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail Error { kind: .Other, message: "mkdir $path: $e" },
+    }
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        e => fail Error { kind: .Other, message: "write $path: $e" },
+    }
+}
+
+priv fn write_script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(body)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { kind: .NotFound, message: "read $path failed" },
+        std.Malformed { .. } => fail Error { kind: .Other, message: "read $path not utf8" },
+    }
+}
+
+priv fn run_git_test(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let _ = git_run(cwd, args)?
+}
+
+priv fn init_repo(root: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    mkdirs(root)?
+    run_git_test(root, ["init", "-q", "-b", "main"])?
+    run_git_test(root, ["config", "user.email", "test@example.com"])?
+    run_git_test(root, ["config", "user.name", "Test"])?
+    run_git_test(root, ["config", "commit.gpgsign", "false"])?
+    write_file(join_path(root, "README.md"), "base\n")?
+    run_git_test(root, ["add", "README.md"])?
+    run_git_test(root, ["commit", "-q", "-m", "base"])?
+}
+
+priv fn push_u32_be_bytes(mut b: std.bytes.Bytes, x: u64) {
+    b.push_byte(((x >> 24) & 255).to_u8())
+    b.push_byte(((x >> 16) & 255).to_u8())
+    b.push_byte(((x >> 8) & 255).to_u8())
+    b.push_byte((x & 255).to_u8())
+}
+
+priv fn push_u16_le_bytes(mut b: std.bytes.Bytes, x: u64) {
+    b.push_byte((x & 255).to_u8())
+    b.push_byte(((x >> 8) & 255).to_u8())
+}
+
+priv fn push_u32_le_bytes(mut b: std.bytes.Bytes, x: u64) {
+    b.push_byte((x & 255).to_u8())
+    b.push_byte(((x >> 8) & 255).to_u8())
+    b.push_byte(((x >> 16) & 255).to_u8())
+    b.push_byte(((x >> 24) & 255).to_u8())
+}
+
+priv fn png_header(width: u64, height: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    push_u32_be_bytes(mut b, 13)
+    b.push_bytes(b"IHDR")
+    push_u32_be_bytes(mut b, width)
+    push_u32_be_bytes(mut b, height)
+    b.push_bytes(b"\x08\x06\x00\x00\x00")
+    b.into_vec()
+}
+
+priv fn gif_header(width: u64, height: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GIF89a")
+    push_u16_le_bytes(mut b, width)
+    push_u16_le_bytes(mut b, height)
+    b.push_bytes(b"\x00\x00\x00")
+    b.into_vec()
+}
+
+priv fn bmp_header(width: i64, height: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('B')
+    b.push_byte('M')
+    push_u32_le_bytes(mut b, 54)
+    push_u32_le_bytes(mut b, 0)
+    push_u32_le_bytes(mut b, 54)
+    push_u32_le_bytes(mut b, 40)
+    push_u32_le_bytes(mut b, width.to_u32().to_u64())
+    push_u32_le_bytes(mut b, height.to_u32().to_u64())
+    push_u16_le_bytes(mut b, 1)
+    push_u16_le_bytes(mut b, 24)
+    for _i in 0..6 {
+        push_u32_le_bytes(mut b, 0)
+    }
+    b.into_vec()
+}
+
+priv fn webp_vp8x(width: u64, height: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"RIFF")
+    push_u32_le_bytes(mut b, 22)
+    b.push_bytes(b"WEBP")
+    b.push_bytes(b"VP8X")
+    push_u32_le_bytes(mut b, 10)
+    b.push_bytes(b"\x00\x00\x00\x00")
+    // 24-bit canvas width - 1, then height - 1.
+    let w = width - 1
+    let h = height - 1
+    b.push_byte((w & 255).to_u8())
+    b.push_byte(((w >> 8) & 255).to_u8())
+    b.push_byte(((w >> 16) & 255).to_u8())
+    b.push_byte((h & 255).to_u8())
+    b.push_byte(((h >> 8) & 255).to_u8())
+    b.push_byte(((h >> 16) & 255).to_u8())
+    b.into_vec()
+}
+
+test "cwd validation and open-target path confinement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-path")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let home = join_path(base, "Users/me")
+        for dir in [
+            "Desktop/proj", ".ssh/keys", ".config/gh", ".config/nvim",
+            ".dotfiles", "Library/Keychains", "dev/.hidden",
+        ] {
+            mkdirs(join_path(home, dir))?
+        }
+        assert unsafe_cwd_for("/", home) is .Some(_)
+        assert unsafe_cwd_for(home, home) is .Some(_)
+        assert unsafe_cwd_for(join_path(base, "Users"), home) is .Some(_)
+        assert unsafe_cwd_for(base, home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, ".ssh"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, ".ssh/keys"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, ".dotfiles"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, ".config"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, ".config/gh"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, "Library/Keychains"), home) is .Some(_)
+        assert unsafe_cwd_for(join_path(home, "Desktop/proj"), home) is .None
+        assert unsafe_cwd_for(join_path(home, "Desktop"), home) is .None
+        assert unsafe_cwd_for(join_path(home, ".config/nvim"), home) is .None
+        assert unsafe_cwd_for(join_path(home, "dev/.hidden"), home) is .None
+        assert unsafe_cwd_for(join_path(home, "not-created-yet"), home) is .None
+
+        let proj = join_path(home, "Desktop/proj")
+        write_file(join_path(proj, "a#b.txt"), "hello\n")?
+        write_file(join_path(proj, "plain.txt"), "hello\n")?
+        let file_url = resolve_open_target("a#b.txt#L2", proj)?
+        assert file_url.path == join_path(proj, "a#b.txt")
+        assert file_url.line == 2
+        let colon = resolve_open_target("plain.txt:3", proj)?
+        assert colon.path == join_path(proj, "plain.txt")
+        assert colon.line == 3
+        let url = resolve_open_target("file://localhost${proj}/a%23b.txt#L4-L6", proj)?
+        assert url.path == join_path(proj, "a#b.txt")
+        assert url.line == 4 && url.end_line == 6
+        assert try { resolve_open_target("file://evil.com/etc/hosts", proj)?; false } catch { Error { .. } => true }
+        assert try { resolve_open_target("file://user:pass@localhost${proj}/a#b.txt", proj)?; false } catch { Error { .. } => true }
+        assert try { resolve_open_target("a#b.txt\nrm -rf", proj)?; false } catch { Error { .. } => true }
+        assert try { resolve_open_target(join_path(proj, "missing.txt"), proj)?; false } catch { Error { kind: .NotFound, .. } => true, Error { .. } => false }
+
+        let outside = join_path(base, "outside.txt")
+        write_file(outside, "secret\n")?
+        mkdirs(join_path(proj, "sub"))?
+        std.sys.Fs.symlink(outside, join_path(proj, "escape-link"))?
+        let escaped = resolve_open_target(join_path(proj, "escape-link"), proj)?
+        assert escaped.path == outside
+        let roots = open_roots([proj.clone()], [home.clone(), "/", join_path(home, ".ssh")])
+        assert path_within_roots(join_path(proj, "a#b.txt"), roots)
+        assert !path_within_roots(outside, roots)
+
+        assert external_open_refusal("run.command", .File, 0o644) is .Some(_)
+        assert external_open_refusal("launch.desktop", .File, 0o644) is .Some(_)
+        assert external_open_refusal("setup.sh", .File, 0o644) is .Some(_)
+        assert external_open_refusal("notes.md", .File, 0o644) is .None
+        assert external_open_refusal("deploy", .File, 0o755) is .Some(_)
+        assert require_regular_or_dir("/dev/null") is .Some(_)
+        assert require_regular_or_dir(join_path(proj, "plain.txt")) is .None
+    }
+}
+
+test "git worktree lifecycle preserves dirty worktrees and copies ignored env" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-wt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        init_repo(repo)?
+        write_file(join_path(repo, ".gitignore"), ".env\n.env.local\n*.log\n")?
+        run_git_test(repo, ["add", ".gitignore"])?
+        run_git_test(repo, ["commit", "-q", "-m", "ignores"])?
+        write_file(join_path(repo, ".env"), "SECRET=top\n")?
+        write_file(join_path(repo, ".env.untracked"), "SECRET=untracked\n")?
+        mkdirs(join_path(base, "wts"))?
+
+        assert try { worktree_add(repo, "-f", join_path(base, "wts/bad"))?; false } catch { Error { .. } => true }
+        assert !std.sys.Fs.exists(join_path(base, "wts/bad"))?
+
+        let first = join_path(base, "wts/first")
+        worktree_add(repo, "feature/demo", first)?
+        assert current_branch(first) == "feature/demo"
+        assert read_file(join_path(first, "README.md"))? == "base\n"
+        assert read_file(join_path(first, ".env"))? == "SECRET=top\n"
+        assert !std.sys.Fs.exists(join_path(first, ".env.untracked"))?
+        assert read_file(join_path(first, "README.md"))? == "base\n"
+        let source = worktree_source_repo(first)?
+        assert resolve_cwd_path(source) == repo
+
+        let second = join_path(base, "wts/second")
+        let occupied = try { worktree_add(repo, "feature/demo", second)?; "" } catch { Error { message, .. } => message }
+        assert occupied.contains("already checked out")
+
+        // Dirty (modified tracked or untracked) worktrees are never removed.
+        write_file(join_path(first, "README.md"), "local work\n")?
+        let dirty = try { remove_worktree_from(repo, first, "feature/demo")?; "" } catch { Error { message, .. } => message }
+        assert dirty == "local changes or untracked files"
+        assert read_file(join_path(first, "README.md"))? == "local work\n"
+        assert current_branch(first) == "feature/demo"
+
+        // Ignored artifacts alone still allow clean managed worktree cleanup.
+        write_file(join_path(first, "build.log"), "ignored\n")?
+        write_file(join_path(first, "README.md"), "base\n")?
+        remove_worktree_from(repo, first, "feature/demo")?
+        assert !std.sys.Fs.exists(first)?
+        assert current_branch(repo) == "main"
+
+        let auto = join_path(base, "wts/auto")
+        worktree_add(repo, "acp/auto", auto)?
+        remove_worktree_from(repo, auto, "acp/auto")?
+        assert !std.sys.Fs.exists(auto)?
+        assert !git_succeeds(repo, ["show-ref", "--verify", "--quiet", "refs/heads/acp/auto"])
+    }
+}
+
+test "git diff views, untracked bounds and suggestions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-diff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        init_repo(repo)?
+        let clean = git_diff_files(repo, true)?
+        assert clean.files.is_empty() && !clean.truncated
+
+        run_git_test(repo, ["mv", "README.md", "a new.md"])?
+        write_file(join_path(repo, ".git/info/exclude"), "ignored.tmp\n")?
+        write_file(join_path(repo, "binary"), "a\x00b")?
+        write_file(join_path(repo, "text"), "one\n")?
+        run_git_test(repo, ["add", "."])?
+        write_file(join_path(repo, "text"), "one\ntwo\n")?
+        write_file(join_path(repo, "other"), "untracked")?
+        write_file(join_path(repo, "ignored.tmp"), "ignored")?
+        std.sys.Fs.symlink("other", join_path(repo, "link"))?
+        let files = git_diff_files(repo, true)?
+        assert !files.truncated
+        let mut_seen_rename = false
+        let mut_seen_binary = false
+        let mut_seen_untracked = false
+        let mut_seen_symlink = false
+        let mut_seen_ignored = false
+        for f in files.files {
+            if f.path == "a new.md" {
+                mut_seen_rename = true
+                assert f.previous == "README.md"
+            }
+            if f.path == "binary" {
+                mut_seen_binary = true
+                assert f.binary && f.added == 0
+            }
+            if f.path == "text" {
+                assert f.added == 2 && f.patch.contains("+two")
+            }
+            if f.path == "other" {
+                mut_seen_untracked = true
+                assert f.untracked && f.patch == "@@ -0,0 +1,1 @@\n+untracked"
+            }
+            if f.path == "link" {
+                mut_seen_symlink = true
+                assert f.added == 0 && f.patch.is_empty()
+            }
+            if f.path == "ignored.tmp" {
+                mut_seen_ignored = true
+            }
+        }
+        assert mut_seen_rename && mut_seen_binary && mut_seen_untracked && mut_seen_symlink && !mut_seen_ignored
+        let summary = diff_summary(repo, "")?
+        assert summary.added > 0 && summary.deleted >= 0 && !summary.truncated
+        let no_patches = git_diff_files(repo, false)?
+        for f in no_patches.files {
+            assert f.patch.is_empty()
+        }
+
+        // Untracked files larger than 1 MiB are clipped and mark truncated.
+        let prefix = std.bytes.Bytes.with_capacity(8000)
+        for _i in 0..8000 {
+            prefix.push_byte('x')
+        }
+        let large_path = join_path(repo, "large")
+        std.sys.Fs.write(large_path, prefix.into_vec())?
+        let large_fd = std.sys.Fs.open(large_path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move large_fd)
+        std.sys.Fs.truncate(large_fd, (1 << 20) + 1)?
+        let clipped = git_diff_files(repo, true)?
+        assert clipped.truncated
+        let mut_seen_large = false
+        for f in clipped.files {
+            if f.path == "large" {
+                mut_seen_large = true
+                assert f.added == 0 && f.patch.is_empty()
+            }
+        }
+        assert mut_seen_large
+
+        // Formatting helpers match Conventional Commit shapes.
+        let docs = format_commit_from_files([
+            ChangedFile { status: "M", path: "docs/PROTOCOL.md" },
+            ChangedFile { status: "M", path: "docs/README.md" },
+        ])
+        assert docs == "docs(docs): update PROTOCOL.md and README.md"
+        let tests = format_commit_from_files([ChangedFile {
+            status: "M",
+            path: "internal/httpapi/git_actions_test.go",
+        }])
+        assert tests == "test(httpapi): update git_actions_test.go"
+        let added = format_commit_from_files([
+            ChangedFile { status: "A", path: "src/auth/login.ts" },
+            ChangedFile { status: "A", path: "src/auth/session.ts" },
+        ])
+        assert added == "feat(auth): add login.ts and session.ts"
+        assert clean_commit_output("```\nfeat(git): add model auto-naming.\n\n- pick model in git menu\n```") == "feat(git): add model auto-naming\n\n- pick model in git menu"
+        let pr = parse_pr_output("```markdown\nTITLE: feat(git): auto-name commits and PRs\nBODY:\n## Summary\n- Add git model\n```")
+        assert pr.title == "feat(git): auto-name commits and PRs"
+        assert pr.body.contains("## Summary")
+    }
+}
+
+test "git diff before first commit and commit/merge actions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-actions")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        mkdirs(repo)?
+        run_git_test(repo, ["init", "-q", "-b", "main"])?
+        run_git_test(repo, ["config", "user.email", "test@example.com"])?
+        run_git_test(repo, ["config", "user.name", "Test"])?
+        run_git_test(repo, ["config", "commit.gpgsign", "false"])?
+        write_file(join_path(repo, "first.txt"), "hello\n")?
+        let unborn = git_diff_files(repo, true)?
+        assert unborn.files.len() == 1 && unborn.files.get(0)?.untracked
+
+        run_git_test(repo, ["add", "first.txt"])?
+        run_git_test(repo, ["commit", "-q", "-m", "initial"])?
+
+        // Commit action with blank message uses deterministic suggestion.
+        let remote = join_path(base, "remote.git")
+        mkdirs(remote)?
+        run_git_test(remote, ["init", "--bare", "-q"])?
+        run_git_test(repo, ["remote", "add", "origin", remote.clone()])?
+        run_git_test(repo, ["checkout", "-q", "-b", "topic"])?
+        write_file(join_path(repo, "new"), "hello\n")?
+        let committed = git_commit_action(repo, "", true, "main")?
+        assert committed.ok && committed.pushed && committed.message == "feat: add new"
+        assert !committed.commit.is_empty()
+        assert current_branch(repo) == "topic"
+        let status = git_status(repo, false, .None, .None, .None)
+        assert status.is_git && !status.dirty && status.has_remote && status.ahead == 0
+
+        // Worktree merge squash and conflict rollback.
+        let wt = join_path(base, "wt")
+        worktree_add(repo, "topic-wt", wt)?
+        write_file(join_path(wt, "README.md"), "topic change\n")?
+        let merge_conflict = try {
+            git_merge_action(wt, repo, MergeOptions { squash: false, commit_first: false, message: "" })?;
+            ""
+        } catch {
+            Error { message, .. } => message
+        }
+        assert merge_conflict == "Worktree has uncommitted changes"
+        let merged = git_merge_action(wt, repo, MergeOptions { squash: true, commit_first: true, message: "" })?
+        assert merged.ok && merged.merged_branch == "topic-wt"
+        assert read_file(join_path(repo, "README.md"))? == "topic change\n"
+        assert read_file(join_path(wt, "README.md"))? == "topic change\n"
+    }
+}
+
+test "checkpoint capture, revert, undo, conflicts, resume and compact" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-cp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        init_repo(repo)?
+        let db = join_path(base, "state.db")
+        write_file(join_path(repo, "README.md"), "staged\n")?
+        run_git_test(repo, ["add", "README.md"])?
+        write_file(join_path(repo, "README.md"), "unstaged\n")?
+        write_file(join_path(repo, "notes"), "user")?
+        write_file(join_path(repo, "deleted"), "binary\x00")?
+        write_file(join_path(repo, ".env"), "local")?
+        write_file(join_path(repo, ".gitignore"), "ignored\n")?
+        write_file(join_path(repo, "ignored"), "local")?
+        std.sys.Fs.symlink("notes", join_path(repo, "link"))?
+
+        // Oversized tracked/untracked file is skipped, not read into memory.
+        let big_fd = std.sys.Fs.open(join_path(repo, "huge.bin"), .CreateNew)?
+        defer std.sys.Fs.close_quiet(move big_fd)
+        std.sys.Fs.truncate(big_fd, MAX_CHECKPOINT_FILE_BYTES + 1)?
+
+        let w = open_workspace(repo, db)?
+        assert w.root == repo
+        let before = capture(w, 0)?
+        assert !before.state.is_empty()
+        assert before.files.contains_str("README.md")
+        assert before.files.contains_str("notes")
+        assert before.files.contains_str("deleted")
+        assert before.skipped.contains_str(".env")
+        assert before.skipped.contains_str("ignored")
+        assert before.skipped.contains_str("link")
+        assert before.skipped.contains_str("huge.bin")
+        assert before.bytes > 0
+
+        write_before_manifest(w, before)?
+        let manifest = read_before_manifest(w)?
+        assert manifest.state == before.state
+        assert manifest.files.len() == before.files.len()
+
+        // Mutate files after capture.
+        write_file(join_path(repo, "README.md"), "agent\n")?
+        write_file(join_path(repo, "notes"), "agent")?
+        write_file(join_path(repo, "new"), "agent\n")?
+        write_file(join_path(repo, ".env"), "agent")?
+        std.sys.Fs.remove(join_path(repo, "deleted"))?
+        let after = capture(w, before.bytes)?
+        let change_list = changes(before, after)?
+        let mut_changed = false
+        for c in change_list {
+            if c.path == "README.md" {
+                mut_changed = true
+            }
+        }
+        assert mut_changed && change_list.len() == 4
+        // Index must stay untouched.
+        let staged = git_run(repo, ["show", ":README.md"])?
+        assert staged == "staged"
+
+        write_file(join_path(repo, "later"), "unrelated")?
+        // External edit blocks restore.
+        write_file(join_path(repo, "notes"), "newer")?
+        let blocked = try { let _ = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: false })?; false } catch { Error { kind: .Conflict, .. } => true, Error { .. } => false }
+        assert blocked
+        assert read_file(join_path(repo, "README.md"))? == "agent\n"
+        assert read_file(join_path(repo, "notes"))? == "newer"
+        write_file(join_path(repo, "notes"), "agent")?
+        write_file(join_path(repo, "later"), "unrelated")?
+
+        // Revert and then Undo Revert restore both sides.
+        let plan = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: false })?
+        restore_apply(w, plan)?
+        assert read_file(join_path(repo, "README.md"))? == "unstaged\n"
+        assert read_file(join_path(repo, "notes"))? == "user"
+        assert read_file(join_path(repo, "deleted"))? == "binary\x00"
+        assert read_file(join_path(repo, "later"))? == "unrelated"
+        assert read_file(join_path(repo, ".env"))? == "agent"
+        assert !std.sys.Fs.exists(join_path(repo, "new"))?
+        assert git_run(repo, ["show", ":README.md"])? == "staged"
+
+        let plan_undo = restore_plan(w, before.state, change_list, RestoreOptions { undo: true, resume: false })?
+        restore_apply(w, plan_undo)?
+        assert read_file(join_path(repo, "README.md"))? == "agent\n"
+        assert read_file(join_path(repo, "notes"))? == "agent"
+        assert read_file(join_path(repo, "new"))? == "agent\n"
+
+        // Resume skips a file already at its destination version and restores the rest.
+        write_file(join_path(repo, "README.md"), "unstaged\n")?
+        let plan_resume = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: true })?
+        restore_apply(w, plan_resume)?
+        assert read_file(join_path(repo, "README.md"))? == "unstaged\n"
+        assert read_file(join_path(repo, "notes"))? == "user"
+        // Put notes back at the after version so the next plan exercises restore.
+        write_file(join_path(repo, "notes"), "agent")?
+
+        // Changed HEAD blocks restore.
+        run_git_test(repo, ["checkout", "-q", "-b", "other"])?
+        let state_changed = try { let _ = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: false })?; false } catch { Error { kind: .Conflict, .. } => true, Error { .. } => false }
+        assert state_changed
+
+        // Damaged backup is refused.
+        run_git_test(repo, ["checkout", "-q", "main"])?
+        write_file(join_path(repo, "README.md"), "agent\n")?
+        write_file(join_path(repo, "new"), "agent\n")?
+        std.sys.Fs.remove(join_path(repo, "deleted"))?
+        let first_hash = match before.files.get_view_str("notes") {
+            .Some(f) => f.hash.clone(),
+            .None => "",
+        }
+        write_file(join_path(w.dir, first_hash), "corrupted")?
+        let damaged = try { let _ = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: false })?; "" } catch { Error { message, .. } => message.clone() }
+        assert damaged == "damaged checkpoint data"
+
+        // Compact keeps only referenced blobs and removes before.json.
+        compact(w, change_list)?
+        assert !std.sys.Fs.exists(join_path(w.dir, "before.json"))?
+        let summary = checkpoint_summary(types.CheckpointRecord {
+            id: "cp1",
+            seq: 3,
+            state: before.state.clone(),
+            changes: .Some(change_list.clone()),
+            undo: false,
+            pending: false,
+            notice: "",
+            skipped: 2,
+        })
+        let s = summary ?? types.CheckpointSummary {}
+        assert s.id == "cp1" && s.count == 4 && s.excluded && s.paths.len() == 4
+        let rotated = rotate_checkpoint(types.CheckpointRecord {
+            id: "old",
+            seq: 3,
+            state: before.state.clone(),
+            changes: .None,
+            undo: false,
+            pending: true,
+            notice: "",
+            skipped: 0,
+        })?
+        assert rotated.id != "old" && rotated.id.starts_with("cp_")
+        assert rotated.undo && !rotated.pending
+    }
+}
+
+test "checkpoint rejects symlink swap escapes and database inside worktree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-cp-sec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        init_repo(repo)?
+        mkdirs(join_path(repo, "sub/hooks"))?
+        write_file(join_path(repo, "sub/hooks/pre-commit"), "#!/bin/sh\necho hook-ran\n")?
+        let w = open_workspace(repo, join_path(base, "state.db"))?
+        let before = capture(w, 0)?
+        std.sys.Fs.remove(join_path(repo, "sub/hooks/pre-commit"))?
+        let after = capture(w, before.bytes)?
+        let change_list = changes(before, after)?
+        assert change_list.len() == 1
+        let plan = restore_plan(w, before.state, change_list, RestoreOptions { undo: false, resume: false })?
+        std.sys.Fs.remove_tree(join_path(repo, "sub"))?
+        std.sys.Fs.symlink(".git", join_path(repo, "sub"))?
+        let blocked = try { restore_apply(w, plan)?; false } catch { Error { kind: .Conflict, .. } => true, Error { .. } => false }
+        assert blocked
+        assert !std.sys.Fs.exists(join_path(repo, ".git/hooks/pre-commit"))?
+
+        // Database directory inside the worktree is refused.
+        let inside_db = join_path(repo, "inside.db")
+        let w_inside = open_workspace(repo, inside_db)?
+        let refused = try { let _ = capture(w_inside, 0)?; false } catch { Error { message, .. } => message == "database inside worktree" }
+        assert refused
+    }
+}
+
+test "linked image validator caps size, headers, pixels and ownership" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-img")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let proj = join_path(base, "proj")
+        let extra = join_path(base, "extra")
+        mkdirs(join_path(proj, "sub"))?
+        mkdirs(join_path(extra, "sub"))?
+        let open_list = open_roots([proj.clone()], [])
+        let image_list = preview_roots([extra.clone(), "/"], false)
+
+        let good_png = png_header(3, 2)
+        std.sys.Fs.write(join_path(proj, "sub/plot.PNG"), good_png)?
+        std.sys.Fs.write(join_path(extra, "sub/pic.png"), good_png)?
+        let project_ok = validate_image(join_path(proj, "sub/plot.PNG"), proj, open_list, image_list)
+        assert project_ok is .Ok { .. }
+        let extra_ok = validate_image(join_path(extra, "sub/pic.png"), proj, open_list, image_list)
+        match extra_ok {
+            .Ok { info } => {
+                assert info.mime == "image/png" && !info.project && info.size == good_png.len()
+            }
+            _ => assert false,
+        }
+
+        std.sys.Fs.write(join_path(extra, "fake.png"), std.bytes.of_str("secret"))?
+        assert validate_image(join_path(extra, "fake.png"), proj, open_list, image_list) is .Unsupported { .. }
+        std.sys.Fs.write(join_path(extra, "wrong.jpg"), good_png)?
+        assert validate_image(join_path(extra, "wrong.jpg"), proj, open_list, image_list) is .Unsupported { .. }
+        std.sys.Fs.write(join_path(extra, "big.gif"), gif_header(65535, 65535))?
+        assert validate_image(join_path(extra, "big.gif"), proj, open_list, image_list) is .TooLarge { .. }
+        std.sys.Fs.write(join_path(extra, "zero.gif"), gif_header(0, 1))?
+        assert validate_image(join_path(extra, "zero.gif"), proj, open_list, image_list) is .Unsupported { .. }
+        std.sys.Fs.write(join_path(extra, "huge.png"), std.bytes.of_str("x"))?
+        let huge_fd = std.sys.Fs.open(join_path(extra, "huge.png"), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move huge_fd)
+        std.sys.Fs.truncate(huge_fd, MAX_PREVIEW_BYTES + 1)?
+        assert validate_image(join_path(extra, "huge.png"), proj, open_list, image_list) is .TooLarge { .. }
+
+        // Valid WebP header and malformed variants.
+        std.sys.Fs.write(join_path(extra, "ok.webp"), webp_vp8x(1025, 770))?
+        match validate_image(join_path(extra, "ok.webp"), proj, open_list, image_list) {
+            .Ok { info } => assert info.mime == "image/webp",
+            _ => assert false,
+        }
+        let mut_bad = std.bytes.Bytes.new()
+        mut_bad.push_bytes(b"RIFF\x16\x00\x00\x00WEBP")
+        mut_bad.push_bytes(b"VP8 \x0a\x00\x00\x00\x01\x00\x00\x9d\x01\x2a\x01\x00\x01\x00")
+        std.sys.Fs.write(join_path(extra, "bad.webp"), mut_bad.into_vec())?
+        assert validate_image(join_path(extra, "bad.webp"), proj, open_list, image_list) is .Unsupported { .. }
+
+        // Hard links and symlink escapes outside project roots are refused.
+        let private_dir = join_path(base, ".ssh")
+        mkdirs(private_dir)?
+        std.sys.Fs.write(join_path(private_dir, "private.png"), good_png)?
+        std.sys.Fs.symlink(join_path(private_dir, "private.png"), join_path(extra, "escape.png"))?
+        assert validate_image(join_path(extra, "escape.png"), proj, open_list, image_list) is .Forbidden { .. }
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(join_path(extra, "sub/pic.png")),
+            std.path.OsPath.from_str(join_path(extra, "hard.png")),
+        )?
+        assert validate_image(join_path(extra, "hard.png"), proj, open_list, image_list) is .Forbidden { .. }
+
+        // Project BMP uses the same pixel cap.
+        std.sys.Fs.write(join_path(extra, "test.bmp"), bmp_header(4096, -3072))?
+        assert validate_image(join_path(extra, "test.bmp"), proj, open_list, image_list) is .Unsupported { .. }
+        let extra_proj = join_path(base, "extra_proj")
+        mkdirs(extra_proj)?
+        std.sys.Fs.write(join_path(extra_proj, "test.bmp"), bmp_header(4096, -3072))?
+        let proj2_open = open_roots([extra_proj.clone()], [])
+        assert validate_image(join_path(extra_proj, "test.bmp"), extra_proj, proj2_open, image_list) is .Ok { .. }
+        std.sys.Fs.write(join_path(extra_proj, "test.bmp"), bmp_header(4097, -3072))?
+        assert validate_image(join_path(extra_proj, "test.bmp"), extra_proj, proj2_open, image_list) is .TooLarge { .. }
+
+        // Project SVG is allowed sandboxed; outside project it is rejected.
+        std.sys.Fs.write(join_path(extra_proj, "plot.svg"), std.bytes.of_str("<svg/>"))?
+        match validate_image(join_path(extra_proj, "plot.svg"), extra_proj, proj2_open, image_list) {
+            .Ok { info } => assert info.mime == "image/svg+xml",
+            _ => assert false,
+        }
+        std.sys.Fs.write(join_path(extra, "script.svg"), std.bytes.of_str("<svg/>"))?
+        assert validate_image(join_path(extra, "script.svg"), proj, open_list, image_list) is .Unsupported { .. }
+        // Missing and out-of-scope paths share the same forbidden result.
+        assert validate_image(join_path(base, "missing.png"), proj, open_list, image_list) is .Forbidden { .. }
+        assert validate_image("/etc/hosts", proj, open_list, image_list) is .Forbidden { .. }
+    }
+}
+
+
+test "git safety suppresses repo hooks, fsmonitor and filters" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("wo-safety")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = resolve_cwd_path(std.r#test.TempDir.path(tmp))
+        let repo = join_path(base, "repo")
+        init_repo(repo)?
+        let marker = join_path(base, "marker")
+        let hooks = join_path(base, "hooks")
+        mkdirs(hooks)?
+        write_script(join_path(hooks, "post-checkout"), "#!/bin/sh\necho hook >> '$marker'\n")?
+        let fsmon = join_path(base, "fsmon.sh")
+        write_script(fsmon, "#!/bin/sh\necho fsmon >> '$marker'\nexit 1\n")?
+        let filter = join_path(base, "filter.sh")
+        write_script(filter, "#!/bin/sh\necho filter >> '$marker'\ncat\n")?
+        write_file(join_path(repo, ".gitattributes"), "*.txt filter=evil\n")?
+        write_file(join_path(repo, "a.txt"), "one\n")?
+        run_git_test(repo, ["add", ".gitattributes", "a.txt"])?
+        run_git_test(repo, ["commit", "-q", "-m", "attrs"])?
+        run_git_test(repo, ["config", "core.hooksPath", hooks])?
+        run_git_test(repo, ["config", "core.fsmonitor", fsmon])?
+        run_git_test(repo, ["config", "filter.evil.clean", filter.clone()])?
+        run_git_test(repo, ["config", "filter.evil.smudge", filter])?
+        run_git_test(repo, ["config", "filter.evil.required", "true"])?
+        write_file(join_path(repo, "a.txt"), "two\n")?
+        let diff = git_diff_files(repo, true)?
+        assert diff.files.len() == 1
+        assert !std.sys.Fs.exists(marker)?
+        let wt = join_path(base, "wt")
+        worktree_add(repo, "safety-branch", wt)?
+        assert !std.sys.Fs.exists(marker)?
+        assert read_file(join_path(wt, "a.txt"))? == "one\n"
+    }
+}

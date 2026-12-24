@@ -1,0 +1,799 @@
+namespace provider_opencode
+
+pub struct MockState {
+    pub event_bodies: Vec<str> = []
+    pub event_requests: u64 = 0
+    pub requests: Vec<str> = []
+    pub bodies: Vec<str> = []
+    pub interrupts: u64 = 0
+    pub messages_json: str = "{\"data\":[]}"
+    pub provider_json: str = "{}"
+    pub model_json: str = "{\"data\":[]}"
+    pub model_global_json: str = "{\"data\":[]}"
+    pub default_model_json: str = "null"
+    pub quota_json: str = "{\"data\":null}"
+    pub forms_json: str = "{\"data\":[]}"
+    pub children_json: str = "{\"data\":[]}"
+    pub create_json: str = "{\"data\":{\"id\":\"ses_test\"}}"
+    pub prompt_json: str = "{\"data\":{\"id\":\"msg_user\"}}"
+    pub session_json: str = "{\"data\":{\"time\":{\"busy\":1,\"idle\":0}}}"
+}
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv layer MockApp(st: std.sync.Shared<std.sync.Mutex<MockState>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/info", 0u32)?
+        b.add(.Get, "/api/event", 1u32)?
+        b.add(.Post, "/api/session", 2u32)?
+        b.add(.Get, "/api/session", 3u32)?
+        b.add(.Get, "/api/session/{id}", 4u32)?
+        b.add(.Post, "/api/session/{id}/model", 5u32)?
+        b.add(.Post, "/api/session/{id}/prompt", 6u32)?
+        b.add(.Post, "/api/session/{id}/interrupt", 7u32)?
+        b.add(.Get, "/api/session/{id}/message", 8u32)?
+        b.add(.Get, "/api/session/{id}/form", 9u32)?
+        b.add(.Post, "/api/session/{id}/form/{fid}/reply", 10u32)?
+        b.add(.Delete, "/api/session/{id}/form/{fid}", 11u32)?
+        b.add(.Get, "/api/provider", 12u32)?
+        b.add(.Get, "/api/model", 13u32)?
+        b.add(.Get, "/api/model/default", 14u32)?
+        b.add(.Get, "/api/experimental/usage/limits", 15u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let auth: str = req.header("authorization") ?? ""
+        if auth != "Basic b3BlbmNvZGU6c2VjcmV0" {
+            return json_response(401, "{\"_tag\":\"UnauthorizedError\",\"message\":\"Authentication required\"}")
+        }
+        let path: str = std.bytes.to_str(req.path()) ?? ""
+        let query: str = std.bytes.to_str(req.query()) ?? ""
+        let body: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        let target: str = method_name(req.method())
+        target.push(" ")
+        target.push(path)
+        if query.len() > 0 {
+            target.push("?")
+            target.push(query)
+        }
+        std.sync.Shared.with_mutex(st, { mut s => {
+            s.requests.push(target.clone())
+            s.bodies.push(body.clone())
+        } })
+        match req.route_id() {
+            0u32 => json_response(200, "{\"ok\":true}")
+            1u32 => {
+                let event_body: str = std.sync.Shared.with_mutex(st, { mut s => {
+                    s.event_requests += 1
+                    if s.event_bodies.len() == 0 {
+                        ""
+                    } else {
+                        let idx: u64 = if s.event_requests - 1 < s.event_bodies.len() { s.event_requests - 1 } else { s.event_bodies.len() - 1 }
+                        s.event_bodies[idx].clone()
+                    }
+                } })
+                http.Response.text(200, event_body)
+                    .with_content_type("text/event-stream")
+                    .with_added_header("Cache-Control", "no-cache")
+            }
+            2u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.create_json.clone() })
+                json_response(200, payload)
+            }
+            3u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.children_json.clone() })
+                json_response(200, payload)
+            }
+            4u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.session_json.clone() })
+                json_response(200, payload)
+            }
+            5u32 => http.Response.empty(200)
+            6u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.prompt_json.clone() })
+                json_response(200, payload)
+            }
+            7u32 => {
+                std.sync.Shared.with_mutex(st, { mut s => s.interrupts += 1 })
+                json_response(200, "{\"interrupted\":true}")
+            }
+            8u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.messages_json.clone() })
+                json_response(200, payload)
+            }
+            9u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.forms_json.clone() })
+                json_response(200, payload)
+            }
+            10u32 => http.Response.empty(200)
+            11u32 => http.Response.empty(204)
+            12u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.provider_json.clone() })
+                json_response(200, payload)
+            }
+            13u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => {
+                    if query.contains("location") { s.model_json.clone() } else { s.model_global_json.clone() }
+                } })
+                json_response(200, payload)
+            }
+            14u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.default_model_json.clone() })
+                json_response(200, payload)
+            }
+            15u32 => {
+                let payload: str = std.sync.Shared.with_mutex(st, { mut s => s.quota_json.clone() })
+                json_response(200, payload)
+            }
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+priv fn serve_mock_app(
+    port_ch: std.sync.Channel<u16>,
+    handle_ch: std.sync.Channel<http.ServerHandle>,
+) -> bool
+    needs {
+        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane,
+        std.sys.Net, std.sys.Poll, std.sys.Clock,
+    } {
+    let pair: (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let srv: http.BoundServer = pair.0
+    let handle: http.ServerHandle = pair.1
+    let port: u16 = srv.port()
+    let _ = port_ch.send(port)
+    let shared_handle: http.ServerHandle = http.ServerHandle.share(handle)
+    match handle_ch.send(shared_handle) {
+        .Ok(()) => (),
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => item.release(),
+        },
+    }
+    let ran: bool = try {
+        srv.run()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+    }
+    handle.release()
+    ran
+}
+
+priv fn test_config(port: u16) -> OpenCodeConfig {
+    let cfg: OpenCodeConfig = OpenCodeConfig {}
+    cfg.base_url = "http://127.0.0.1:$port"
+    cfg.password = "secret"
+    cfg.auto_spawn = false
+    cfg.reconnect_backoff_ms = 0u64
+    cfg.turn_idle_ms = 120_000u64
+    cfg.silent_cap_ms = 300_000u64
+    cfg.connect_wait_ms = 3_000u64
+    cfg.request_timeout_ms = 4_000u64
+    cfg.quota_timeout_ms = 4_000u64
+    cfg
+}
+
+priv fn has_text(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_event_type(events: Vec<types.StreamEvent>, want: types.EventType) -> bool {
+    for ev in events {
+        if ev.r#type == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn event_text(events: Vec<types.StreamEvent>, want: types.EventType) -> str {
+    let out: str = ""
+    for ev in events {
+        if ev.r#type == want {
+            out.push(ev.text)
+        }
+    }
+    out
+}
+
+test "opencode: streaming translates deltas, tools, usage, multi-line SSE and child session" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let body: str = ""
+        body.push("data: {\"id\":\"evt_c\",\"type\":\"session.created\",\"data\":{\"sessionID\":\"ses_child\",\"parentID\":\"ses_test\",\"title\":\"probe-child\"}}\n\n")
+        body.push("data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}\n\n")
+        body.push("data: {\"id\":\"evt_1\",\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"Hel\"}}\n\n")
+        body.push("data: {\"id\":\"evt_2\",\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"lo\"}}\n\n")
+        body.push("data: {\"id\":\"evt_3\",\"type\":\"session.text.ended\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"text\":\"Hello\"}}\n\n")
+        body.push("data: {\"id\":\"evt_m\",\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_test\",\n")
+        body.push("data: \"assistantMessageID\":\"msg_1\",\"ordinal\":1,\"delta\":\"!\"}}\n\n")
+        body.push("data: {\"id\":\"evt_4\",\"type\":\"session.tool.called\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"id\":\"call_1\",\"input\":{\"command\":\"echo hi\"}}}\n\n")
+        body.push("data: {\"id\":\"evt_5\",\"type\":\"session.tool.success\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\\n\"}]}}\n\n")
+        body.push("data: {\"id\":\"evt_6\",\"type\":\"session.step.ended\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"tokens\":{\"input\":10,\"output\":5,\"reasoning\":2,\"cache\":{\"read\":4,\"write\":1}},\"cost\":0.25}}\n\n")
+        body.push("data: {\"id\":\"evt_7\",\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_test\"}}\n\n")
+        s.event_bodies = [body]
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, str, Vec<str>, Vec<types.StreamEvent>)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, str, Vec<str>, Vec<types.StreamEvent>) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let events: Vec<types.StreamEvent> = []
+            let op_res: std.Result<types.SendResult, types.ProviderError> = try {
+                let params: types.SendParams = types.SendParams {
+                    thread_id: "thread_1",
+                    cwd: "/tmp/work",
+                    model: "opencode-go/deepseek-v4.1-flash",
+                    prompt: "hello world",
+                }
+                .Ok(send(provider, params, { => .None }, { => false }, { ev => events.push(ev.clone()) })?)
+            } catch {
+                err => .Err { error: err }
+            }
+            match op_res {
+                .Ok(result) => (true, true, result.final_text.clone(), result.tool_summaries.clone(), events.clone()),
+                .Err(_) => (true, false, "", [], []),
+            }
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, ok, final_text, summaries, events) = outcome
+        assert server_served
+        assert ok
+        assert final_text == "Hello!"
+        assert summaries.len() == 1 && summaries[0].contains("bash: echo hi")
+        assert has_event_type(events, .ChildSession)
+        assert has_event_type(events, .ToolStart) && has_event_type(events, .ToolEnd)
+        assert has_event_type(events, .UsageUpdate)
+        assert event_text(events, .TextDelta) == "Hello!"
+        let child_id: str = ""
+        let usage_ok: bool = false
+        let tool_name: str = ""
+        for ev in events {
+            if ev.r#type == .ChildSession {
+                child_id = ev.child_session_id.clone()
+                assert ev.tool_name == "probe-child"
+            }
+            if ev.r#type == .UsageUpdate {
+                match ev.usage {
+                    .Some(u) => {
+                        usage_ok = u.input_tokens == 10 && u.output_tokens == 5 && u.thought_tokens == 2
+                            && u.cached_read_tokens == 4 && u.cached_write_tokens == 1
+                            && u.total_tokens == 17 && u.context_used == 14 && u.cost_usd > 0.2
+                    },
+                    .None => (),
+                }
+            }
+            if ev.r#type == .ToolStart {
+                tool_name = ev.tool_name.clone()
+            }
+        }
+        assert child_id == "ses_child"
+        assert usage_ok
+        assert tool_name == "bash"
+        let (requests, bodies) = std.sync.Shared.with_mutex(state, { mut s => {
+            (s.requests.clone(), s.bodies.clone())
+        } })
+        assert has_text(requests, "POST /api/session")
+        assert has_text(requests, "POST /api/session/ses_test/model")
+        assert has_text(requests, "POST /api/session/ses_test/prompt")
+        assert has_text(requests, "GET /api/event")
+        assert has_text(requests, "GET /api/info")
+        assert has_text(bodies, "{\"title\":\"ramen\",\"location\":{\"directory\":\"/tmp/work\"}}")
+        assert has_text(bodies, "{\"model\":{\"providerID\":\"opencode-go\",\"id\":\"deepseek-v4.1-flash\"}}")
+        assert has_text(bodies, "{\"text\":\"hello world\"}")
+    }
+}
+
+test "opencode: reconnect reconciles persisted transcript and ignores side events" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let first: str = "data: {\"type\":\"server.connected\",\"data\":{}}\n\n"
+        first.push("data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_test\",\"assistantMessageID\":\"msg_1\",\"ordinal\":0,\"delta\":\"Hel\"}}\n\n")
+        let second: str = "data: {\"type\":\"server.connected\",\"data\":{}}\n\n"
+        second.push("data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_test\"}}\n\n")
+        s.event_bodies = [first, second]
+        s.messages_json = "{\"data\":[{\"id\":\"msg_idle\",\"type\":\"idle\",\"outcome\":\"succeeded\",\"time\":{\"created\":4102444800000}},{\"id\":\"msg_a\",\"type\":\"assistant\",\"time\":{\"created\":4102444800000},\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]},{\"id\":\"msg_t\",\"type\":\"assistant\",\"time\":{\"created\":4102444800000},\"content\":[{\"type\":\"tool\",\"name\":\"bash\",\"input\":{\"command\":\"echo hi\"},\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"echo hi\"},\"output\":\"hi\\n\"}}]}]}"
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, str, Vec<str>, Vec<types.StreamEvent>, u64)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, str, Vec<str>, Vec<types.StreamEvent>, u64) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let events: Vec<types.StreamEvent> = []
+            let op_res: std.Result<types.SendResult, types.ProviderError> = try {
+                let params: types.SendParams = types.SendParams {
+                    thread_id: "thread_2",
+                    cwd: "/tmp/work",
+                    prompt: "hello",
+                }
+                .Ok(send(provider, params, { => .None }, { => false }, { ev => events.push(ev.clone()) })?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let event_requests: u64 = std.sync.Shared.with_mutex(state, { mut s => s.event_requests })
+            match op_res {
+                .Ok(result) => (true, true, result.final_text.clone(), result.tool_summaries.clone(), events.clone(), event_requests),
+                .Err(_) => (true, false, "", [], [], event_requests),
+            }
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, ok, final_text, summaries, events, event_requests) = outcome
+        assert server_served
+        assert ok
+        assert final_text == "Hello"
+        assert summaries.len() == 1 && summaries[0].contains("bash: echo hi")
+        assert event_requests >= 2u64
+        assert event_text(events, .TextDelta) == "Hel"
+    }
+}
+
+test "opencode: interrupt terminal fails Cancelled and cancel posts interrupt" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let body: str = "data: {\"type\":\"session.execution.interrupted\",\"data\":{\"sessionID\":\"ses_test\",\"reason\":\"user\"}}\n\n"
+        s.event_bodies = [body]
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, bool, bool, bool, u64)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, bool, bool, bool, u64) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let send_res: std.Result<types.SendResult, types.ProviderError> = try {
+                let params: types.SendParams = types.SendParams {
+                    thread_id: "thread_3",
+                    cwd: "/tmp/work",
+                    prompt: "stop me",
+                }
+                .Ok(send(provider, params, { => .None }, { => false }, { _ev => () })?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let cancelled_kind: bool = match send_res {
+                .Ok(_) => false,
+                .Err(err_p) => err_p.kind == .Cancelled,
+            }
+            let cancel_res: std.Result<(), types.ProviderError> = try {
+                .Ok(cancel(provider, "ses_test")?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let cancel_ok: bool = match cancel_res { .Ok(()) => true, .Err(_) => false }
+            let (requests, interrupts) = std.sync.Shared.with_mutex(state, { mut s => {
+                (s.requests.clone(), s.interrupts)
+            } })
+            let interrupted_request: bool = has_text(requests, "POST /api/session/ses_test/interrupt")
+            (true, cancelled_kind, cancel_ok, interrupted_request, interrupts == 1u64, interrupts)
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, cancelled_kind, cancel_ok, interrupted_request, interrupts_ok, interrupts) = outcome
+        assert server_served
+        assert cancelled_kind
+        assert cancel_ok
+        assert interrupted_request
+        assert interrupts_ok
+        assert interrupts == 1u64
+    }
+}
+
+test "opencode: watch_session mirrors child stream and nested child announcements" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        let body: str = ""
+        body.push("data: {\"type\":\"session.created\",\"data\":{\"sessionID\":\"ses_grand\",\"parentID\":\"ses_child\",\"title\":\"nested\"}}\n\n")
+        body.push("data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_child\",\"assistantMessageID\":\"cmsg\",\"ordinal\":0,\"delta\":\"kid\"}}\n\n")
+        body.push("data: {\"type\":\"session.tool.called\",\"data\":{\"sessionID\":\"ses_child\",\"id\":\"ccall\",\"input\":{\"command\":\"echo kid\"}}}\n\n")
+        body.push("data: {\"type\":\"session.tool.success\",\"data\":{\"sessionID\":\"ses_child\",\"id\":\"ccall\",\"content\":[{\"type\":\"text\",\"text\":\"kid\\n\"}]}}\n\n")
+        body.push("data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_child\"}}\n\n")
+        s.event_bodies = [body]
+        s.messages_json = "{\"data\":[]}"
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, str, Vec<str>, Vec<types.StreamEvent>, bool)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, str, Vec<str>, Vec<types.StreamEvent>, bool) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let events: Vec<types.StreamEvent> = []
+            let op_res: std.Result<types.SendResult, types.ProviderError> = try {
+                .Ok(watch_session(provider, "ses_child", "thread_child", "", { ev => events.push(ev.clone()) })?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let requests: Vec<str> = std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+            let prompted: bool = false
+            for req in requests {
+                if req.contains("/prompt") {
+                    prompted = true
+                }
+            }
+            match op_res {
+                .Ok(result) => (true, true, result.final_text.clone(), result.tool_summaries.clone(), events.clone(), prompted),
+                .Err(_) => (true, false, "", [], [], prompted),
+            }
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, ok, final_text, summaries, events, prompted) = outcome
+        assert server_served
+        assert ok
+        assert final_text == "kid"
+        assert summaries.len() == 1 && summaries[0].contains("bash: echo kid")
+        assert !prompted
+        assert has_event_type(events, .ChildSession)
+        let grand_id: str = ""
+        let grand_title: str = ""
+        for ev in events {
+            if ev.r#type == .ChildSession {
+                grand_id = ev.child_session_id.clone()
+                grand_title = ev.tool_name.clone()
+            }
+        }
+        assert grand_id == "ses_grand"
+        assert grand_title == "nested"
+    }
+}
+
+test "opencode: models catalog fallback merge default and no_models error" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        s.provider_json = "{\"data\":[{\"id\":\"opencode-go\",\"name\":\"OpenCode Go\",\"models\":[{\"id\":\"deepseek-v4.1-flash\",\"name\":\"DeepSeek V4.1 Flash\"}]},{\"id\":\"openai\",\"name\":\"OpenAI\",\"models\":{\"gpt-5\":{\"id\":\"gpt-5\",\"name\":\"GPT-5\"}}}]}"
+        s.model_json = "{\"data\":[]}"
+        s.model_global_json = "{\"data\":[{\"id\":\"deepseek-v4.1-flash\",\"modelID\":\"deepseek-v4.1-flash\",\"providerID\":\"opencode-go\",\"name\":\"DeepSeek V4.1 Flash\",\"type\":\"chat\"},{\"id\":\"gpt-5\",\"modelID\":\"gpt-5\",\"providerID\":\"openai\",\"name\":\"GPT-5\",\"type\":\"chat\"},{\"id\":\"embed\",\"providerID\":\"opencode-go\",\"type\":\"embedding\"}]}"
+        s.default_model_json = "{\"data\":{\"providerID\":\"opencode-go\",\"id\":\"deepseek-v4.1-flash\"}}"
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, Vec<types.ModelInfo>, bool, Vec<str>)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, Vec<types.ModelInfo>, bool, Vec<str>) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let models_res: std.Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+                .Ok(models(provider, "/tmp/work")?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let catalog_ok: bool = match models_res {
+                .Ok(list) => list.len() == 2
+                    && list[0].id == "opencode-go/deepseek-v4.1-flash"
+                    && list[0].label == "DeepSeek V4.1 Flash"
+                    && list[1].id == "openai/gpt-5"
+                    && list[1].label == "GPT-5",
+                .Err(_) => false,
+            }
+            let models_vec: Vec<types.ModelInfo> = match models_res {
+                .Ok(list) => list,
+                .Err(_) => [],
+            }
+            // Now switch the server to an empty catalog and use a fresh provider
+            // so the per-provider cache cannot hide the no_models fallback.
+            std.sync.Shared.with_mutex(state, { mut s => {
+                s.provider_json = "{}"
+                s.model_json = "{\"data\":[]}"
+                s.model_global_json = "{\"data\":[]}"
+                s.default_model_json = "null"
+            } })
+            let provider2: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider2.release()
+            let empty_res: std.Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+                .Ok(models(provider2, "/tmp/empty")?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let no_models_ok: bool = match empty_res {
+                .Ok(_) => false,
+                .Err(err) => err.kind == .NoModels,
+            }
+            let requests: Vec<str> = std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+            (true, catalog_ok, models_vec, no_models_ok, requests)
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, catalog_ok, catalog, no_models_ok, requests) = outcome
+        assert server_served
+        assert catalog_ok
+        assert catalog.len() == 2
+        assert no_models_ok
+        let location_request: bool = false
+        let fallback_request: bool = false
+        let default_request: bool = false
+        for req in requests {
+            if req == "GET /api/model?location%5Bdirectory%5D=%2Ftmp%2Fwork" {
+                location_request = true
+            }
+            if req == "GET /api/model" {
+                fallback_request = true
+            }
+            if req == "GET /api/model/default?location%5Bdirectory%5D=%2Ftmp%2Fwork" {
+                default_request = true
+            }
+        }
+        assert location_request
+        assert fallback_request
+        assert default_request
+    }
+}
+
+test "opencode: quota parses limits and degrades signed-out to none" {
+    let state = std.sync.Shared.new_mutex(MockState {})
+    defer std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.with_mutex(state, { mut s => {
+        s.quota_json = "{\"data\":{\"workspace\":{\"id\":\"wrk_1\",\"name\":\"Acme\",\"usageURL\":\"https://opencode.ai/usage\"},\"go\":{\"rolling\":{\"percent\":25,\"limited\":false,\"resetsAt\":1797085000000},\"weekly\":{\"percent\":12,\"limited\":true,\"resetsAt\":1797600000000}},\"budgets\":[{\"id\":\"bud_1\",\"limit\":50,\"spent\":12.5,\"resetsAt\":1799000000000}]}}"
+    } })
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        MockApp(state), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None,
+        http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer { let _ = std.sync.Channel.into_vec<u16>(move port_ch) }
+        let handle_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer { std.sync.Channel.close_drain<http.ServerHandle>(move handle_ch, { move h: http.ServerHandle => h.release() }) }
+        let (server_served, outcome): (bool, (bool, bool, bool)) = scope {
+            let server_task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_mock_app(port_ch, handle_ch)
+            }
+            let port: u16 = port_ch.recv() ?? 0u16
+            let handle_res: std.Result<http.ServerHandle, std.sync.ChannelClosed> = try {
+                .Ok(handle_ch.recv()?)
+            } catch {
+                err => .Err { error: err }
+            }
+            let server_handle: http.ServerHandle = match move handle_res {
+                .Ok(h) => h,
+                .Err(_) => {
+                    let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move server_task)
+                    fail types.ProviderError.new(.Transport, "mock server failed to start")
+                },
+            }
+            let body_result: (bool, bool, bool) = {
+            let provider: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider.release()
+            let quota_value: Option<types.QuotaSnapshot> = quota(provider)
+            let quota_ok: bool = match quota_value {
+                .Some(q) => q.plan == "OpenCode Go"
+                    && q.windows.len() == 2
+                    && q.windows[0].label == "Rolling" && q.windows[0].used_percent == 25.0
+                    && q.windows[0].remaining_percent == 75.0
+                    && q.windows[1].label == "Weekly" && q.windows[1].limited
+                    && q.budgets.len() == 1 && q.budgets[0].limit_usd == 50.0
+                    && q.budgets[0].spent_usd == 12.5,
+                .None => false,
+            }
+            let passive_ok: bool = passive_quota(provider) is .Some(q2) && q2.windows.len() == 2
+            // Clear cache and signed-out payload with a fresh provider.
+            std.sync.Shared.with_mutex(state, { mut s => { s.quota_json = "{\"data\":null}" } })
+            let provider2: OpenCodeProvider = OpenCodeProvider.new(test_config(port))
+            defer provider2.release()
+            let signed_out: Option<types.QuotaSnapshot> = quota(provider2)
+            let signed_out_ok: bool = signed_out is .None
+            (true, quota_ok && passive_ok, signed_out_ok)
+            }
+            server_handle.shutdown()
+            server_handle.release()
+            let served: bool = match std.tasks.Task.join<bool, std.tasks.NoError>(move server_task) {
+                .Ok(value) => value,
+                .Err { .. } => false,
+            }
+            (served, body_result)
+        }
+        let (_, quota_ok, signed_out_ok) = outcome
+        assert server_served
+        assert quota_ok
+        assert signed_out_ok
+    }
+}
+
+test "opencode: pure Provider trait contract and disambiguation helpers" {
+    let p: OpenCodeProvider = OpenCodeProvider.new_default()
+    assert types.Provider.kind(p) == .Opencode
+    let caps: types.Capabilities = types.Provider.capabilities(p)
+    assert caps.persistent_sessions && caps.supports_images && !caps.supports_mcp
+    assert types.Provider.passive_quota(p) is .None
+    let model_ref: ModelRef = split_model_ref("opencode-go/deepseek-v4.1-flash", "opencode-go") ?? ModelRef {}
+    assert model_ref.provider_id == "opencode-go" && model_ref.model_id == "deepseek-v4.1-flash"
+    let bare: ModelRef = split_model_ref("bare-model", "opencode-go") ?? ModelRef {}
+    assert bare.provider_id == "opencode-go" && bare.model_id == "bare-model"
+    assert basic_auth_header("secret") == "Basic b3BlbmNvZGU6c2VjcmV0"
+    assert location_query("/tmp/a b") == "?location%5Bdirectory%5D=%2Ftmp%2Fa%20b"
+    assert parse_base_url_port("http://127.0.0.1:4096") == 4096u16
+    assert parse_base_url_port("http://localhost") == 4096u16
+    assert truncate_chars("abcdef", 5) == "ab..."
+    assert one_line("  a \n b  ") == "a b"
+    // The pure trait methods that touch IO fail unsupported until the
+    // capability-bearing free/inherent methods are used.
+    let no_models_ok: bool = try {
+        let _: Vec<types.ModelInfo> = types.Provider.models(mut p, "/tmp")?
+        false
+    } catch {
+        types.ProviderError { kind, .. } => kind is .NoModels
+    }
+    assert no_models_ok
+    types.Provider.close(move p) ?? ()
+}

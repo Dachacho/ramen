@@ -1,0 +1,524 @@
+namespace workspace_ops
+
+pub const MAX_GIT_STATUS_BYTES: u64 = 256 << 10
+pub const MAX_GIT_DIFF_BYTES: u64 = 1 << 20
+pub const MAX_GIT_AUX_BYTES: u64 = 64 << 10
+pub const MAX_DIFF_FILES: u64 = 1000
+pub const MAX_UNTRACKED_TOTAL: u64 = 4 << 20
+
+/// Internal result of one bounded git subprocess.
+pub struct GitRun {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub ok: bool = false
+    pub exit_code: i32 = -1
+    pub truncated: bool = false
+    pub timed_out: bool = false
+}
+
+priv fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -(number.to_i32()),
+        .Unknown => -1,
+    }
+}
+
+priv fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') {
+        end -= 1
+    }
+    slice_owned(s, 0, end)
+}
+
+priv fn trim_trailing_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    slice_owned(s, 0, end)
+}
+
+priv fn bounded_prefix(s: str, max_bytes: u64) -> (str, bool) {
+    let n = s.len()
+    if n <= max_bytes {
+        return (s.clone(), false)
+    }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    (slice_owned(s, 0, cut), true)
+}
+
+priv fn join_strings(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if first {
+            first = false
+        } else {
+            out.push(sep)
+        }
+        out.push(item)
+    }
+    out
+}
+
+priv fn str_in_list(value: str, list: Vec<str>) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_user_action_command(command: str) -> bool {
+    command == "add" || command == "commit" || command == "push" || command == "merge"
+}
+
+priv fn is_no_filter_command(command: str) -> bool {
+    if command == "check-ref-format" { return true }
+    if command == "config" { return true }
+    if command == "for-each-ref" { return true }
+    if command == "merge-base" { return true }
+    if command == "remote" { return true }
+    if command == "rev-list" { return true }
+    if command == "rev-parse" { return true }
+    if command == "show-ref" { return true }
+    if command == "symbolic-ref" { return true }
+    if command == "branch" { return true }
+    if command == "log" { return true }
+    false
+}
+
+priv fn is_trusted_filter_command(value: str) -> bool {
+    value == "git-lfs clean -- %f" || value == "git-lfs smudge -- %f" || value == "git-lfs filter-process"
+}
+
+/// Runs git with a fully built argv (never through a shell) and bounded capture.
+priv fn exec_git_raw(full_args: Vec<str>, max_bytes: u64, label_args: Vec<str>) -> GitRun needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    for arg in full_args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => {
+            fail Error { kind: .Other, message: "git ${join_strings(label_args, " ")}: $e" }
+        }
+    }
+    let (stdout, out_truncated) = bounded_prefix(out.stdout, max_bytes)
+    let (stderr, _) = bounded_prefix(out.stderr, MAX_GIT_AUX_BYTES)
+    let code = exit_code_of(out.status)
+    GitRun {
+        stdout: trim_trailing_newlines(stdout),
+        stderr: trim_trailing_spaces(stderr),
+        ok: code == 0 && !out.timed_out,
+        exit_code: code,
+        truncated: out_truncated,
+        timed_out: out.timed_out,
+    }
+}
+
+/// Lists repository-configured filter drivers that are not stock git-lfs.
+priv fn git_untrusted_filters(cwd: str) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let full: Vec<str> = [
+        "-C", cwd.clone(),
+        "-c", "core.fsmonitor=false",
+        "-c", "safe.bareRepository=explicit",
+        "config", "--null", "--get-regexp", r"^filter\.",
+    ]
+    let label: Vec<str> = ["config", "--null", "--get-regexp"]
+    let run = exec_git_raw(full, MAX_GIT_AUX_BYTES, label)?
+    let names: Vec<str> = []
+    if !run.ok {
+        return names
+    }
+    for entry in run.stdout.split("\x00") {
+        if entry.is_empty() {
+            continue
+        }
+        let newline = match (try { entry.find("\n")? } catch { std.NotFound { .. } => 0 }) { 0 => continue, v => v }
+        let key = slice_owned(entry, 0, newline)
+        let value = slice_owned(entry, newline + 1, entry.len())
+        if !key.starts_with("filter.") {
+            continue
+        }
+        let rest = slice_owned(key, 7, key.len())
+        let dot = last_index_of_byte(rest, '.')
+        let dot_idx = match dot {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if dot_idx == 0 {
+            continue
+        }
+        let name = slice_owned(rest, 0, dot_idx)
+        let variable = slice_owned(rest, dot_idx + 1, rest.len())
+        if variable != "clean" && variable != "smudge" && variable != "process" {
+            continue
+        }
+        let trimmed_value = value.trim()
+        if trimmed_value.is_empty() || is_trusted_filter_command(trimmed_value) {
+            continue
+        }
+        if str_in_list(name, names) {
+            continue
+        }
+        if name.contains("=") || name.contains("\x00") || name.contains("\n") {
+            fail Error { kind: .Conflict, message: "refusing repository filter driver \"$name\"" }
+        }
+        names.push(name)
+    }
+    names
+}
+
+/// Computes safety `-c` overrides for a git invocation.
+pub fn git_safety_args(cwd: str, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let base: Vec<str> = [
+        "-c", "core.fsmonitor=false",
+        "-c", "safe.bareRepository=explicit",
+    ]
+    if args.is_empty() {
+        return base
+    }
+    let command = args[0]
+    if is_user_action_command(command) {
+        return base
+    }
+    let safety = base
+    safety.push("-c")
+    safety.push("core.hooksPath=/dev/null")
+    if is_no_filter_command(command) {
+        return safety
+    }
+    let filters = git_untrusted_filters(cwd)?
+    for name in filters {
+        safety.push("-c")
+        safety.push("filter.$name.clean=")
+        safety.push("-c")
+        safety.push("filter.$name.smudge=")
+        safety.push("-c")
+        safety.push("filter.$name.process=")
+        safety.push("-c")
+        safety.push("filter.$name.required=false")
+    }
+    safety
+}
+
+/// Runs git and returns raw bounded result even on nonzero exit.
+pub fn git_run_bounded(cwd: str, max_bytes: u64, args: Vec<str>) -> GitRun needs { std.sys.Process } fails { Error } {
+    let label = args.clone()
+    let safety = git_safety_args(cwd, args)?
+    let full: Vec<str> = ["-C", cwd.clone()]
+    for a in safety {
+        full.push(a.clone())
+    }
+    for a in label {
+        full.push(a.clone())
+    }
+    exec_git_raw(full, max_bytes, label)?
+}
+
+/// Runs git (aux cap) and fails on nonzero exit.
+pub fn git_run(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let label = args.clone()
+    let run = git_run_bounded(cwd, MAX_GIT_AUX_BYTES, args)?
+    if !run.ok {
+        let joined = join_strings(label, " ")
+        if !run.stderr.is_empty() {
+            fail Error { kind: .Other, message: "git $joined: ${run.stderr}" }
+        }
+        fail Error { kind: .Other, message: "git $joined: exit ${run.exit_code}" }
+    }
+    run.stdout
+}
+
+priv fn git_succeeds(cwd: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let run = try {
+        git_run_bounded(cwd, MAX_GIT_AUX_BYTES, args)?
+    } catch {
+        Error { .. } => return false,
+    }
+    run.ok
+}
+
+pub fn git_head_commit(cwd: str) -> str needs { std.sys.Process } fails { Error } {
+    git_run(cwd, ["rev-parse", "--verify", "HEAD"])?.trim()
+}
+
+/// Checked-out branch of cwd, or empty for detached HEAD / non-git.
+pub fn current_branch(cwd: str) -> str needs { std.sys.Process } {
+    let run = try {
+        git_run_bounded(cwd, MAX_GIT_AUX_BYTES, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    } catch {
+        Error { .. } => return "",
+    }
+    if !run.ok {
+        return ""
+    }
+    let name = run.stdout.trim()
+    if name.is_empty() || name == "HEAD" {
+        ""
+    } else {
+        name
+    }
+}
+
+/// Resolves the main checkout for any repository or linked worktree.
+pub fn worktree_source_repo(cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let common = git_run(cwd, ["rev-parse", "--git-common-dir"])?.trim()
+    if common.is_empty() {
+        fail Error { kind: .Conflict, message: "worktree: empty git common dir" }
+    }
+    let absolute = if std.path.is_abs(common) {
+        common
+    } else {
+        join_path(cwd, common)
+    }
+    let clean = std.path.normalize(absolute)
+    let repo = dir_name(clean)
+    if repo == clean {
+        fail Error { kind: .Conflict, message: "worktree: cannot resolve repository for \"$cwd\"" }
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        std.sys.IoError { .. } => return repo,
+    }
+    if resolved == repo {
+        return cwd.clone()
+    }
+    repo
+}
+
+pub fn validate_worktree_branch(repo: str, branch: str) -> () needs { std.sys.Process } fails { Error } {
+    if branch.trim().is_empty() {
+        fail Error { kind: .Invalid, message: "worktree: branch name is empty" }
+    }
+    if branch.starts_with("-") {
+        fail Error { kind: .Invalid, message: "worktree: invalid branch \"$branch\": must not start with '-'" }
+    }
+    if contains_any_control(branch) {
+        fail Error { kind: .Invalid, message: "worktree: invalid branch \"$branch\": contains control characters" }
+    }
+    let run = git_run_bounded(repo, MAX_GIT_AUX_BYTES, ["check-ref-format", "--branch", branch.clone()])?
+    if !run.ok {
+        fail Error { kind: .Invalid, message: "worktree: invalid branch \"$branch\": ${run.stderr}" }
+    }
+}
+
+priv fn read_env_source(path: str) -> Option<(Vec<u8>, u32)> needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if info.kind != .File {
+        return .None
+    }
+    if info.len > 1 << 20 {
+        return .None
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, 1 << 20)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let mode = (info.mode & 0o777).to_u32()
+    .Some((bytes.into_vec(), mode))
+}
+
+priv fn write_new_file_exact(path: str, mode: u32, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Fs.remove(path) ?? ()
+    }
+    ok
+}
+
+/// Best-effort copies top-level gitignored .env* files into a new worktree.
+pub fn copy_ignored_env_files(repo: str, dest: str) -> () needs { std.sys.Process, std.sys.Fs } {
+    let top = git_run(repo, ["rev-parse", "--show-toplevel"]) ?? ""
+    if top.is_empty() {
+        return
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(top) ?? []
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with(".env") {
+            continue
+        }
+        let src = join_path(top, name)
+        let copied = match read_env_source(src) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let (bytes, mode) = copied
+        if !git_succeeds(top, ["check-ignore", "-q", "--", name.clone()]) {
+            continue
+        }
+        let dst = join_path(dest, name)
+        if !write_new_file_exact(dst, mode, bytes.view_of()) {
+            continue
+        }
+        if !git_succeeds(dest, ["check-ignore", "-q", "--", name.clone()]) {
+            std.sys.Fs.remove(dst) ?? ()
+        }
+    }
+}
+
+/// Creates or attaches a worktree for branch at dest, copying ignored env files.
+pub fn worktree_add(repo: str, branch: str, dest: str) -> () needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    validate_worktree_branch(repo, branch)?
+    let parent = dir_name(dest)
+    if parent != "." && parent != "/" && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail Error { kind: .Other, message: "worktree: create parent dir: $e" }
+        }
+    }
+    git_succeeds(repo, ["worktree", "prune"])
+    let ref = "refs/heads/$branch"
+    let exists_run = git_run_bounded(repo, MAX_GIT_AUX_BYTES, ["show-ref", "--verify", "--quiet", ref.clone()])?
+    if !exists_run.ok && exists_run.exit_code != 1 {
+        fail Error { kind: .Other, message: "git show-ref: ${exists_run.stderr}" }
+    }
+    if !exists_run.ok {
+        let created = try {
+            git_run(repo, ["worktree", "add", "-b", branch.clone(), "--", dest.clone()])?
+        } catch {
+            e => fail e
+        }
+        let _ = created
+        copy_ignored_env_files(repo, dest)
+        return
+    }
+    let added = try {
+        git_run(repo, ["worktree", "add", "--", dest.clone(), branch.clone()])?
+    } catch {
+        e => {
+            let path = git_run(repo, ["for-each-ref", "--format=%(worktreepath)", ref.clone()]) ?? ""
+            if !path.trim().is_empty() {
+                fail Error {
+                    kind: .Conflict,
+                    message: "worktree: branch \"$branch\" is already checked out at \"${path.trim()}\": ${e.message}",
+                }
+            }
+            fail e
+        }
+    }
+    let _ = added
+    copy_ignored_env_files(repo, dest)
+}
+
+/// Removes a clean managed worktree; dirty/untracked worktrees are preserved with an error.
+pub fn remove_worktree_from(repo: str, dest: str, auto_branch: str) -> () needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let exists = try {
+        std.sys.Fs.lstat(dest)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { .. } => true,
+    }
+    if !exists {
+        if !repo.is_empty() {
+            git_succeeds(repo, ["worktree", "prune"])
+        }
+        return
+    }
+    let source = if repo.is_empty() {
+        worktree_source_repo(dest)?
+    } else {
+        repo.clone()
+    }
+    let status = try {
+        git_run(dest, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?
+    } catch {
+        e => fail Error { kind: .Conflict, message: "git status: ${e.message}" }
+    }
+    if !status.is_empty() {
+        fail Error { kind: .Conflict, message: "local changes or untracked files" }
+    }
+    try {
+        git_run(source, ["worktree", "remove", "--force", dest.clone()])?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message }
+    }
+    git_succeeds(source, ["worktree", "prune"])
+    if auto_branch.starts_with("ramen/") || auto_branch.starts_with("acp/") {
+        let _ = git_succeeds(source, ["branch", "-d", "--", auto_branch.clone()])
+    }
+}
+
+/// Makes a branch safe to use as one filesystem path component.
+pub fn sanitize_branch(branch: str) -> str {
+    let out = ""
+    for c in branch.trim().chars() {
+        if c == '/' || c == '\\' || c == ' ' || c == ':' {
+            out.push("-")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out = out.replace("..", ".")
+    let start: u64 = 0
+    let end = out.len()
+    while start < end && (out.byte(start) == '-' || out.byte(start) == '.') {
+        start += 1
+    }
+    let e = end
+    while e > start && (out.byte(e - 1) == '-' || out.byte(e - 1) == '.') {
+        e -= 1
+    }
+    let result = slice_owned(out, start, e)
+    if result.is_empty() {
+        "worktree"
+    } else {
+        result
+    }
+}
+
+/// Resolves base branch: parent checkout branch, origin/HEAD, then main/master.
+pub fn base_branch(cwd: str, worktree_repo: Option<str>, worktree_branch: Option<str>) -> str needs { std.sys.Process } {
+    if worktree_branch is .Some(_) {
+        if worktree_repo is .Some(repo) {
+            let branch = current_branch(repo)
+            if !branch.is_empty() {
+                return branch
+            }
+        }
+    }
+    let sym = git_run(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) ?? ""
+    if !sym.is_empty() {
+        if sym.starts_with("origin/") {
+            return slice_owned(sym, 7, sym.len())
+        }
+        return sym
+    }
+    for name in ["main", "master"] {
+        if git_succeeds(cwd, ["show-ref", "--verify", "--quiet", "refs/heads/$name"]) {
+            return name.clone()
+        }
+    }
+    ""
+}

@@ -1,0 +1,1017 @@
+namespace store
+
+priv fn new_thread(s: Store, cwd: str) -> types.Thread needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.create_thread(CreateThreadParams { cwd: cwd.clone() })? 
+}
+
+priv fn new_thread_title(s: Store, cwd: str, title: str) -> types.Thread needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.create_thread(CreateThreadParams { cwd: cwd.clone(), title: title.clone() })? 
+}
+
+priv fn append_user(s: Store, thread_id: str, content: str) -> types.Message needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.append_message(AppendMessageParams {
+        thread_id: thread_id.clone(),
+        role: types.MessageRole.User,
+        content: content.clone(),
+    })?
+}
+
+priv fn append_assistant(s: Store, thread_id: str, content: str) -> types.Message needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.append_message(AppendMessageParams {
+        thread_id: thread_id.clone(),
+        role: types.MessageRole.Assistant,
+        content: content.clone(),
+    })?
+}
+
+test "open configures pragmas, creates schema, and reopens idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-open")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = open(db_path)?;
+
+            let p = s.pragmas()?;
+            assert p.journal_mode == "wal";
+            assert p.foreign_keys == 1i64;
+            assert p.busy_timeout == 5000i64;
+
+            let version_count = sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])?;
+            assert version_count == 14i64;
+            let table_count = sql.scalar<i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('threads','messages','message_attachments','thread_sessions','queued_prompts','checkpoints','app_prefs','usage_events','settings','provider_quotas')",
+                [],
+            )?;
+            assert table_count == 10i64;
+
+            let th = new_thread_title(s, "/work", "persisted")?;
+            let again = open(db_path)?;
+            let got = again.get_thread(th.id)?;
+            assert got.title == "persisted";
+            let version_count = sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])?;
+            assert version_count == 14i64;
+            let max_version = sql.scalar<i64>("SELECT MAX(version) FROM schema_migrations", [])?;
+            assert max_version == 14i64;
+        }
+    }
+}
+
+test "open migrates a pre-populated v9 Go database and backfills sessions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-v9")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")?;
+            for version in 1u64..=9u64 {
+                for stmt in migration_statements(version) {
+                    sql.exec_script(stmt)?
+                }
+                sql.exec("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", [sql.int(version.to_i64()), sql.int(1000i64)])?
+            }
+            let _ = sql.exec(
+                """
+                INSERT INTO threads (id, title, cwd, active_provider, active_model,
+                    opencode_session_id, acp_session_id, opencode_synced_seq, acp_synced_seq, status, created_at, updated_at)
+                VALUES
+                    ('t1','T1','/work','opencode','m','ses_oc',NULL,3,0,'idle',1,10),
+                    ('t2','T2','/work','acp','m',NULL,'acp_1',0,2,'idle',2,20),
+                    ('t4','T4','/work','opencode','m',NULL,NULL,0,0,'idle',4,40),
+                    ('t5','T5','/work','opencode','m',NULL,NULL,5,0,'idle',5,50)
+                """,
+                [],
+            )?;
+        }
+
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = open(db_path)?;
+            let p = s.pragmas()?;
+            assert p.journal_mode == "wal";
+            assert p.foreign_keys == 1i64;
+            let idx = sql.scalar_opt<str>(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_thread_sessions_lookup'",
+                [],
+            )?;
+            match idx {
+                .Some(name) => assert name == "idx_thread_sessions_lookup",
+                .None => assert false,
+            }
+            let rows = sql.query_as<MigrationRow>(
+                "SELECT version FROM schema_migrations ORDER BY version ASC",
+                [],
+            )?;
+            assert rows.len() == 14u64;
+            let sess1 = s.get_provider_session("t1", types.ProviderKind.Opencode)?;
+            assert sess1.0 == "ses_oc";
+            assert sess1.1 == 3i64;
+            let sess2 = s.get_provider_session("t2", types.ProviderKind.Acp)?;
+            assert sess2.0 == "acp_1";
+            assert sess2.1 == 2i64;
+            let sess4 = s.get_provider_session("t4", types.ProviderKind.Opencode)?;
+            assert sess4.0 == "";
+            assert sess4.1 == 0i64;
+            let sess5 = s.get_provider_session("t5", types.ProviderKind.Opencode)?;
+            assert sess5.0 == "";
+            assert sess5.1 == 0i64;
+            let listed = s.list_threads()?;
+            assert listed.len() == 4u64;
+        }
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct MigrationRow {
+    priv version: i64,
+}
+
+test "advisory lock is exclusive until closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-lock")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        let lock = lock_exclusive(path)?;
+        match (try lock_exclusive(path)) {
+            .Ok(other) => {
+                other.close();
+                assert false
+            }
+            .Err(e) => assert e == Error.Locked,
+        }
+        lock.close();
+        let again = lock_exclusive(path)?;
+        again.close();
+    }
+}
+
+test "thread CRUD defaults, updates, lists, and cascade delete" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-threads")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+
+            let minimal = s.create_thread(CreateThreadParams { cwd: "  /work  " })?;
+            assert minimal.title == "New Thread";
+            assert minimal.cwd == "/work";
+            assert minimal.active_provider == types.ProviderKind.Opencode;
+            assert minimal.active_model == DEFAULT_OPENCODE_MODEL;
+            assert minimal.status == STATUS_IDLE;
+            assert minimal.child_count == 0i64;
+            assert minimal.resolved_at is .None;
+
+            let acp = s.create_thread(CreateThreadParams {
+                cwd: "/work",
+                active_provider: types.ProviderKind.Acp,
+                title: "  ACP  ",
+            })?;
+            assert acp.title == "ACP";
+            assert acp.active_model == DEFAULT_ACP_MODEL;
+
+            match (try s.create_thread(CreateThreadParams { cwd: "   " })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Invalid { .. },
+            }
+            match (try s.create_thread(CreateThreadParams { cwd: "/work", status: "sleeping" })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Invalid { .. },
+            }
+
+            let parent = s.create_thread(CreateThreadParams {
+                title: "Parent",
+                cwd: "/work",
+                worktree_branch: "feature/x",
+                worktree_repo: "/src/repo",
+                worktree_base: "abc123",
+            })?;
+            let child = s.create_thread(CreateThreadParams {
+                title: "Child",
+                cwd: "/work/sub",
+                parent_thread_id: parent.id.clone(),
+            })?;
+            let fetched_parent = s.get_thread(parent.id)?;
+            assert fetched_parent.child_count == 1i64;
+            let children = s.list_child_threads(parent.id)?;
+            assert children.len() == 1u64;
+            assert children[0u64].id == child.id;
+            let top = s.list_threads()?;
+            assert top.len() == 3u64;
+            for t in top {
+                assert t.parent_thread_id is .None
+            }
+
+            let updated = s.update_thread(parent.id, UpdateThreadParams {
+                title: .Some("Renamed"),
+                active_provider: .Some(types.ProviderKind.Codex),
+                active_model: .Some("gpt-5"),
+                status: .Some(STATUS_RUNNING),
+                resolved: .Some(true),
+            })?;
+            assert updated.title == "Renamed";
+            assert updated.active_provider == types.ProviderKind.Codex;
+            assert updated.active_model == "gpt-5";
+            assert updated.status == STATUS_RUNNING;
+            assert updated.resolved;
+            assert updated.resolved_at is .Some(_);
+
+            let cleared = s.update_thread(parent.id, UpdateThreadParams {
+                worktree_branch: .Some("   "),
+                resolved: .Some(false),
+            })?;
+            assert cleared.worktree_branch is .None;
+            assert !cleared.resolved;
+            assert cleared.resolved_at is .None;
+
+            let noop = s.update_thread(parent.id, UpdateThreadParams {})?;
+            assert noop.title == "Renamed";
+            match (try s.update_thread("thr_missing", UpdateThreadParams { title: .Some("x") })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.get_thread("thr_missing")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+
+            let before_updated = cleared.updated_at;
+            s.set_thread_worktree_repo(parent.id, "  /src/main  ")?;
+            let backfilled = s.get_thread(parent.id)?;
+            assert backfilled.worktree_repo is .Some("/src/main");
+            assert backfilled.updated_at == before_updated;
+
+            let cwds = s.list_thread_cwds()?;
+            assert cwds.contains("/work");
+            assert cwds.contains("/work/sub");
+
+            s.set_thread_status(minimal.id, STATUS_RUNNING)?;
+            let reset_count = s.reset_running_threads()?;
+            assert reset_count == 2i64;
+            let reset_thread = s.get_thread(minimal.id)?;
+            assert reset_thread.status == STATUS_ERROR;
+            assert s.reset_running_threads()? == 0i64;
+
+            let msg = append_user(s, parent.id, "hello")?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: parent.id.clone(),
+                role: types.MessageRole.User,
+                content: "with image",
+                attachments: [StoredAttachment {
+                    id: "att_parent",
+                    name: "a.png",
+                    mime_type: "image/png",
+                    size_bytes: 10i64,
+                    rel_path: "parent/att_parent.png",
+                }],
+            })?;
+            s.enqueue(parent.id, QueuedPrompt { id: "q1", content: "queued" })?;
+            let _ = msg;
+
+            let deleted = s.delete_thread_tree(parent.id)?;
+            assert deleted.len() == 2u64;
+            match (try s.get_thread(parent.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.get_message(parent.id, msg.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.get_attachment(parent.id, "att_parent")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            let queue_after = s.list_queue(parent.id)?;
+            assert queue_after.len() == 0u64;
+            match (try s.delete_thread_tree(parent.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+        }
+    }
+}
+
+test "provider sessions, arbitrary provider rows, clearing, and lookup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-sessions")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work")?;
+            let other = new_thread(s, "/work")?;
+
+            match (try s.get_provider_session("thr_missing", types.ProviderKind.Opencode)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            let fresh = s.get_provider_session(th.id, types.ProviderKind.Claude)?;
+            assert fresh.0 == "";
+            assert fresh.1 == 0i64;
+
+            s.set_provider_session(th.id, types.ProviderKind.Opencode, "oc-ses")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Opencode, 4i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Acp, "acp-ses")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Acp, 3i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Codex, "codex-ses")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Codex, 2i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Claude, "claude-ses")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Claude, 1i64)?;
+            s.set_provider_session(other.id, types.ProviderKind.Opencode, "other-ses")?;
+
+            let oc = s.get_provider_session(th.id, types.ProviderKind.Opencode)?;
+            assert oc.0 == "oc-ses";
+            assert oc.1 == 4i64;
+            let cl = s.get_provider_session(th.id, types.ProviderKind.Claude)?;
+            assert cl.0 == "claude-ses";
+            assert cl.1 == 1i64;
+
+            let by_session = s.get_thread_by_provider_session(types.ProviderKind.Claude, "claude-ses")?;
+            assert by_session.id == th.id;
+            let by_legacy = s.get_thread_by_provider_session(types.ProviderKind.Acp, "acp-ses")?;
+            assert by_legacy.id == th.id;
+            match (try s.get_thread_by_provider_session(types.ProviderKind.Claude, "missing")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            // Remove the thread_sessions row to prove legacy column fallback.
+            let _ = sql.exec("DELETE FROM thread_sessions WHERE thread_id = ? AND provider = 'acp'", [sql.text(th.id)])?;
+            let fallback = s.get_thread_by_provider_session(types.ProviderKind.Acp, "acp-ses")?;
+            assert fallback.id == th.id;
+
+            // Clearing keeps the cursor in the table but reports empty session/0.
+            s.clear_provider_sessions(types.ProviderKind.Claude)?;
+            let cleared = s.get_provider_session(th.id, types.ProviderKind.Claude)?;
+            assert cleared.0 == "";
+            assert cleared.1 == 0i64;
+            let stored = sql.scalar_opt<i64>(
+                "SELECT synced_seq FROM thread_sessions WHERE thread_id = ? AND provider = 'claude'",
+                [sql.text(th.id)],
+            )?;
+            assert stored is .Some(1i64);
+
+            s.clear_provider_session_ids(types.ProviderKind.Opencode, ["oc-ses"])?;
+            let oc_cleared = s.get_provider_session(th.id, types.ProviderKind.Opencode)?;
+            assert oc_cleared.0 == "";
+            let other_ses = s.get_provider_session(other.id, types.ProviderKind.Opencode)?;
+            assert other_ses.0 == "other-ses";
+
+            s.set_provider_session(th.id, types.ProviderKind.Acp, "acp-2")?;
+            s.clear_acp_sessions()?;
+            assert s.get_provider_session(th.id, types.ProviderKind.Acp)?.0 == "";
+
+            match (try s.set_synced_seq(th.id, types.ProviderKind.Codex, -1i64)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Invalid { .. },
+            }
+        }
+    }
+}
+
+test "messages, attachments, and paged history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-messages")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work")?;
+            let other = new_thread(s, "/work")?;
+
+            let first = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                provider: .Some(types.ProviderKind.Opencode),
+                model: " model-x ",
+                content: "first",
+                attachments: [
+                    StoredAttachment {
+                        id: "att_b",
+                        name: " b.png ",
+                        mime_type: " image/png ",
+                        size_bytes: 20i64,
+                        rel_path: "thr/att_b.png",
+                    },
+                    StoredAttachment {
+                        id: "att_a",
+                        name: "a.png",
+                        mime_type: "image/png",
+                        size_bytes: 10i64,
+                        rel_path: "thr/att_a.png",
+                    },
+                ],
+            })?;
+            assert first.seq == 1i64;
+            assert first.model == "model-x";
+            assert first.attachments.len() == 2u64;
+
+            let second = append_assistant(s, th.id, "second")?;
+            assert second.seq == 2i64;
+            let third = append_user(s, th.id, "third")?;
+            assert third.seq == 3i64;
+
+            let all = s.list_messages(th.id)?;
+            assert all.len() == 3u64;
+            assert all[0u64].seq == 1i64;
+            assert all[1u64].content == "second";
+            assert all[2u64].seq == 3i64;
+            assert all[0u64].attachments.len() == 2u64;
+
+            let got = s.get_message(th.id, first.id)?;
+            assert got.content == "first";
+            assert got.attachments.len() == 2u64;
+            let att = s.get_attachment(th.id, "att_a")?;
+            assert att.rel_path == "thr/att_a.png";
+            assert att.name == "a.png";
+            match (try s.get_attachment(other.id, "att_a")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.get_message(other.id, first.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+
+            s.update_message_content(second.id, "edited")?;
+            assert s.get_message(th.id, second.id)?.content == "edited";
+            match (try s.update_message_content("msg_missing", "x")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+
+            // 160 messages -> pages of 75, ascending, before cursor excludes it.
+            let big = new_thread(s, "/big")?;
+            let ids: Vec<str> = [];
+            let n = 0u64;
+            while n < 160u64 {
+                let m = append_assistant(s, big.id, "message-${n}")?;
+                ids.push(m.id.clone());
+                n += 1u64
+            }
+            let page1 = s.message_page(big.id, 0i64)?;
+            assert page1.1;
+            assert page1.0.len() == 75u64;
+            assert page1.0[0u64].seq == 86i64;
+            assert page1.0[74u64].seq == 160i64;
+            assert page1.0[0u64].seq < page1.0[74u64].seq;
+
+            let page2 = s.message_page(big.id, page1.0[0u64].seq)?;
+            assert page2.1;
+            assert page2.0.len() == 75u64;
+            assert page2.0[0u64].seq == 11i64;
+            assert page2.0[74u64].seq == 85i64;
+
+            let page3 = s.message_page(big.id, page2.0[0u64].seq)?;
+            assert !page3.1;
+            assert page3.0.len() == 10u64;
+            assert page3.0[0u64].seq == 1i64;
+            assert page3.0[9u64].seq == 10i64;
+
+            let exact = new_thread(s, "/exact")?;
+            let j = 0u64;
+            while j < 75u64 {
+                let _ = append_assistant(s, exact.id, "m-${j}")?;
+                j += 1u64
+            }
+            let exact_page = s.message_page(exact.id, 0i64)?;
+            assert !exact_page.1;
+            assert exact_page.0.len() == 75u64;
+
+            // Page hydration keeps attachments for messages in the page only.
+            let att_thread = new_thread(s, "/att")?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: att_thread.id.clone(),
+                role: types.MessageRole.User,
+                content: "old attachment",
+                attachments: [StoredAttachment {
+                    id: "att_page",
+                    name: "p.png",
+                    mime_type: "image/png",
+                    size_bytes: 7i64,
+                    rel_path: "att/p.png",
+                }],
+            })?;
+            let a = 0u64;
+            while a < 79u64 {
+                let _ = append_assistant(s, att_thread.id, "plain")?;
+                a += 1u64
+            }
+            let first_page = s.message_page(att_thread.id, 0i64)?;
+            assert first_page.1;
+            assert first_page.0.len() == 75u64;
+            let mut_att_count = 0u64;
+            let fp_idx = 0u64;
+            while fp_idx < first_page.0.len() {
+                mut_att_count += first_page.0[fp_idx].attachments.len();
+                fp_idx += 1u64
+            }
+            assert mut_att_count == 0u64;
+            let older_page = s.message_page(att_thread.id, first_page.0[0u64].seq)?;
+            assert !older_page.1;
+            assert older_page.0.len() == 5u64;
+            assert older_page.0[0u64].attachments.len() == 1u64;
+            assert older_page.0[0u64].attachments[0u64].id == "att_page";
+        }
+    }
+}
+
+test "queue atomic pop, restore paused, JSON compatibility, edit, reorder, clear" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-queue")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work")?;
+
+            s.enqueue(th.id, QueuedPrompt {
+                id: "q1",
+                content: "first",
+                provider: .Some(types.ProviderKind.Acp),
+                model: "m1",
+                created_at: 100i64,
+                attachments: [QueueAttachment {
+                    id: "att_q",
+                    name: "q.png",
+                    mime_type: "image/png",
+                    rel_path: "thr/q.png",
+                }],
+                model_mentions: [types.ModelMention {
+                    token: "@m",
+                    provider: types.ProviderKind.Opencode,
+                    model: "mm",
+                    label: "M",
+                }],
+            })?;
+            s.enqueue(th.id, QueuedPrompt { id: "q2", content: "second", created_at: 101i64 })?;
+
+            // Go JSON field names are stored for compatibility.
+            let raw = sql.scalar<Vec<u8>>(
+                "SELECT attachments FROM queued_prompts WHERE thread_id = ? AND id = 'q1'",
+                [sql.text(th.id)],
+            )?;
+            let text = std.bytes.to_str(raw)?;
+            assert text.contains("\"ID\":\"att_q\"");
+            assert text.contains("\"RelPath\":\"thr/q.png\"");
+            let mentions = sql.scalar<str>(
+                "SELECT model_mentions FROM queued_prompts WHERE thread_id = ? AND id = 'q1'",
+                [sql.text(th.id)],
+            )?;
+            assert mentions.contains("\"token\":\"@m\"");
+
+            let restored = s.restore_queue(th.id)?;
+            assert restored.paused;
+            assert restored.items.len() == 2u64;
+            assert restored.items[0u64].id == "q1";
+            assert restored.items[0u64].attachments.len() == 1u64;
+            assert restored.items[0u64].model_mentions.len() == 1u64;
+            assert (restored.items[0u64].provider ?? types.ProviderKind.Opencode) == types.ProviderKind.Acp;
+
+            s.edit_queued(th.id, "q2", "second-edited", .Some(types.ProviderKind.Codex), "gpt")?;
+            let items = s.list_queue(th.id)?;
+            assert items[1u64].content == "second-edited";
+            assert items[1u64].model == "gpt";
+
+            // Valid permutation updates positions; stale order returns Conflict.
+            s.reorder_queue(th.id, ["q2", "q1"])?;
+            assert s.list_queue(th.id)?[0u64].id == "q2";
+            match (try s.reorder_queue(th.id, ["q1", "q1"])) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Conflict { .. },
+            }
+            assert s.list_queue(th.id)?[0u64].id == "q2";
+            match (try s.reorder_queue(th.id, ["q1"])) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Conflict { .. },
+            }
+            match (try s.reorder_queue(th.id, ["q1", "missing"])) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Conflict { .. },
+            }
+
+            s.remove_queued(th.id, "q2")?;
+            let after_remove = s.list_queue(th.id)?;
+            assert after_remove.len() == 1u64;
+            assert after_remove[0u64].id == "q1";
+
+            // Atomic pop: duplicate attachment fails and leaves the prompt intact.
+            match (try s.append_message(AppendMessageParams {
+                queue_id: "q1",
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                content: "dispatch",
+                attachments: [
+                    StoredAttachment { id: "dup" },
+                    StoredAttachment { id: "dup" },
+                ],
+            })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Conflict { .. },
+            }
+            assert s.list_queue(th.id)?.len() == 1u64;
+            assert s.list_messages(th.id)?.len() == 0u64;
+
+            let dispatched = s.append_message(AppendMessageParams {
+                queue_id: "q1",
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                content: "dispatch",
+            })?;
+            assert dispatched.seq == 1i64;
+            assert s.list_queue(th.id)?.len() == 0u64;
+            assert !s.restore_queue(th.id)?.paused;
+            match (try s.append_message(AppendMessageParams {
+                queue_id: "q1",
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                content: "twice",
+            })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            assert s.list_messages(th.id)?.len() == 1u64;
+
+            s.enqueue(th.id, QueuedPrompt { id: "q3", content: "clear me" })?;
+            s.clear_queue(th.id)?;
+            assert s.list_queue(th.id)?.len() == 0u64;
+            match (try s.enqueue("thr_missing", QueuedPrompt { id: "qx" })) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            // Raw Go-encoded rows (null attachments, empty mentions) decode cleanly.
+            let raw_atts = std.bytes.of_str("null");
+            let _ = sql.exec(
+                "INSERT INTO queued_prompts (thread_id, id, position, content, provider, model, created_at, attachments, model_mentions) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(th.id),
+                    sql.text("go_row"),
+                    sql.text("from go"),
+                    sql.text("opencode"),
+                    sql.text("m"),
+                    sql.int(50i64),
+                    sql.bytes(raw_atts),
+                    sql.text(""),
+                ],
+            )?;
+            let legacy = s.list_queue(th.id)?;
+            assert legacy.len() == 1u64;
+            assert legacy[0u64].id == "go_row";
+            assert legacy[0u64].attachments.len() == 0u64;
+            assert legacy[0u64].model_mentions.len() == 0u64;
+            assert legacy[0u64].provider is .Some(.Opencode);
+            assert s.restore_queue(th.id)?.paused;
+            s.clear_queue(th.id)?;
+            match (try s.edit_queued(th.id, "missing", "x", .None, "")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+        }
+    }
+}
+
+test "edit truncation validates target, preserves kept attachments, and clears sessions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-truncate")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work/truncate")?;
+            let other = new_thread(s, "/work/other")?;
+
+            let before = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                content: "first question",
+                attachments: [StoredAttachment {
+                    id: "att_before",
+                    name: "before.png",
+                    mime_type: "image/png",
+                    size_bytes: 1i64,
+                    rel_path: "thr/before.png",
+                }],
+            })?;
+            let first_answer = append_assistant(s, th.id, "first answer")?;
+            let target = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.User,
+                content: "edit me",
+                attachments: [StoredAttachment {
+                    id: "att_keep",
+                    name: "keep.png",
+                    mime_type: "image/png",
+                    size_bytes: 2i64,
+                    rel_path: "thr/keep.png",
+                }],
+            })?;
+            let _ = append_assistant(s, th.id, "stale answer")?;
+            let later = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.Assistant,
+                content: "later",
+                attachments: [StoredAttachment {
+                    id: "att_later",
+                    name: "later.png",
+                    mime_type: "image/png",
+                    size_bytes: 3i64,
+                    rel_path: "thr/later.png",
+                }],
+            })?;
+            let other_msg = append_user(s, other.id, "other thread")?;
+
+            s.set_provider_session(th.id, types.ProviderKind.Opencode, "oc-s")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Opencode, 4i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Acp, "acp-s")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Acp, 3i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Codex, "codex-s")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Codex, 2i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Claude, "claude-s")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Claude, 1i64)?;
+            s.set_provider_session(other.id, types.ProviderKind.Opencode, "other-s")?;
+
+            match (try s.truncate_messages_from(th.id, before.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotLatestUser,
+            }
+            match (try s.truncate_messages_from(th.id, first_answer.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotUserMessage,
+            }
+            match (try s.truncate_messages_from(th.id, "msg_missing")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.truncate_messages_from(th.id, other_msg.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.truncate_messages_from("thr_missing", target.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            // Earlier target conflicts without mutating transcript or sessions.
+            assert s.list_messages(th.id)?.len() == 5u64;
+            assert s.get_provider_session(th.id, types.ProviderKind.Opencode)?.0 == "oc-s";
+
+            let result = s.truncate_messages_from(th.id, target.id)?;
+            let deleted = result.0;
+            let kept = result.1;
+            assert kept.len() == 1u64;
+            assert kept[0u64].id == "att_keep";
+            assert deleted.len() == 2u64;
+            let has_keep = deleted[0u64].id == "att_keep" || deleted[1u64].id == "att_keep";
+            let has_later = deleted[0u64].id == "att_later" || deleted[1u64].id == "att_later";
+            assert has_keep;
+            assert has_later;
+
+            let remaining = s.list_messages(th.id)?;
+            assert remaining.len() == 2u64;
+            assert remaining[0u64].id == before.id;
+            assert remaining[1u64].id == first_answer.id;
+            assert remaining[0u64].attachments.len() == 1u64;
+            assert remaining[0u64].attachments[0u64].id == "att_before";
+            match (try s.get_attachment(th.id, "att_keep")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.get_attachment(th.id, "att_later")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            let other_after = s.list_messages(other.id)?;
+            assert other_after.len() == 1u64;
+            assert s.get_provider_session(other.id, types.ProviderKind.Opencode)?.0 == "other-s";
+
+            for provider in [
+                types.ProviderKind.Opencode,
+                types.ProviderKind.Acp,
+                types.ProviderKind.Codex,
+                types.ProviderKind.Claude,
+            ] {
+                let session = s.get_provider_session(th.id, provider)?;
+                assert session.0 == "";
+                assert session.1 == 0i64
+            }
+            let dirty = sql.scalar<i64>(
+                "SELECT COUNT(*) FROM thread_sessions WHERE thread_id = ? AND (session_id IS NOT NULL OR synced_seq <> 0)",
+                [sql.text(th.id)],
+            )?;
+            assert dirty == 0i64;
+            let legacy = sql.scalar<i64>(
+                "SELECT COUNT(*) FROM threads WHERE id = ? AND (opencode_session_id IS NOT NULL OR acp_session_id IS NOT NULL OR codex_session_id IS NOT NULL OR opencode_synced_seq <> 0 OR acp_synced_seq <> 0 OR codex_synced_seq <> 0)",
+                [sql.text(th.id)],
+            )?;
+            assert legacy == 0i64;
+            let handoff = s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert handoff.contains("first question");
+            assert handoff.contains("first answer");
+            assert !handoff.contains("edit me");
+            assert !handoff.contains("stale answer");
+            assert later.seq > target.seq;
+
+            // Race/conflict: appending a new user message invalidates the target.
+            let newest_target = append_user(s, th.id, "latest edit")?;
+            let newest_changed = append_assistant(s, th.id, "answer")?;
+            let _ = newest_changed;
+            let _ = append_user(s, th.id, "newer user")?;
+            match (try s.truncate_messages_from(th.id, newest_target.id)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotLatestUser,
+            }
+            let after_conflict = s.list_messages(th.id)?;
+            assert after_conflict.len() == 5u64;
+        }
+    }
+}
+
+test "checkpoints, prefs, settings, quotas, and usage summaries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store-misc")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work")?;
+
+            let record = types.CheckpointRecord {
+                id: "cp_1",
+                seq: 2i64,
+                state: "state-hash",
+                changes: .Some([types.CheckpointChange {
+                    path: "a.txt",
+                    before: types.CheckpointFile { hash: "h1", mode: 420u32 },
+                    after: types.CheckpointFile { hash: "h2", mode: 420u32 },
+                }]),
+                undo: false,
+                pending: false,
+                notice: "ok",
+                skipped: 1i64,
+            };
+            s.put_checkpoint("root-a", th.id, record)?;
+            let got_record = s.get_checkpoint("root-a")?;
+            assert got_record == record;
+            let for_thread = s.checkpoint_for_thread(th.id)?;
+            assert for_thread is .Some(_);
+            match for_thread {
+                .Some(value) => {
+                    assert value.0 == "root-a";
+                    assert value.1.id == "cp_1"
+                }
+                .None => assert false,
+            }
+            match (try s.get_checkpoint("root-missing")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            // Upsert by root replaces the record.
+            s.put_checkpoint("root-a", th.id, types.CheckpointRecord {
+                id: "cp_2",
+                seq: 3i64,
+                state: "state-2",
+            })?;
+            assert s.get_checkpoint("root-a")?.id == "cp_2";
+
+            assert s.get_pref(PREF_PINNED_MODELS)? is .None;
+            s.set_pref(PREF_PINNED_MODELS, "[]")?;
+            s.set_prefs([
+                (PREF_PINNED_MODELS.clone(), "[\"claude::opus\"]"),
+                (PREF_DEFAULT_DELEGATE_PROVIDER.clone(), "claude"),
+            ])?;
+            let all = s.list_prefs()?;
+            assert all.len() == 2u64;
+            assert (all.lookup(PREF_DEFAULT_DELEGATE_PROVIDER) ?? "") == "claude";
+            let prefs = s.get_prefs()?;
+            assert prefs.pinned_models.len() == 1u64;
+            assert prefs.pinned_models[0u64] == "claude::opus";
+            assert prefs.default_delegate_provider == "claude";
+            let patched = s.patch_prefs(types.PrefsPatch {
+                default_delegate_model: .Some("  model-z  "),
+                git_provider: .Some("codex"),
+            })?;
+            assert patched.default_delegate_model == "model-z";
+            assert patched.git_provider == "codex";
+            assert patched.default_delegate_provider == "claude";
+            assert patched.pinned_models.len() == 1u64;
+
+            assert s.get_setting("theme")? is .None;
+            s.set_setting("theme", "dark")?;
+            assert s.get_setting("theme")? is .Some("dark");
+            s.set_setting("theme", "light")?;
+            assert s.get_setting("theme")? is .Some("light");
+
+            s.save_provider_quota(types.ProviderKind.Acp, "{\"plan\":\"Pro\"}")?;
+            s.save_provider_quota(types.ProviderKind.Opencode, "{\"plan\":\"Go\"}")?;
+            let quotas = s.load_provider_quotas()?;
+            assert quotas.len() == 2u64;
+            assert (quotas.lookup("acp") ?? "") == "{\"plan\":\"Pro\"}";
+            s.save_provider_quota(types.ProviderKind.Acp, "{\"plan\":\"Ultra\"}")?;
+            let updated_quotas = s.load_provider_quotas()?;
+            assert (updated_quotas.lookup("acp") ?? "") == "{\"plan\":\"Ultra\"}";
+
+            // Usage windows: one event today, one 2 days ago, one 10 days ago.
+            let now = std.time.wall_ns() / 1_000_000i64;
+            let day_ms: i64 = 24i64 * 60i64 * 60i64 * 1000i64;
+            s.record_usage(types.UsageEvent {
+                thread_id: th.id.clone(),
+                provider: types.ProviderKind.Opencode,
+                model: "m",
+                input_tokens: 10i64,
+                output_tokens: 20i64,
+                cached_read_tokens: 3i64,
+                cached_write_tokens: 4i64,
+                thought_tokens: 5i64,
+                total_tokens: 0i64,
+                context_used: 100i64,
+                context_size: 200i64,
+                cost_usd: 1.5,
+                created_at: now,
+            })?;
+            s.record_usage(types.UsageEvent {
+                thread_id: th.id.clone(),
+                provider: types.ProviderKind.Opencode,
+                model: "m",
+                input_tokens: 5i64,
+                output_tokens: 5i64,
+                total_tokens: 10i64,
+                cost_usd: 0.5,
+                created_at: now - 2i64 * day_ms,
+            })?;
+            s.record_usage(types.UsageEvent {
+                id: "usg_fixed",
+                thread_id: th.id.clone(),
+                provider: types.ProviderKind.Opencode,
+                model: "m",
+                input_tokens: 100i64,
+                output_tokens: 0i64,
+                total_tokens: 100i64,
+                cost_usd: 2.0,
+                created_at: now - 10i64 * day_ms,
+            })?;
+            s.record_usage(types.UsageEvent {
+                thread_id: th.id.clone(),
+                provider: types.ProviderKind.Acp,
+                model: "m",
+                input_tokens: -5i64,
+                output_tokens: 4i64,
+                thought_tokens: 1i64,
+                total_tokens: 0i64,
+                cost_usd: std.f64.NAN,
+                created_at: now,
+            })?;
+            s.record_usage(types.UsageEvent {
+                thread_id: th.id.clone(),
+                provider: types.ProviderKind.Codex,
+                model: "m",
+                input_tokens: 1i64,
+                cost_usd: std.f64.INFINITY,
+                created_at: now,
+            })?;
+
+            let summary = s.usage_summary()?;
+            assert summary.len() == 3u64;
+            let oc = summary.lookup("opencode");
+            assert oc is .Some(_);
+            match oc {
+                .Some(value) => {
+                    assert value.today.turns == 1i64;
+                    assert value.today.input_tokens == 10i64;
+                    assert value.today.output_tokens == 20i64;
+                    assert value.today.cached_read_tokens == 3i64;
+                    assert value.today.cached_write_tokens == 4i64;
+                    assert value.today.thought_tokens == 5i64;
+                    assert value.today.total_tokens == 35i64;
+                    assert value.today.cost_usd == 1.5;
+                    assert value.week.turns == 2i64;
+                    assert value.week.total_tokens == 45i64;
+                    assert value.week.cost_usd == 2.0;
+                    assert value.all_time.turns == 3i64;
+                    assert value.all_time.total_tokens == 145i64;
+                    assert value.all_time.cost_usd == 4.0
+                }
+                .None => assert false,
+            }
+            let acp = summary.lookup("acp");
+            match acp {
+                .Some(value) => {
+                    assert value.today.input_tokens == 0i64;
+                    assert value.today.output_tokens == 4i64;
+                    assert value.today.thought_tokens == 1i64;
+                    assert value.today.total_tokens == 5i64;
+                    assert value.today.cost_usd == 0.0
+                }
+                .None => assert false,
+            }
+            match summary.lookup("codex") {
+                .Some(value) => assert value.today.cost_usd == 0.0,
+                .None => assert false,
+            }
+
+            // Deleting the thread cascades its checkpoint.
+            let _ = s.delete_thread_tree(th.id)?;
+            match (try s.checkpoint_for_thread(th.id)) {
+                .Ok(value) => assert value is .None,
+                .Err(e) => assert e == Error.NotFound,
+            }
+        }
+    }
+}

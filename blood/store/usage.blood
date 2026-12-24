@@ -1,0 +1,223 @@
+namespace store
+
+@derive(sql.Row)
+priv struct UsageBucketRow {
+    priv provider: str,
+    priv turns: i64,
+    priv input_tokens: i64,
+    priv output_tokens: i64,
+    priv cached_read_tokens: i64,
+    priv cached_write_tokens: i64,
+    priv thought_tokens: i64,
+    priv total_tokens: i64,
+    priv cost_usd: f64,
+}
+
+priv fn sanitize_count(value: i64) -> i64 {
+    if value < 0i64 { 0i64 } else { value }
+}
+
+priv fn sanitize_cost(value: f64) -> f64 {
+    if value < 0.0 || !std.f64.is_finite(value) { 0.0 } else { value }
+}
+
+priv fn record_usage_db(
+    id: str,
+    thread_id: str,
+    provider: str,
+    model: str,
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_read_tokens: i64,
+    cached_write_tokens: i64,
+    thought_tokens: i64,
+    total_tokens: i64,
+    context_used: i64,
+    context_size: i64,
+    cost_usd: f64,
+    created_at: i64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        """
+INSERT INTO usage_events (
+            id, thread_id, provider, model, input_tokens, output_tokens,
+            cached_read_tokens, cached_write_tokens, thought_tokens, total_tokens,
+            context_used, context_size, cost_usd, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+""",
+        [
+            sql.text(id),
+            sql.text(thread_id),
+            sql.text(provider),
+            sql.text(model),
+            sql.int(input_tokens),
+            sql.int(output_tokens),
+            sql.int(cached_read_tokens),
+            sql.int(cached_write_tokens),
+            sql.int(thought_tokens),
+            sql.int(total_tokens),
+            sql.int(context_used),
+            sql.int(context_size),
+            sql.real(cost_usd),
+            sql.int(created_at),
+        ],
+    )?;
+}
+
+/// Insert one completed turn's usage telemetry. Negative counters and
+/// non-finite/negative costs are clamped so a bad provider reading cannot
+/// poison the aggregates or break JSON encoding.
+pub fn Store.record_usage(
+    s: Store,
+    ev: types.UsageEvent,
+) -> () needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let owned = ev.clone();
+    let id = if owned.id.trim().is_empty() { new_id("usg") } else { owned.id.clone() };
+    let created_at = if owned.created_at <= 0i64 { now_ms() } else { owned.created_at };
+    let input_tokens = sanitize_count(owned.input_tokens);
+    let output_tokens = sanitize_count(owned.output_tokens);
+    let cached_read_tokens = sanitize_count(owned.cached_read_tokens);
+    let cached_write_tokens = sanitize_count(owned.cached_write_tokens);
+    let thought_tokens = sanitize_count(owned.thought_tokens);
+    let context_used = sanitize_count(owned.context_used);
+    let context_size = sanitize_count(owned.context_size);
+    let mut_total = sanitize_count(owned.total_tokens);
+    let total_tokens = if mut_total == 0i64 { input_tokens + output_tokens + thought_tokens } else { mut_total };
+    let cost_usd = sanitize_cost(owned.cost_usd);
+    let provider = provider_wire(owned.provider);
+    match (try record_usage_db(
+        id,
+        owned.thread_id,
+        provider,
+        owned.model,
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        thought_tokens,
+        total_tokens,
+        context_used,
+        context_size,
+        cost_usd,
+        created_at,
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn bucket_from_row(row: UsageBucketRow) -> types.UsageBucket {
+    types.UsageBucket {
+        turns: row.turns,
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        cached_read_tokens: row.cached_read_tokens,
+        cached_write_tokens: row.cached_write_tokens,
+        thought_tokens: row.thought_tokens,
+        total_tokens: row.total_tokens,
+        cost_usd: row.cost_usd,
+    }
+}
+
+priv fn usage_summary_db(
+    today_start: i64,
+    week_start: i64,
+    now_ms_value: i64,
+) -> Map<str, types.ProviderUsageSummary> needs { sql.Db } fails { sql.Error } {
+    let all_rows = sql"""
+        SELECT provider,
+            COUNT(*) AS turns,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+            COALESCE(SUM(cached_write_tokens), 0) AS cached_write_tokens,
+            COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            CAST(COALESCE(SUM(cost_usd), 0.0) AS REAL) AS cost_usd
+        FROM usage_events GROUP BY provider
+    """
+.query_as<UsageBucketRow>()?;
+    let out: Map<str, types.ProviderUsageSummary> = Map.new<str, types.ProviderUsageSummary>();
+    for row in all_rows {
+        let provider = row.provider.clone();
+        let bucket = bucket_from_row(row);
+        out.insert(provider, types.ProviderUsageSummary {
+            today: types.UsageBucket {},
+            week: types.UsageBucket {},
+            all_time: bucket,
+        })
+    }
+    let today_rows = sql"""
+        SELECT provider,
+            COUNT(*) AS turns,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+            COALESCE(SUM(cached_write_tokens), 0) AS cached_write_tokens,
+            COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            CAST(COALESCE(SUM(cost_usd), 0.0) AS REAL) AS cost_usd
+        FROM usage_events WHERE created_at >= $today_start GROUP BY provider
+    """
+.query_as<UsageBucketRow>()?;
+    for row in today_rows {
+        let provider = row.provider.clone();
+        let bucket = bucket_from_row(row);
+        match out.lookup(provider) {
+            .Some(summary) => {
+                summary.today = bucket;
+                out.insert(provider, move summary)
+            }
+            .None => (),
+        }
+    }
+    let week_rows = sql"""
+        SELECT provider,
+            COUNT(*) AS turns,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cached_read_tokens), 0) AS cached_read_tokens,
+            COALESCE(SUM(cached_write_tokens), 0) AS cached_write_tokens,
+            COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            CAST(COALESCE(SUM(cost_usd), 0.0) AS REAL) AS cost_usd
+        FROM usage_events WHERE created_at >= $week_start GROUP BY provider
+    """.query_as<UsageBucketRow>()?;
+    for row in week_rows {
+        let provider = row.provider.clone();
+        let bucket = bucket_from_row(row);
+        match out.lookup(provider) {
+            .Some(summary) => {
+                summary.week = bucket;
+                out.insert(provider, move summary)
+            }
+            .None => (),
+        }
+    }
+    let _ = now_ms_value;
+    out
+}
+
+/// Aggregate usage per provider for today (local midnight), the last 7 days,
+/// and all time. The returned map is keyed by provider wire string.
+pub fn Store.usage_summary(
+    s: Store,
+) -> Map<str, types.ProviderUsageSummary> needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now_ns = std.time.wall_ns();
+    let now = now_ns / 1_000_000i64;
+    let ts = std.sys.Clock.wall();
+    let offset_s: i64 = match (try std.sys.Clock.zone_offset(ts)) {
+        .Ok(value) => value,
+        .Err(_) => 0i64,
+    };
+    let utc_secs = now / 1000i64;
+    let local_secs = utc_secs + offset_s;
+    let local_day = local_secs / 86400i64;
+    let today_start = (local_day * 86400i64 - offset_s) * 1000i64;
+    let week_ms: i64 = 7i64 * 24i64 * 60i64 * 60i64 * 1000i64;
+    let week_start = now - week_ms;
+    match (try usage_summary_db(today_start, week_start, now)) {
+        .Ok(summary) => summary,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
