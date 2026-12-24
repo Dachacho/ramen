@@ -1,0 +1,130 @@
+namespace types
+
+test "event type wire strings" {
+    let cases: Vec<(EventType, str)> = [
+        (EventType.TextDelta, "text_delta"),
+        (EventType.ThoughtDelta, "thought_delta"),
+        (EventType.ToolStart, "tool_start"),
+        (EventType.ToolEnd, "tool_end"),
+        (EventType.SubagentUpdate, "subagent_update"),
+        (EventType.ChildSession, "child_session"),
+        (EventType.Done, "done"),
+        (EventType.Error, "error"),
+        (EventType.SnapshotRequired, "snapshot_required"),
+        (EventType.ThreadUpdated, "thread_updated"),
+        (EventType.UsageUpdate, "usage_update"),
+        (EventType.Question, "question"),
+        (EventType.QuestionResolved, "question_resolved"),
+        (EventType.QueueUpdated, "queue_updated"),
+        (EventType.UserMessage, "user_message"),
+    ]
+    for case in cases {
+        let (event_type, wire) = case
+        assert EventType.wire(event_type) == wire
+        assert std.json.encode(event_type) == "\"${wire}\""
+        assert std.json.decode<EventType>("\"${wire}\"")? == event_type
+    }
+}
+
+test "text delta stream event matches Go wire names" {
+    let event = StreamEvent {
+        started_at: 1_700_000_000_000,
+        r#type: EventType.TextDelta,
+        thread_id: "thread_1",
+        seq: 12,
+        turn_id: "turn_1",
+        text: "Hel",
+        offset: 3,
+    }
+    let expected = r#"{"startedAt":1700000000000,"finishedAt":0,"type":"text_delta","threadId":"thread_1","seq":12,"turnId":"turn_1","text":"Hel","offset":3,"native":false}"#
+    let encoded = std.json.encode(event)
+    assert encoded == expected
+    assert std.json.decode<StreamEvent>(encoded)? == event
+}
+
+test "stream event decodes minimal Go done payload" {
+    let wire = r#"{"type":"done","threadId":"thread_1","turnId":"turn_1"}"#
+    let event = std.json.decode<StreamEvent>(wire)?
+    assert event.r#type == EventType.Done
+    assert event.thread_id == "thread_1"
+    assert event.turn_id == "turn_1"
+    assert event.seq == 0
+    assert event.usage is .None
+    assert event.queue is .None
+    assert event.attachments.is_empty()
+    let encoded = std.json.encode(event)
+    assert encoded.contains("\"type\":\"done\"")
+    assert !encoded.contains("\"usage\"")
+}
+
+test "full stream event round trips" {
+    let event = StreamEvent {
+        started_at: 10,
+        finished_at: 20,
+        r#type: EventType.SubagentUpdate,
+        thread_id: "parent_1",
+        seq: 99,
+        turn_id: "turn_9",
+        text: "partial",
+        offset: 7,
+        tool_id: "task_1",
+        tool_name: "delegate_task",
+        status: "running",
+        summary: "3 files",
+        error: "",
+        child_thread_id: "child_1",
+        child_session_id: "sess_child",
+        provider: Option.Some(ProviderKind.Codex),
+        model: "gpt-5",
+        native: true,
+        subagent_tool: Option.Some(SubagentToolUpdate { id: "call_1", name: "exec", status: "done", summary: "ls" }),
+        usage: Option.Some(UsageInfo { provider: Option.Some(ProviderKind.Codex), input_tokens: 5, final: true }),
+        question: Option.Some(PendingQuestion {
+            id: "q_2",
+            thread_id: "parent_1",
+            questions: [QuestionItem { question: "Proceed?", options: ["Yes"] }],
+            created_at: 11,
+        }),
+        queue: Option.Some(QueueState {
+            items: [QueueItem { id: "q_1", content: "later", created_at: 12 }],
+            paused: true,
+        }),
+        attachments: [AttachmentMeta { id: "att_1", name: "a.png", mime_type: "image/png" }],
+    }
+    let encoded = std.json.encode(event)
+    assert encoded.contains("\"subagentTool\":{\"id\":\"call_1\"")
+    assert encoded.contains("\"provider\":\"codex\"")
+    assert encoded.contains("\"question\":{\"id\":\"q_2\"")
+    assert encoded.contains("\"queue\":{\"items\":[{\"id\":\"q_1\"")
+    assert std.json.decode<StreamEvent>(encoded)? == event
+}
+
+test "active turn snapshot matches Go wire names" {
+    let snapshot = ActiveTurnSnapshot {
+        mirrored: false,
+        text: "Hello",
+        thought: "thinking",
+        tools: [ActiveTool { id: "tool_1", name: "bash", status: "running", summary: "ls", output: "a" }],
+        subagents: [ActiveSubagent {
+            started_at: 10,
+            finished_at: 0,
+            task_id: "task_1",
+            child_thread_id: "child_1",
+            title: "Worker",
+            status: "running",
+            summary: "",
+            native: true,
+            tools: [ActiveTool { name: "read", status: "done" }],
+        }],
+        provider: Option.Some(ProviderKind.Acp),
+        model: "gemini-4-neon-high",
+        turn_id: "turn_1",
+        seq: 4,
+        started_at: 5,
+    }
+    let encoded = std.json.encode(snapshot)
+    assert encoded.contains("\"turnId\":\"turn_1\"")
+    assert encoded.contains("\"taskId\":\"task_1\"")
+    assert encoded.contains("\"childThreadId\":\"child_1\"")
+    assert std.json.decode<ActiveTurnSnapshot>(encoded)? == snapshot
+}

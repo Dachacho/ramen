@@ -1,0 +1,97 @@
+namespace types
+
+/// One captured file content hash and permission mode.
+@derive(std.Json, Eq, Show)
+pub struct CheckpointFile {
+    @std.Json(rename: "Hash")
+    pub hash: str = ""
+    @std.Json(rename: "Mode")
+    pub mode: u32 = 0
+}
+
+/// One changed path between the before and end-of-turn snapshots.
+@derive(std.Json, Eq, Show)
+pub struct CheckpointChange {
+    @std.Json(rename: "Path")
+    pub path: str = ""
+    @std.Json(rename: "Before")
+    pub before: CheckpointFile = CheckpointFile {}
+    @std.Json(rename: "After")
+    pub after: CheckpointFile = CheckpointFile {}
+}
+
+/// JSON record stored in the `checkpoints.record` BLOB. Field names match Go's
+/// untagged struct JSON exactly so existing SQLite checkpoints stay readable.
+@derive(std.Json, Eq, Show)
+pub struct CheckpointRecord {
+    @std.Json(rename: "ID")
+    pub id: str = ""
+    @std.Json(rename: "Seq")
+    pub seq: i64 = 0
+    @std.Json(rename: "State")
+    pub state: str = ""
+    @std.Json(rename: "Changes")
+    pub changes: Option<Vec<CheckpointChange>> = .None
+    @std.Json(rename: "Undo")
+    pub undo: bool = false
+    @std.Json(rename: "Pending")
+    pub pending: bool = false
+    @std.Json(rename: "Notice")
+    pub notice: str = ""
+    @std.Json(rename: "Skipped")
+    pub skipped: i64 = 0
+}
+
+/// Public checkpoint summary returned by thread detail and checkpoint routes.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CheckpointSummary {
+    pub id: str = ""
+    pub seq: i64 = 0
+    pub count: i64 = 0
+    pub paths: Vec<str> = []
+    pub undo: bool = false
+    pub pending: bool = false
+    pub notice: str = ""
+    pub excluded: bool = false
+}
+
+/// Diff totals for `?view=summary`.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DiffSummary {
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+    pub truncated: bool = false
+}
+
+/// One changed file entry for `?view=files`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DiffFile {
+    pub path: str = ""
+    @std.Json(omit_empty)
+    pub previous: str = ""
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+    pub binary: bool = false
+    pub untracked: bool = false
+    @std.Json(omit_empty)
+    pub patch: str = ""
+}
+
+/// Files view payload for `?view=files`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DiffResponse {
+    pub files: Vec<DiffFile> = []
+    pub truncated: bool = false
+}
+
+/// Requested diff presentation.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum DiffView {
+    Summary
+    Files
+}

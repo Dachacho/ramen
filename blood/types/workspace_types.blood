@@ -1,0 +1,65 @@
+namespace types
+
+/// One project folder returned by `GET /api/projects`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProjectEntry {
+    pub path: str = ""
+    pub name: str = ""
+    pub recent: bool = false
+    pub is_git: bool = false
+}
+
+/// Scope counts for the current dirty worktree.
+@derive(std.Json, Copy, Eq, Show)
+pub struct GitScope {
+    pub files: i64 = 0
+    pub added: i64 = 0
+    pub deleted: i64 = 0
+}
+
+/// Git status summary for a thread working directory (`GET /api/threads/{id}/git/status`).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GitStatus {
+    pub is_git: bool = false
+    pub branch: str = ""
+    pub base_branch: str = ""
+    pub is_worktree: bool = false
+    pub dirty: bool = false
+    pub ahead: i64 = 0
+    pub has_remote: bool = false
+    @std.Json(rename: "hasGH")
+    pub has_gh: bool = false
+    @std.Json(omit_empty)
+    pub scope: Option<GitScope> = .None
+    @std.Json(omit_empty)
+    pub suggested_message: str = ""
+    @std.Json(omit_empty)
+    pub pr_url: str = ""
+}
+
+/// Result of a native git action request.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GitActionResult {
+    pub ok: bool = false
+    pub action: str = ""
+    @std.Json(omit_empty)
+    pub commit: str = ""
+    @std.Json(omit_empty)
+    pub message: str = ""
+    @std.Json(omit_empty)
+    pub branch: str = ""
+    @std.Json(omit_empty)
+    pub target_branch: str = ""
+    @std.Json(omit_empty)
+    pub merged_branch: str = ""
+    @std.Json(omit_empty)
+    pub url: str = ""
+    @std.Json(omit_empty)
+    pub title: str = ""
+    @std.Json(omit_empty)
+    pub body: str = ""
+    pub pushed: bool = false
+}

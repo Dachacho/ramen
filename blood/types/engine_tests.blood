@@ -1,0 +1,105 @@
+namespace types
+
+test "engine commands are constructible and showable" {
+    let send = EngineCommand.SendMessage {
+        thread_id: "t1",
+        content: "hello",
+        provider: Option.Some(ProviderKind.Opencode),
+        model: Option.None,
+        mentions: [ModelMention {
+            token: "@flash",
+            provider: ProviderKind.Opencode,
+            model: "opencode-go/deepseek-v4.1-flash",
+            label: "Flash",
+        }],
+        attachments: [],
+        redirect_turn_id: "",
+    }
+    assert send == EngineCommand.SendMessage {
+        thread_id: "t1",
+        content: "hello",
+        provider: Option.Some(ProviderKind.Opencode),
+        model: Option.None,
+        mentions: [ModelMention {
+            token: "@flash",
+            provider: ProviderKind.Opencode,
+            model: "opencode-go/deepseek-v4.1-flash",
+            label: "Flash",
+        }],
+        attachments: [],
+        redirect_turn_id: "",
+    }
+    assert !std.text.show(send).is_empty()
+    let edit = EngineCommand.EditMessage {
+        thread_id: "t1",
+        message_id: "m1",
+        content: "fixed",
+        provider: Option.None,
+        model: Option.None,
+        mentions: [],
+        attachments: [AttachmentInput { name: "a.png", mime_type: "image/png", data: "AQID" }],
+        revert: true,
+        checkpoint_id: "cp1",
+    }
+    assert !std.text.show(edit).is_empty()
+    let mobile = EngineCommand.EnableMobile { mode: MobileMode.Tailscale }
+    assert mobile == EngineCommand.EnableMobile { mode: MobileMode.Tailscale }
+}
+
+test "engine events carry frozen payloads" {
+    let stream_event = StreamEvent { r#type: EventType.Done, thread_id: "t1" }
+    let event = EngineEvent.Stream { event: stream_event }
+    assert event == EngineEvent.Stream { event: StreamEvent { r#type: EventType.Done, thread_id: "t1" } }
+    assert !std.text.show(event).is_empty()
+    let detail_event = EngineEvent.Thread {
+        detail: ThreadDetail {
+            thread: Thread { id: "t1", active_provider: ProviderKind.Acp, active_model: "gemini-4-neon-high" },
+            messages: [Message { id: "m1", thread_id: "t1", seq: 1, role: MessageRole.User, content: "hi" }],
+            has_more: true,
+            queue_paused: true,
+        },
+    }
+    let shown = std.text.show(detail_event)
+    assert !shown.is_empty()
+    let empty = EngineEvent.Mobile { status: MobileStatus {} }
+    assert !std.text.show(empty).is_empty()
+}
+
+test "git status matches Go wire names" {
+    let status = GitStatus {
+        is_git: true,
+        branch: "ramen/fix",
+        base_branch: "main",
+        is_worktree: true,
+        dirty: true,
+        ahead: 2,
+        has_remote: true,
+        has_gh: true,
+        scope: Option.Some(GitScope { files: 3, added: 10, deleted: 2 }),
+        suggested_message: "fix build",
+        pr_url: "https://github.com/org/repo/pull/1",
+    }
+    let encoded = std.json.encode(status)
+    assert encoded.contains("\"isGit\":true")
+    assert encoded.contains("\"baseBranch\":\"main\"")
+    assert encoded.contains("\"isWorktree\":true")
+    assert encoded.contains("\"hasRemote\":true")
+    assert encoded.contains("\"hasGH\":true")
+    assert encoded.contains("\"suggestedMessage\":\"fix build\"")
+    assert encoded.contains("\"prUrl\":\"https://github.com/org/repo/pull/1\"")
+    assert std.json.decode<GitStatus>(encoded)? == status
+    let project = ProjectEntry { path: "/Users/me/proj", name: "proj", recent: true, is_git: true }
+    assert std.json.encode(project) == r#"{"path":"/Users/me/proj","name":"proj","recent":true,"isGit":true}"#
+    assert std.json.decode<ProjectEntry>(r#"{"path":"/Users/me/proj","name":"proj","recent":true,"isGit":true}"#)? == project
+    let action = GitActionResult {
+        ok: true,
+        action: "commit",
+        commit: "deadbeef",
+        message: "fix build",
+        pushed: true,
+    }
+    let action_json = std.json.encode(action)
+    assert action_json.contains("\"commit\":\"deadbeef\"")
+    assert action_json.contains("\"pushed\":true")
+    assert std.json.decode<GitActionResult>(action_json)? == action
+}

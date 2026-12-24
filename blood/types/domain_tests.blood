@@ -1,0 +1,303 @@
+namespace types
+
+test "provider kind wire strings" {
+    assert std.json.encode(ProviderKind.Opencode) == "\"opencode\""
+    assert std.json.encode(ProviderKind.Acp) == "\"acp\""
+    assert std.json.encode(ProviderKind.Claude) == "\"claude\""
+    assert std.json.encode(ProviderKind.Codex) == "\"codex\""
+    assert std.json.decode<ProviderKind>("\"codex\"")? == ProviderKind.Codex
+    assert ProviderKind.wire(ProviderKind.Acp) == "acp"
+    assert ProviderKind.parse("claude") == Option.Some(ProviderKind.Claude)
+    assert ProviderKind.parse("unknown") is .None
+}
+
+test "provider error round trip" {
+    let err = ProviderError.unsupported("not supported")
+    assert err.kind == ProviderErrorKind.Unsupported
+    assert std.json.decode<ProviderError>(std.json.encode(err))? == err
+    let missing = ProviderError.missing_session("gone")
+    assert missing.kind == ProviderErrorKind.MissingSession
+}
+
+test "message role wire strings" {
+    assert std.json.encode(MessageRole.User) == "\"user\""
+    assert std.json.encode(MessageRole.Assistant) == "\"assistant\""
+    assert std.json.encode(MessageRole.ToolSummary) == "\"tool_summary\""
+    assert std.json.encode(MessageRole.System) == "\"system\""
+    assert std.json.decode<MessageRole>("\"tool_summary\"")? == MessageRole.ToolSummary
+    assert MessageRole.wire(MessageRole.System) == "system"
+    assert MessageRole.parse("assistant") == Option.Some(MessageRole.Assistant)
+}
+
+test "thread JSON matches Go wire names" {
+    let thread = Thread {
+        id: "thread_1",
+        title: "Fix build",
+        cwd: "/Users/me/proj",
+        worktree_branch: .Some("ramen/fix"),
+        worktree_repo: .Some("/Users/me/proj"),
+        worktree_base: .Some("abc123"),
+        parent_thread_id: .Some("thread_0"),
+        active_provider: ProviderKind.Codex,
+        active_model: "gpt-5",
+        codex_session_id: .Some("cx_1"),
+        codex_synced_seq: 7,
+        opencode_session_id: .Some("oc_1"),
+        acp_session_id: .Some("acp_1"),
+        opencode_synced_seq: 8,
+        acp_synced_seq: 9,
+        status: "idle",
+        resolved: true,
+        resolved_at: .Some(1_700_000_000_000),
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_000_001,
+        child_count: 2,
+        git_branch: "ramen/fix",
+    }
+    let encoded = std.json.encode(thread)
+    let expected = r#"{"id":"thread_1","title":"Fix build","cwd":"/Users/me/proj","worktreeBranch":"ramen/fix","worktreeRepo":"/Users/me/proj","worktreeBase":"abc123","parentThreadId":"thread_0","activeProvider":"codex","activeModel":"gpt-5","codexSessionId":"cx_1","codexSyncedSeq":7,"opencodeSessionId":"oc_1","acpSessionId":"acp_1","opencodeSyncedSeq":8,"acpSyncedSeq":9,"status":"idle","resolved":true,"resolvedAt":1700000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"childCount":2,"gitBranch":"ramen/fix"}"#
+    assert encoded == expected
+    let decoded = std.json.decode<Thread>(encoded)?
+    assert decoded == thread
+}
+
+test "thread decodes Go payload with omitted optionals" {
+    let wire = r#"{"id":"t2","title":"New thread","cwd":"/tmp/proj","activeProvider":"acp","activeModel":"gemini-4-neon-high","opencodeSyncedSeq":0,"acpSyncedSeq":0,"status":"idle","resolved":false,"createdAt":1,"updatedAt":2,"childCount":0}"#
+    let thread = std.json.decode<Thread>(wire)?
+    assert thread.id == "t2"
+    assert thread.active_provider == ProviderKind.Acp
+    assert thread.worktree_branch is .None
+    assert thread.codex_synced_seq == 0
+    let encoded = std.json.encode(thread)
+    assert !encoded.contains("worktreeBranch")
+    assert encoded.contains("\"activeProvider\":\"acp\"")
+}
+
+test "thread summary flattens the thread object" {
+    let summary = ThreadSummary {
+        thread: Thread { id: "t1", title: "Hello", cwd: "/tmp", active_provider: ProviderKind.Opencode, active_model: "m" },
+        pending_question: .Some(PendingQuestion {
+            id: "q1",
+            thread_id: "t1",
+            questions: [QuestionItem { question: "Continue?", options: ["Yes", "No"] }],
+            created_at: 10,
+        }),
+    }
+    let encoded = std.json.encode(summary)
+    let decoded = std.json.decode<ThreadSummary>(encoded)?
+    assert decoded == summary
+    assert encoded.contains("\"pendingQuestion\":{\"id\":\"q1\"")
+    assert encoded.contains("\"activeProvider\":\"opencode\"")
+}
+
+test "message and attachment shapes match Go" {
+    let attachment = Attachment {
+        id: "att_1",
+        thread_id: "thread_1",
+        message_id: "msg_1",
+        name: "shot.png",
+        mime_type: "image/png",
+        size_bytes: 1234,
+        url: "/api/threads/thread_1/attachments/att_1",
+        created_at: 1_700_000_000_002,
+    }
+    let message = Message {
+        id: "msg_1",
+        thread_id: "thread_1",
+        seq: 3,
+        role: MessageRole.Assistant,
+        provider: .Some(ProviderKind.Opencode),
+        model: "opencode-go/deepseek-v4.1-flash",
+        content: "Done",
+        attachments: [attachment],
+        created_at: 1_700_000_000_002,
+    }
+    let expected = r#"{"id":"msg_1","threadId":"thread_1","seq":3,"role":"assistant","provider":"opencode","model":"opencode-go/deepseek-v4.1-flash","content":"Done","attachments":[{"id":"att_1","threadId":"thread_1","messageId":"msg_1","name":"shot.png","mimeType":"image/png","sizeBytes":1234,"url":"/api/threads/thread_1/attachments/att_1","createdAt":1700000000002}],"createdAt":1700000000002}"#
+    let encoded = std.json.encode(message)
+    assert encoded == expected
+    assert std.json.decode<Message>(encoded)? == message
+}
+
+test "message decodes minimal Go row" {
+    let wire = r#"{"id":"msg_2","threadId":"t1","seq":1,"role":"tool_summary","content":"ran tests","createdAt":9}"#
+    let message = std.json.decode<Message>(wire)?
+    assert message.role == MessageRole.ToolSummary
+    assert message.provider is .None
+    assert message.model == ""
+    assert message.attachments.is_empty()
+    let encoded = std.json.encode(message)
+    assert !encoded.contains("\"provider\"")
+    assert !encoded.contains("\"attachments\"")
+}
+
+test "attachment meta and model mention match Go" {
+    let meta = AttachmentMeta {
+        id: "att_2",
+        name: "a.jpg",
+        mime_type: "image/jpeg",
+        url: "/api/threads/t1/attachments/att_2",
+    }
+    assert std.json.encode(meta) == r#"{"id":"att_2","name":"a.jpg","mimeType":"image/jpeg","url":"/api/threads/t1/attachments/att_2"}"#
+    let bare = AttachmentMeta { id: "att_3", name: "b.png", mime_type: "image/png" }
+    assert std.json.encode(bare) == r#"{"id":"att_3","name":"b.png","mimeType":"image/png"}"#
+    let mention = ModelMention {
+        token: "@flash",
+        provider: ProviderKind.Opencode,
+        model: "opencode-go/deepseek-v4.1-flash",
+        label: "DeepSeek V4.1 Flash",
+    }
+    let expected = r#"{"token":"@flash","provider":"opencode","model":"opencode-go/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash"}"#
+    assert std.json.encode(mention) == expected
+    assert std.json.decode<ModelMention>(expected)? == mention
+}
+
+test "queue item and state match Go" {
+    let item = QueueItem {
+        model_mentions: [ModelMention {
+            token: "@flash",
+            provider: ProviderKind.Opencode,
+            model: "opencode-go/deepseek-v4.1-flash",
+            label: "Flash",
+        }],
+        id: "q_1",
+        content: "next",
+        provider: .Some(ProviderKind.Opencode),
+        model: "opencode-go/deepseek-v4.1-flash",
+        created_at: 1_700_000_000_003,
+        attachments: [AttachmentMeta { id: "att_2", name: "a.jpg", mime_type: "image/jpeg" }],
+    }
+    let expected = r#"{"modelMentions":[{"token":"@flash","provider":"opencode","model":"opencode-go/deepseek-v4.1-flash","label":"Flash"}],"id":"q_1","content":"next","provider":"opencode","model":"opencode-go/deepseek-v4.1-flash","createdAt":1700000000003,"attachments":[{"id":"att_2","name":"a.jpg","mimeType":"image/jpeg"}]}"#
+    assert std.json.encode(item) == expected
+    assert std.json.decode<QueueItem>(expected)? == item
+    let cleared = QueueState {}
+    assert std.json.encode(cleared) == r#"{"items":[],"paused":false}"#
+    let parsed = std.json.decode<QueueState>(r#"{"items":[],"paused":false}"#)?
+    assert parsed == cleared
+}
+
+test "usage info and quota snapshot match Go" {
+    let usage = UsageInfo {
+        provider: .Some(ProviderKind.Claude),
+        model: "claude-sonnet",
+        input_tokens: 10,
+        output_tokens: 20,
+        cached_read_tokens: 3,
+        cached_write_tokens: 4,
+        thought_tokens: 5,
+        total_tokens: 42,
+        context_used: 100,
+        context_size: 200,
+        cost_usd: 1.25,
+        final: true,
+    }
+    let encoded = std.json.encode(usage)
+    assert encoded.contains("\"provider\":\"claude\"")
+    assert encoded.contains("\"cachedReadTokens\":3")
+    assert encoded.contains("\"contextUsed\":100")
+    assert encoded.contains("\"costUsd\":1.25")
+    assert std.json.decode<UsageInfo>(encoded)? == usage
+    let partial = std.json.decode<UsageInfo>(r#"{"provider":"codex","inputTokens":7}"#)?
+    assert partial.provider == Option.Some(ProviderKind.Codex)
+    assert partial.input_tokens == 7
+    assert partial.final == false
+
+    let quota = QuotaSnapshot {
+        provider: ProviderKind.Opencode,
+        plan: "Pro",
+        source: "live",
+        usage_url: "https://example.test/usage",
+        windows: [QuotaWindow {
+            label: "5h",
+            used_percent: 25.0,
+            remaining_percent: 75.0,
+            limited: false,
+            resets_at: 1_700_000_000_009,
+        }],
+        budgets: [QuotaBudget { id: "monthly", limit_usd: 20.0, spent_usd: 4.5, resets_at: 1_700_000_000_010 }],
+        fetched_at: 1_700_000_000_000,
+    }
+    let quota_json = std.json.encode(quota)
+    assert quota_json.contains("\"usageUrl\":\"https://example.test/usage\"")
+    assert quota_json.contains("\"usedPercent\":25.0")
+    assert quota_json.contains("\"remainingPercent\":75.0")
+    assert quota_json.contains("\"limitUsd\":20.0")
+    assert std.json.decode<QuotaSnapshot>(quota_json)? == quota
+}
+
+test "prefs and patch match Go" {
+    let prefs = Prefs {
+        pinned_models: ["opencode::deepseek"],
+        default_delegate_provider: "opencode",
+        default_delegate_model: "opencode-go/deepseek-v4.1-flash",
+        git_provider: "",
+        git_model: "",
+    }
+    let expected = r#"{"pinnedModels":["opencode::deepseek"],"defaultDelegateProvider":"opencode","defaultDelegateModel":"opencode-go/deepseek-v4.1-flash","gitProvider":"","gitModel":""}"#
+    assert std.json.encode(prefs) == expected
+    assert std.json.decode<Prefs>(expected)? == prefs
+    let patch = PrefsPatch { pinned_models: Option.Some(["opencode::deepseek"]) }
+    assert std.json.encode(patch) == r#"{"pinnedModels":["opencode::deepseek"]}"#
+    let patch_decoded = std.json.decode<PrefsPatch>(r#"{"gitModel":"gpt-5"}"#)?
+    assert patch_decoded.git_model == Option.Some("gpt-5")
+    assert patch_decoded.pinned_models is .None
+}
+
+test "pending question and replies match Go" {
+    let question = PendingQuestion {
+        id: "q_1",
+        thread_id: "t1",
+        questions: [QuestionItem { question: "Pick", options: ["A", "B"], is_multi_select: true }],
+        created_at: 1_700_000_000_000,
+    }
+    let expected = r#"{"id":"q_1","threadId":"t1","questions":[{"question":"Pick","options":["A","B"],"isMultiSelect":true}],"createdAt":1700000000000}"#
+    assert std.json.encode(question) == expected
+    assert std.json.decode<PendingQuestion>(expected)? == question
+    let reply = QuestionReply {
+        answers: [QuestionAnswer { question: "Pick", selected: ["A"], other: "" }],
+        cancelled: false,
+    }
+    let reply_json = std.json.encode(reply)
+    assert reply_json.contains("\"selected\":[\"A\"]")
+    assert !reply_json.contains("\"other\"")
+    assert std.json.decode<QuestionReply>(reply_json)? == reply
+}
+
+test "handoff, command, and usage aggregate shapes" {
+    let report = HandoffReport {
+        text: "<context_handoff>hi</context_handoff>",
+        mode: "delta",
+        total: 5,
+        included: 4,
+        dropped: 1,
+        anchor_pinned: true,
+        chars: 34,
+        approx_tokens: 9,
+    }
+    let preview = HandoffPreview {
+        provider: ProviderKind.Acp,
+        active_provider: ProviderKind.Opencode,
+        handoff: report,
+    }
+    let encoded = std.json.encode(preview)
+    assert encoded.contains("\"activeProvider\":\"opencode\"")
+    assert encoded.contains("\"anchorPinned\":true")
+    assert encoded.contains("\"approxTokens\":9")
+    assert std.json.decode<HandoffPreview>(encoded)? == preview
+
+    let command = CommandInfo {
+        name: "fix",
+        description: "Fix everything",
+        kind: "command",
+        source: "project",
+        path: "/Users/me/proj/.claude/commands/fix.md",
+    }
+    assert std.json.decode<CommandInfo>(std.json.encode(command))? == command
+    let minimal_command = CommandInfo { name: "clear" }
+    assert std.json.encode(minimal_command) == r#"{"name":"clear"}"#
+
+    let bucket = UsageBucket { turns: 2, input_tokens: 10, output_tokens: 20, total_tokens: 30, cost_usd: 0.5 }
+    let summary = ProviderUsageSummary { today: bucket, week: bucket, all_time: bucket }
+    let summary_json = std.json.encode(summary)
+    assert summary_json.contains("\"allTime\":{\"turns\":2")
+    assert std.json.decode<ProviderUsageSummary>(summary_json)? == summary
+}

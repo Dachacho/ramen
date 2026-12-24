@@ -1,0 +1,173 @@
+namespace types
+
+/// The four built-in agent providers. Wire strings are frozen.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum ProviderKind {
+    Opencode
+    Acp
+    Claude
+    Codex
+}
+
+pub fn ProviderKind.wire(kind: ProviderKind) -> str {
+    match kind {
+        .Opencode => "opencode"
+        .Acp => "acp"
+        .Claude => "claude"
+        .Codex => "codex"
+    }
+}
+
+pub fn ProviderKind.parse(text: str) -> Option<ProviderKind> {
+    match text {
+        "opencode" => .Some(.Opencode)
+        "acp" => .Some(.Acp)
+        "claude" => .Some(.Claude)
+        "codex" => .Some(.Codex)
+        _ => .None
+    }
+}
+
+/// Runtime features a provider supports.
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    pub supports_mcp: bool = false
+    pub persistent_sessions: bool = false
+    pub supports_images: bool = false
+    pub supports_session_load: bool = false
+    pub supports_session_close: bool = false
+}
+
+/// One selectable model advertised by a provider.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ModelInfo {
+    @std.Json(omit_empty)
+    pub reasoning_efforts: Vec<str> = []
+    @std.Json(omit_empty)
+    pub default_effort: str = ""
+    pub provider: ProviderKind = ProviderKind.Opencode
+    pub id: str = ""
+    pub label: str = ""
+}
+
+/// On-disk image reference read only while building a provider request.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ImageAttachment {
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub path: str = ""
+}
+
+/// Base64 image payload submitted by the UI or HTTP API.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct AttachmentInput {
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub data: str = ""
+}
+
+/// Data-only parameters for one provider turn. The lazy recovery and busy
+/// callbacks are passed separately to `Provider.send` because closures are
+/// second-class in Blood and cannot live in struct fields.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SendParams {
+    pub thread_id: str = ""
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub model: str = ""
+    pub prompt: str = ""
+    pub mcp_url: str = ""
+    pub attachments: Vec<ImageAttachment> = []
+}
+
+/// Normalized result of one completed provider turn.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SendResult {
+    pub session_id: str = ""
+    pub final_text: str = ""
+    pub tool_summaries: Vec<str> = []
+}
+
+/// Recoverable provider failure taxonomy.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum ProviderErrorKind {
+    NoModels
+    MissingSession
+    Cancelled
+    Timeout
+    Transport
+    Protocol
+    Auth
+    Unsupported
+    Other
+}
+
+/// Typed provider failure carried by `Provider` operations.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderError {
+    pub kind: ProviderErrorKind = ProviderErrorKind.Other
+    pub message: str = ""
+}
+
+pub fn ProviderError.new(kind: ProviderErrorKind, message: str) -> ProviderError {
+    ProviderError { kind, message: message.clone() }
+}
+
+pub fn ProviderError.other(message: str) -> ProviderError {
+    ProviderError.new(ProviderErrorKind.Other, message)
+}
+
+pub fn ProviderError.unsupported(message: str) -> ProviderError {
+    ProviderError.new(ProviderErrorKind.Unsupported, message)
+}
+
+pub fn ProviderError.missing_session(message: str) -> ProviderError {
+    ProviderError.new(ProviderErrorKind.MissingSession, message)
+}
+
+pub fn ProviderError.no_models(message: str) -> ProviderError {
+    ProviderError.new(ProviderErrorKind.NoModels, message)
+}
+
+/// Uniform adapter contract implemented by every Wave 1 provider package.
+///
+/// `recover_context` returns `Some(prefix)` only when a saved session has
+/// verifiably vanished; `busy` reports a long blocking tool call in flight;
+/// `emit` receives every normalized `StreamEvent` for the turn.
+pub trait Provider {
+    fn kind(p: Self) -> ProviderKind
+    fn capabilities(p: Self) -> Capabilities
+    fn models(mut p: Self, cwd: str) -> Vec<ModelInfo> fails { ProviderError }
+    fn send(
+        mut p: Self,
+        params: SendParams,
+        recover_context: () -> Option<str>,
+        busy: () -> bool,
+        emit: (StreamEvent) -> (),
+    ) -> SendResult fails { ProviderError }
+    fn cancel(mut p: Self, session_id: str) fails { ProviderError }
+    fn watch_session(
+        mut p: Self,
+        session_id: str,
+        thread_id: str,
+        model: str,
+        emit: (StreamEvent) -> (),
+    ) -> SendResult fails { ProviderError }
+    fn answer_question(
+        mut p: Self,
+        session_id: str,
+        question_id: str,
+        reply: QuestionReply,
+    ) fails { ProviderError }
+    fn quota(mut p: Self) -> Option<QuotaSnapshot> fails { ProviderError }
+    fn passive_quota(p: Self) -> Option<QuotaSnapshot>
+    fn close(move p: Self) fails { ProviderError }
+}

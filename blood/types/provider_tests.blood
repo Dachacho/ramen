@@ -1,0 +1,50 @@
+namespace types
+
+test "model info matches Go wire names" {
+    let model = ModelInfo {
+        reasoning_efforts: ["low", "high"],
+        default_effort: "high",
+        provider: ProviderKind.Codex,
+        id: "gpt-5",
+        label: "GPT-5",
+    }
+    let expected = r#"{"reasoningEfforts":["low","high"],"defaultEffort":"high","provider":"codex","id":"gpt-5","label":"GPT-5"}"#
+    assert std.json.encode(model) == expected
+    assert std.json.decode<ModelInfo>(expected)? == model
+    let minimal = ModelInfo { provider: ProviderKind.Opencode, id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek" }
+    assert std.json.encode(minimal) == r#"{"provider":"opencode","id":"opencode-go/deepseek-v4.1-flash","label":"DeepSeek"}"#
+}
+
+test "send params, result, and attachments round trip" {
+    let params = SendParams {
+        thread_id: "t1",
+        session_id: "s1",
+        cwd: "/tmp",
+        model: "m1",
+        prompt: "hello",
+        mcp_url: "http://127.0.0.1:7337/mcp?thread_id=t1&key=k",
+        attachments: [ImageAttachment { name: "a.png", mime_type: "image/png", path: "/tmp/a.png" }],
+    }
+    let encoded = std.json.encode(params)
+    assert encoded.contains("\"threadId\":\"t1\"")
+    assert encoded.contains("\"mcpUrl\":\"http://127.0.0.1:7337/mcp?thread_id=t1&key=k\"")
+    assert encoded.contains("\"mimeType\":\"image/png\"")
+    assert std.json.decode<SendParams>(encoded)? == params
+
+    let result = SendResult {
+        session_id: "s2",
+        final_text: "done",
+        tool_summaries: ["ran tests"],
+    }
+    let result_json = std.json.encode(result)
+    assert result_json == r#"{"sessionId":"s2","finalText":"done","toolSummaries":["ran tests"]}"#
+    assert std.json.decode<SendResult>(result_json)? == result
+
+    let input = AttachmentInput { name: "b.jpg", mime_type: "image/jpeg", data: "AQID" }
+    assert std.json.encode(input) == r#"{"name":"b.jpg","mimeType":"image/jpeg","data":"AQID"}"#
+    assert std.json.decode<AttachmentInput>(r#"{"name":"b.jpg","mimeType":"image/jpeg","data":"AQID"}"#)? == input
+
+    let caps = Capabilities { supports_mcp: true, supports_images: true, persistent_sessions: true }
+    assert caps.supports_mcp && caps.supports_images && caps.persistent_sessions
+    assert !caps.supports_session_load && !caps.supports_session_close
+}
