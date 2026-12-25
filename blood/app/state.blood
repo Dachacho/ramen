@@ -181,6 +181,9 @@ pub enum Msg {
     PickModel(types.ProviderKind, str)
     PickModelEffort(types.ProviderKind, str, str)
     TogglePinModel(str)
+    ChooseImage
+    ChooseProject
+    ToggleGitActions
     AttachImage(str, str, str)
     RemoveAttachment(str)
     PickMention(types.ProviderKind, str, str)
@@ -250,6 +253,9 @@ pub fn initial_state() -> State {
 }
 
 pub struct State {
+    pub choosing_image: bool = false
+    pub choosing_project: bool = false
+    pub git_actions_open: bool = false
     pub now_ms: i64 = 0,
     pub rss_bytes: u64 = 0,
     pub initialized: bool = false,
@@ -828,7 +834,7 @@ pub fn quota_summary(s: State) -> str {
                         parts.push("${name} ${format_percent(best)} left")
                     }
                 } else if !q.plan.trim().is_empty() {
-                    parts.push("${name} ${q.plan.trim()}")
+                    parts.push(if q.plan.trim().starts_with(name) { q.plan.trim() } else { "${name} ${q.plan.trim()}" })
                 } else if q.budgets.len() > 0 {
                     let b = q.budgets[0]
                     let left = b.limit_usd - b.spent_usd
@@ -839,7 +845,7 @@ pub fn quota_summary(s: State) -> str {
                 match entry.summary.tier.clone() {
                     .Some(t) => {
                         if !t.name.trim().is_empty() {
-                            parts.push("${name} ${t.name.trim()}")
+                            parts.push(if t.name.trim().starts_with(name) { t.name.trim() } else { "${name} ${t.name.trim()}" })
                         }
                     }
                     .None => ()
@@ -1630,6 +1636,8 @@ pub fn select_thread_impl(mut s: State, id: str) {
     let th_opt = thread_by_id(s, id.clone())
     s.drafting = false
     s.selected_thread_id = id.clone()
+    s.git_status = .None
+    s.git_actions_open = false
     s.modal = .NoModal
     s.lightbox = .None
     s.renaming_thread_id = ""
@@ -2201,7 +2209,10 @@ pub fn update(mut s: State, move msg: Msg) {
         }
         .PickProject(path) => {
             s.draft_cwd = path.trim().clone()
-            if !s.drafting {
+            if s.selected_thread_id.is_empty() {
+                // Changing projects in the initial empty view keeps the pending prompt.
+                s.drafting = true
+            } else if !s.drafting {
                 start_new_draft(mut s)
                 s.draft_cwd = path.trim().clone()
             }
@@ -2354,6 +2365,16 @@ pub fn update(mut s: State, move msg: Msg) {
                     ..types.PrefsPatch {}
                 },
             })
+        }
+        .ChooseImage => s.choosing_image = true,
+        .ChooseProject => s.choosing_project = true,
+        .ToggleGitActions => {
+            if !s.drawer_open || s.drawer_kind != .Diff {
+                update(mut s, .OpenDrawer(.Diff))
+                s.git_actions_open = true
+            } else {
+                s.git_actions_open = !s.git_actions_open
+            }
         }
         .AttachImage(name, mime, data) => {
             let _ = add_attachment(mut s, name, mime, data);

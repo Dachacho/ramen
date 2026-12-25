@@ -34,6 +34,7 @@ pub bundle AppServices = {
     http.HostLookup,
     sql.Db,
     ui.WindowHost,
+    ui.desktop.DesktopSys,
 }
 
 pub fn app_now_ms() -> i64 needs { std.sys.Clock } {
@@ -1123,6 +1124,7 @@ pub fn drain_engine_events(mut s: State, e: engine.Engine) {
 
 /// Flush State.outbox through the engine and absorb resulting events.
 pub fn pump_commands(mut s: State, e: engine.Engine) needs {
+    ui.desktop.DesktopSys,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
@@ -1135,6 +1137,9 @@ pub fn pump_commands(mut s: State, e: engine.Engine) needs {
     http.HostLookup,
     sql.Db,
 } {
+    if s.choosing_image || s.choosing_project {
+        cp_choose_file(mut s)
+    }
     let rounds: u64 = 0
     while rounds < 8u64 {
         let pending: Vec<types.EngineCommand> = std.mem.replace(mut s.outbox, [])
@@ -1150,6 +1155,7 @@ pub fn pump_commands(mut s: State, e: engine.Engine) needs {
 }
 
 pub fn shutdown_engine(mut s: State, e: engine.Engine) needs {
+    ui.desktop.DesktopSys,
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,

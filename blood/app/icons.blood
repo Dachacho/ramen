@@ -1,0 +1,193 @@
+namespace app
+
+// Glyphs share an 18 pt grid. Size the path, including its stroke, before
+// handing it to the native canvas so it remains sharp on either backing scale.
+priv enum Glyph {
+    Bowl
+    Panel
+    Plus
+    Folder
+    Thread
+    Branch
+    Commit
+    Diff
+    Agents
+    Usage
+    Phone
+    Terminal
+    Spark
+    Activity
+    Image
+    Clip
+    Edit
+    Close
+    Right
+    Down
+    Up
+    Send
+    Stop
+    Pause
+    Play
+    Undo
+    Check
+    Refresh
+}
+
+priv fn pt(x: f32, y: f32, k: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * k, y * k)
+}
+
+priv fn path_line(mut c: ui.canvas.Ctx, k: f32, st: ui.canvas.StrokeStyle, points: [f32]) {
+    let i = 2u64
+    while i + 1 < points.len {
+        c.line(pt(points[i - 2], points[i - 1], k), pt(points[i], points[i + 1], k), st)
+        i += 2
+    }
+}
+
+priv fn bowl(mut c: ui.canvas.Ctx, size: f32, p: Palette, ground: ui.Color) {
+    // Same 24-unit coordinates as web/icon.svg, including the noodle cutout.
+    let k = size / 24.0
+    let center = pt(12.0, 11.5, k)
+    let last = pt(20.5, 11.5, k)
+    for i in 1..=32 {
+        let a = 3.14159265 * i.to_f32() / 32.0
+        let next = pt(12.0 + 8.5 * std.f32.cos(a), 11.5 + 8.5 * std.f32.sin(a), k)
+        c.tri_solid(center, last, next, p.chili, 0u32)
+        last = next
+    }
+    let cut = ui.canvas.StrokeStyle { width: 1.4 * k, ink: ground, caps: ui.CAP_ROUND }
+    for i in 0..2 {
+        let x = 5.8 + i.to_f32() * 6.2
+        c.cubic_bezier(pt(x, 11.5, k), pt(x + 2.0, 9.9, k), pt(x + 4.2, 13.1, k), pt(x + 6.2, 11.5, k), cut)
+    }
+    let sticks = ui.canvas.StrokeStyle { width: 1.4 * k, ink: p.text, caps: ui.CAP_ROUND }
+    c.line(pt(15.2, 3.6, k), center, sticks)
+    c.line(pt(17.9, 4.6, k), pt(13.4, 11.5, k), sticks)
+}
+
+priv fn glyph(mut v: ui.View<Msg>, key: str, kind: Glyph, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        let k = size / 18.0
+        let st = ui.canvas.StrokeStyle { width: std.f32.max(1.15, 1.55 * k), ink, caps: ui.CAP_ROUND }
+        match kind {
+            .Bowl => bowl(mut c, size, palette_dark(), ink)
+            .Close => {
+                path_line(mut c, k, st, [4.0,4.0,14.0,14.0])
+                path_line(mut c, k, st, [14.0,4.0,4.0,14.0])
+            }
+            .Panel | .Image => {
+                path_line(mut c, k, st, [2.0,3.0,16.0,3.0,16.0,15.0,2.0,15.0,2.0,3.0])
+                if kind is .Panel {
+                    path_line(mut c, k, st, [7.0,3.0,7.0,15.0])
+                } else {
+                    path_line(mut c, k, st, [2.0,13.0,6.0,9.0,9.0,12.0,12.0,9.0,16.0,13.0])
+                    c.arc(pt(11.0,6.3,k), k, 0.0, 6.284, st)
+                }
+            }
+            .Plus => {
+                path_line(mut c,k,st,[3.0,9.0,15.0,9.0])
+                path_line(mut c,k,st,[9.0,3.0,9.0,15.0])
+            }
+            .Folder => path_line(mut c,k,st,[2.0,14.5,2.0,3.5,7.0,3.5,9.0,5.5,16.0,5.5,16.0,14.5,2.0,14.5])
+            .Thread => {
+                c.arc(pt(9.0,8.5,k),6.6*k,2.83,8.94,st)
+                path_line(mut c,k,st,[2.7,10.5,2.0,16.0,6.0,14.5])
+            }
+            .Branch => {
+                c.arc(pt(4.5,4.0,k),2.0*k,0.0,6.284,st)
+                c.arc(pt(4.5,14.0,k),2.0*k,0.0,6.284,st)
+                c.arc(pt(14.0,6.0,k),2.0*k,0.0,6.284,st)
+                path_line(mut c,k,st,[4.5,6.0,4.5,12.0])
+                c.quad_bezier(pt(6.5,4.0,k),pt(10.0,4.0,k),pt(12.0,6.0,k),st)
+            }
+            .Commit => {
+                c.arc(pt(9.0,9.0,k),4.0*k,0.0,6.284,st)
+                path_line(mut c,k,st,[1.0,9.0,5.0,9.0])
+                path_line(mut c,k,st,[13.0,9.0,17.0,9.0])
+            }
+            .Diff => {
+                path_line(mut c,k,st,[3.0,2.0,15.0,2.0,15.0,16.0,3.0,16.0,3.0,2.0])
+                path_line(mut c,k,st,[7.0,6.5,11.0,6.5])
+                path_line(mut c,k,st,[9.0,4.5,9.0,8.5])
+                path_line(mut c,k,st,[7.0,12.0,11.0,12.0])
+            }
+            .Agents => {
+                path_line(mut c,k,st,[3.0,2.0,3.0,12.0,4.5,13.5,10.0,13.5])
+                path_line(mut c,k,st,[3.0,5.0,10.0,5.0])
+                for i in 0..2 {
+                    let y = 2.5 + i.to_f32()*8.5
+                    path_line(mut c,k,st,[10.0,y,15.0,y,15.0,y+5.0,10.0,y+5.0,10.0,y])
+                }
+            }
+            .Usage => {
+                path_line(mut c,k,st,[2.0,5.0,5.0,5.0])
+                path_line(mut c,k,st,[9.0,5.0,16.0,5.0])
+                path_line(mut c,k,st,[2.0,13.0,9.0,13.0])
+                path_line(mut c,k,st,[13.0,13.0,16.0,13.0])
+                c.arc(pt(7.0,5.0,k),2.0*k,0.0,6.284,st)
+                c.arc(pt(11.0,13.0,k),2.0*k,0.0,6.284,st)
+            }
+            .Phone => {
+                path_line(mut c,k,st,[4.5,1.5,13.5,1.5,13.5,16.5,4.5,16.5,4.5,1.5])
+                path_line(mut c,k,st,[8.0,13.5,10.0,13.5])
+            }
+            .Terminal => {
+                path_line(mut c,k,st,[2.0,4.0,7.0,9.0,2.0,14.0])
+                path_line(mut c,k,st,[9.0,14.0,15.0,14.0])
+            }
+            .Spark => {
+                for i in 0..4 {
+                    let a = i.to_f32()*0.785398
+                    let x = std.f32.cos(a)*7.0
+                    let y = std.f32.sin(a)*7.0
+                    c.line(pt(9.0-x,9.0-y,k), pt(9.0+x,9.0+y,k), st)
+                }
+            }
+            .Activity => path_line(mut c,k,st,[1.0,9.0,5.0,9.0,7.0,3.0,11.0,15.0,13.0,9.0,17.0,9.0])
+            .Clip => {
+                c.line(pt(15.5,8.0,k),pt(8.8,14.7,k),st)
+                c.cubic_bezier(pt(8.8,14.7,k),pt(5.0,18.5,k),pt(-0.5,13.0,k),pt(3.3,9.2,k),st)
+                c.line(pt(3.3,9.2,k),pt(10.6,1.9,k),st)
+                c.cubic_bezier(pt(10.6,1.9,k),pt(13.5,-1.0,k),pt(17.5,3.0,k),pt(14.6,5.9,k),st)
+                c.line(pt(14.6,5.9,k),pt(7.5,13.0,k),st)
+                c.cubic_bezier(pt(7.5,13.0,k),pt(5.8,14.7,k),pt(3.6,12.5,k),pt(5.3,10.8,k),st)
+                c.line(pt(5.3,10.8,k),pt(11.3,4.8,k),st)
+            }
+            .Edit => path_line(mut c,k,st,[2.5,15.5,3.5,11.5,12.5,2.5,15.5,5.5,6.5,14.5,2.5,15.5])
+            .Right => path_line(mut c,k,st,[6.5,4.0,11.5,9.0,6.5,14.0])
+            .Down => path_line(mut c,k,st,[4.0,6.5,9.0,11.5,14.0,6.5])
+            .Up => path_line(mut c,k,st,[4.0,11.5,9.0,6.5,14.0,11.5])
+            .Send => {
+                path_line(mut c,k,st,[3.0,9.0,9.0,3.0,15.0,9.0])
+                path_line(mut c,k,st,[9.0,3.0,9.0,16.0])
+            }
+            .Stop => {
+                let block = ui.canvas.StrokeStyle { width: 11.0*k, ink }
+                c.line(pt(3.5,9.0,k),pt(14.5,9.0,k),block)
+            }
+            .Pause => {
+                path_line(mut c,k,st,[6.0,4.0,6.0,14.0])
+                path_line(mut c,k,st,[12.0,4.0,12.0,14.0])
+            }
+            .Play => path_line(mut c,k,st,[5.0,3.0,14.0,9.0,5.0,15.0,5.0,3.0])
+            .Check => path_line(mut c,k,st,[3.0,9.0,7.0,13.0,15.0,5.0])
+            .Refresh => {
+                c.arc(pt(9.0,9.0,k),6.0*k,-0.8,4.8,st)
+                path_line(mut c,k,st,[12.0,2.0,15.5,6.0,10.5,6.0])
+            }
+            .Undo => {
+                path_line(mut c,k,st,[6.0,3.0,2.0,7.0,6.0,11.0])
+                c.cubic_bezier(pt(2.0,7.0,k),pt(9.0,7.0,k),pt(15.0,5.5,k),pt(15.0,14.5,k),st)
+            }
+        }
+    }
+}
+
+priv fn icon_action(mut v: ui.View<Msg>, p: Palette, key: str, kind: Glyph, label: str, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: quiet(mut v, p) }) { mut v =>
+        v.on_click(msg.clone())
+        v.describe(0u8, label)
+        glyph(mut v, "icon", kind, 15.0, p.dim)
+    }
+}

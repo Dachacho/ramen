@@ -97,3 +97,55 @@ pub fn th_dot_color(p: Palette, running: bool, waiting: bool, failed: bool, reso
     if resolved { return p.faint }
     p.faint
 }
+
+// All single-line chrome is mono. Reserve a whole extra cell for wide glyphs
+// and cut only at a UTF-8 boundary, including when labels contain line breaks.
+priv fn short_label(raw: str, cells: u64) -> str {
+    let value = raw.trim().replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let used = 0u64
+    let cut = 0u64
+    let at = 0u64
+    for ch in value.chars() {
+        used += if ch >= 0x2e80 { 2u64 } else { 1u64 }
+        if used > cells { return "${value[0..cut]}…" }
+        at += if ch < 128 { 1u64 } else if ch < 2048 { 2u64 } else if ch < 65536 { 3u64 } else { 4u64 }
+        if used < cells { cut = at }
+    }
+    value
+}
+
+priv fn quiet(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        hover_bg: .Some(p.surface2), pressed_opacity: .Some(0.65),
+        radius: RADIUS_CTRL, animate: true,
+    })
+}
+
+priv fn rule(mut v: ui.View<Msg>, p: Palette, key: str) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+priv fn mono(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn dot_view(mut v: ui.View<Msg>, color: ui.Color) {
+    v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(color), radius: 4.0 }) })
+}
+
+priv fn main_width(v: ui.View<Msg>, s: State) -> f32 {
+    v.vp().w - if s.sidebar_collapsed || v.vp().w < 760.0 { 1.0 } else { SIDEBAR_W + 1.0 }
+}
+
+priv fn floating_drawer(v: ui.View<Msg>, s: State) -> bool {
+    s.drawer_kind == .Subagents || main_width(v, s) < DRAWER_W + 500.0
+}
+
+priv fn center_width(v: ui.View<Msg>, s: State) -> f32 {
+    let docked = s.drawer_open && !floating_drawer(v, s)
+    main_width(v, s) - if docked { DRAWER_W } else { 0.0 }
+}
+
+priv fn reading_width(v: ui.View<Msg>, s: State) -> f32 {
+    std.f32.clamp(center_width(v, s) - 40.0, 320.0, READING_MAX_W)
+}
