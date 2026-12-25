@@ -183,12 +183,14 @@ priv fn peer_is_loopback_hostname(host: str) -> bool {
     if lower == "localhost" {
         return true
     }
-    let v4 = try { std.sys.Ipv4Addr.parse(host)? } catch { std.Malformed { .. } => return false }
-    if (v4.bits() >> 24) == 127u32 {
-        return true
+    match (try { std.sys.Ipv4Addr.parse(host)? }) {
+        .Ok(v4) => return (v4.bits() >> 24) == 127u32,
+        .Err(_) => (),
     }
-    let v6 = try { std.sys.Ipv6Addr.parse(host)? } catch { std.Malformed { .. } => return false }
-    eq_ci(v6.text(), "::1")
+    match (try { std.sys.Ipv6Addr.parse(host)? }) {
+        .Ok(v6) => eq_ci(v6.text(), "::1"),
+        .Err(_) => false,
+    }
 }
 
 /// Strips a port and IPv6 brackets/zone from a Host/Origin authority value.
@@ -214,9 +216,10 @@ priv fn host_without_port(authority: str) -> str {
 }
 
 priv fn is_ip_literal(host: str) -> bool {
-    let v4 = try { std.sys.Ipv4Addr.parse(host)? } catch { std.Malformed { .. } => return false }
-    let _ = v4
-    true
+    if (try { std.sys.Ipv4Addr.parse(host)? }) is .Ok(_) {
+        return true
+    }
+    (try { std.sys.Ipv6Addr.parse(host)? }) is .Ok(_)
 }
 
 priv fn url_host(url: str) -> str {
@@ -457,6 +460,18 @@ priv fn auth_check(server: Server, req: http.Request) -> Option<u16>
         let token = presented_token(req)
         if !token.is_empty() && const_eq(token, fixed) {
             return .None
+        }
+        // When the loopback token was auto-generated (not an explicit fixed
+        // --token), paired mobile devices authenticate with the rotatable
+        // mobile token or Tailscale owner identity.
+        if !server.config.token_explicit && mobile_enabled(server) {
+            if tailscale_user_authorized(server, req) {
+                return .None
+            }
+            let expected = engine.Engine.effective_mobile_token(server.eng)
+            if !expected.is_empty() && !token.is_empty() && const_eq(token, expected) {
+                return .None
+            }
         }
         return .Some(401u16)
     }

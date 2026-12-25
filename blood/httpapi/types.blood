@@ -5,6 +5,9 @@ namespace httpapi
 /// paired mobile token outside direct loopback requests).
 pub struct ServerConfig {
     pub token: str = ""
+    /// True when `token` was explicitly configured via `--token` / `RAMEN_TOKEN`
+    /// (locks mobile token rotation). False for auto-generated loopback tokens.
+    pub token_explicit: bool = false
     pub base_url: str = ""
     pub worktree_root: str = ""
     pub project_roots: Vec<str> = []

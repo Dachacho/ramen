@@ -924,3 +924,15 @@ test "SSE replay, snapshot overflow, subscriber cap, ping and tick semantics" {
         }
     }
 }
+
+test "ipv6 loopback and ip literal host checks" {
+    assert peer_is_loopback_hostname("localhost")
+    assert peer_is_loopback_hostname("127.0.0.1")
+    assert peer_is_loopback_hostname("::1")
+    assert !peer_is_loopback_hostname("192.168.1.5")
+    assert !peer_is_loopback_hostname("evil.example")
+    assert is_ip_literal("127.0.0.1")
+    assert is_ip_literal("::1")
+    assert is_ip_literal("fe80::1")
+    assert !is_ip_literal("evil.example")
+}

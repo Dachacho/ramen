@@ -49,35 +49,78 @@ priv fn mobile_lan_serve_once(
             return
         },
     }
-    let bind_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig {
-        addr: bits,
-        port: target.port,
-        tick_ms: .Some(50u64),
-        drain_ms: 1_500u64,
-        ..http.ServerConfig {}
-    })
-    let pair = match move bind_res {
-        .Ok(p) => p,
-        .Err(err) => {
-            log_line("mobile: LAN listen failed on ${target.ip}:${target.port}: ${std.text.show(err)}")
-            let _ = std.tasks.sleep(std.time.millis(200)) ?? ()
-            return
-        }
-    }
-    let (bound, handle) = pair
-    defer handle.release()
+    let lan_local = httpapi.Server.as_lan_listener(server)
+    let lan_sse = httpapi.Server.share(lan_local)
     let failure = ""
     let failed: bool = try {
         provide {
-            httpapi.ApiExchange(server),
-            MobileLanTicker(e, server, target.ip.clone(), target.port),
-            // pkg/http's SseHub.Memory is single-reactor; the secondary LAN
-            // listener serves static/REST/pairing with a local no-op hub.
-            // (Long-lived thread SSE stays on the primary listener / Tailscale.)
-            http.SseHub.None,
+            http.SseHub.Memory(http.SseHubConfig {}),
         } {
-            bound.run()?
-            false
+            let bind_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig {
+                addr: bits,
+                port: target.port,
+                tick_ms: .Some(50u64),
+                drain_ms: 1_500u64,
+                ..http.ServerConfig {}
+            })
+            let pair = match move bind_res {
+                .Ok(p) => p,
+                .Err(err) => {
+                    log_line("mobile: LAN listen failed on ${target.ip}:${target.port}: ${std.text.show(err)}")
+                    let _ = std.tasks.sleep(std.time.millis(200)) ?? ()
+                    httpapi.Server.release(move lan_sse)
+                    httpapi.Server.release(move lan_local)
+                    return
+                }
+            }
+            let (bound, handle) = pair
+            defer handle.release()
+            provide {
+                httpapi.ApiExchange(lan_local),
+                MobileLanTicker(e, server, target.ip.clone(), target.port),
+            } {
+                scope {
+                    let st = fork { sse_task(lan_sse) }
+                    let run_failed: bool = try {
+                        bound.run()?
+                        false
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            failure = "io: "
+                            failure.push(kind.message())
+                            true
+                        },
+                        http.RouteConflict.Duplicate { .. } => {
+                            failure = "duplicate route"
+                            true
+                        },
+                        http.RouteConflict.AmbiguousParam { .. } => {
+                            failure = "ambiguous param route"
+                            true
+                        },
+                        http.RouteConflict.AmbiguousAffix { .. } => {
+                            failure = "ambiguous affix route"
+                            true
+                        },
+                        http.RouteConflict.DuplicateRouteId { .. } => {
+                            failure = "duplicate route id"
+                            true
+                        },
+                        http.RouteConflict.InvalidPattern { .. } => {
+                            failure = "invalid route pattern"
+                            true
+                        },
+                        http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                            failure = "route backtrack limit"
+                            true
+                        },
+                    }
+                    httpapi.Server.close(lan_local)
+                    engine.Engine.notify_wake(e)
+                    let _ = std.tasks.Task.join_ok(move st)
+                    run_failed
+                }
+            }
         }
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -85,31 +128,9 @@ priv fn mobile_lan_serve_once(
             failure.push(kind.message())
             true
         },
-        http.RouteConflict.Duplicate { .. } => {
-            failure = "duplicate route"
-            true
-        },
-        http.RouteConflict.AmbiguousParam { .. } => {
-            failure = "ambiguous param route"
-            true
-        },
-        http.RouteConflict.AmbiguousAffix { .. } => {
-            failure = "ambiguous affix route"
-            true
-        },
-        http.RouteConflict.DuplicateRouteId { .. } => {
-            failure = "duplicate route id"
-            true
-        },
-        http.RouteConflict.InvalidPattern { .. } => {
-            failure = "invalid route pattern"
-            true
-        },
-        http.RouteConflict.BacktrackLimitExceeded { .. } => {
-            failure = "route backtrack limit"
-            true
-        },
     }
+    httpapi.Server.release(move lan_sse)
+    httpapi.Server.release(move lan_local)
     if failed {
         log_line("mobile: LAN listener serving failed (${failure})")
         let _ = std.tasks.sleep(std.time.millis(200)) ?? ()
@@ -551,7 +572,7 @@ pub fn run_with_db(cfg: Config) -> u8
         data_dir: db_dir.clone(),
         mcp_base_url: mcp_base.clone(),
         listen_addr: effective_addr.clone(),
-        fixed_token: cfg.token.clone(),
+        fixed_token: if cfg.token_explicit { cfg.token.clone() } else { "" },
         mock_enabled: false,
         scripted_enabled: cfg.e2e_scripted,
         scripted_extra_provider: cfg.extra_provider.clone(),
@@ -574,6 +595,7 @@ pub fn run_with_db(cfg: Config) -> u8
 
     let server = httpapi.Server.new(engine.Engine.share(e), httpapi.ServerConfig {
         token: cfg.token.clone(),
+        token_explicit: cfg.token_explicit,
         base_url: mcp_base.clone(),
         worktree_root,
         project_roots,
@@ -592,17 +614,17 @@ pub fn run_with_db(cfg: Config) -> u8
     let effective_cfg = cfg.clone()
     effective_cfg.addr = effective_addr.clone()
     log_line("open ${open_url(effective_cfg)}")
-    if cfg.headless {
+    if cfg.headless && cfg.e2e_scripted {
         let notice = "E2E_LISTENING ${mcp_base}\n"
         std.sys.Stdio.write_out(notice) ?? ()
     }
 
     let e_lan = engine.Engine.share(e)
-    let lan_server = httpapi.Server.as_lan_listener(server)
+    let lan_primary = httpapi.Server.share(server)
     let serve_result: Result<u8, std.sys.IoError> = try {
         provide { http.SseHub.Memory(http.SseHubConfig {}) } {
             scope {
-                let lt = fork { mobile_lan_task(e_lan, lan_server) }
+                let lt = fork { mobile_lan_task(e_lan, lan_primary) }
                 let served = run_serving(cfg, e, server, host, port)
                 httpapi.Server.close(server)
                 engine.Engine.notify_wake(e)
@@ -618,7 +640,7 @@ pub fn run_with_db(cfg: Config) -> u8
             1u8
         },
     }
-    httpapi.Server.release(move lan_server)
+    httpapi.Server.release(move lan_primary)
     engine.Engine.close(move e_lan)
     httpapi.Server.release(move server)
     engine.Engine.close(move e)

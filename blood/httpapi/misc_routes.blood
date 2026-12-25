@@ -30,13 +30,14 @@ pub fn Server.engine(server: Server) -> engine.Engine {
     engine.Engine.share(server.eng)
 }
 
-/// A second Server handle sharing state/engine that serves as the LAN
-/// listener (loopback Host trust disabled). Release with Server.release.
+/// A second Server handle sharing engine state that serves as the LAN
+/// listener (loopback Host trust disabled) with its own isolated SSE
+/// subscriber state for the LAN reactor's SseHub. Release with Server.release.
 pub fn Server.as_lan_listener(server: Server) -> Server {
     let mut_cfg = server.config.clone()
     mut_cfg.lan_listener = true
     Server {
-        state: std.sync.Shared.share(server.state),
+        state: std.sync.Shared.new_mutex(ServerState {}),
         eng: engine.Engine.share(server.eng),
         config: mut_cfg,
     }
@@ -127,119 +128,11 @@ priv fn detect_file_lang(path: str) -> str {
     }
 }
 
-/// Image validation matching `workspace_ops.validate_image` without its
-/// `std.os.current_euid` FFI dependency (single-link/regular/size/MIME/pixel
-/// checks plus project/root confinement; the uid ownership check is omitted).
-priv fn validate_image_for(server: Server, target: str, cwd: str) -> workspace_ops.ImageCheck
+priv fn load_image_for(server: Server, target: str, cwd: str, include_bytes: bool) -> workspace_ops.ImageBytesCheck
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sql.Db } {
-    let resolved = match (try { workspace_ops.resolve_open_target(target, cwd)? }) {
-        .Ok(v) => v,
-        .Err(_) => return .Forbidden { message: workspace_ops.UNAVAILABLE_IMAGE.clone() },
-    }
-    let path = resolved.path.clone()
     let open_roots = open_roots_for(server)
-    let mut_root = workspace_ops.matching_root(path, open_roots)
-    let mut_project = !mut_root.is_empty()
-    if !mut_project {
-        let image_roots = image_roots_for(server)
-        mut_root = workspace_ops.matching_root(path, image_roots)
-        if mut_root.is_empty() {
-            return .Forbidden { message: workspace_ops.UNAVAILABLE_IMAGE.clone() }
-        }
-    }
-    let info = match (try { std.sys.Fs.lstat(path)? }) {
-        .Ok(st) => st,
-        .Err(_) => return .Forbidden { message: workspace_ops.UNAVAILABLE_IMAGE.clone() },
-    }
-    if info.kind == .Dir {
-        if mut_project {
-            return .Unsupported { message: "Expected an image file." }
-        }
-        return .Forbidden { message: "Image must be a regular file." }
-    }
-    if info.kind != .File {
-        return .Forbidden { message: "Image must be a regular file." }
-    }
-    if info.len > workspace_ops.MAX_PREVIEW_BYTES {
-        return .TooLarge { message: "Image exceeds the 20 MiB preview limit." }
-    }
-    let fd = match (try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }) {
-        .Ok(v) => v,
-        .Err(_) => return .Forbidden { message: "Cannot open image." },
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let actual = match (try { std.sys.Fs.stat_fd(fd)? }) {
-        .Ok(v) => v,
-        .Err(_) => return .Forbidden { message: "Image changed while opening." },
-    }
-    if actual.kind != .File || actual.inode != info.inode || actual.dev != info.dev || actual.inode_hi != info.inode_hi {
-        return .Forbidden { message: "Image changed while opening." }
-    }
-    if !mut_project && info.nlink != 1 {
-        return .Forbidden { message: "Outside projects, only your own single-link images can be previewed." }
-    }
-    let size = actual.len
-    if size > workspace_ops.MAX_PREVIEW_BYTES {
-        return .TooLarge { message: "Image exceeds the 20 MiB preview limit." }
-    }
-    let ext0 = workspace_ops.extension_lower(path)
-    let mut_ext = ext0
-    let mut_mime = ""
-    if mut_project {
-        if mut_ext == ".ico" {
-            mut_mime = "image/x-icon"
-        } else if mut_ext == ".avif" {
-            mut_mime = "image/avif"
-        } else if mut_ext == ".svg" {
-            mut_mime = "image/svg+xml"
-        }
-    }
-    if mut_mime.is_empty() {
-        let read_limit = std.num.min(size, 1_048_576u64)
-        let header = match workspace_ops.read_prefix_nofollow(path, read_limit) {
-            .Some(v) => v,
-            .None => return .Forbidden { message: "Cannot open image." },
-        }
-        let parsed = workspace_ops.raster_header(header)
-        let (kind, width, height) = parsed
-        let expected = if kind == "image/png" {
-            ".png"
-        } else if kind == "image/jpeg" {
-            ".jpg"
-        } else if kind == "image/gif" {
-            ".gif"
-        } else if kind == "image/webp" {
-            ".webp"
-        } else if kind == "image/bmp" {
-            if mut_project { ".bmp" } else { "" }
-        } else {
-            ""
-        }
-        if mut_ext == ".jpeg" {
-            mut_ext = ".jpg"
-        } else if mut_ext == ".apng" {
-            mut_ext = ".png"
-        }
-        if expected.is_empty() || expected != mut_ext {
-            return .Unsupported { message: "Expected a valid PNG, JPEG, GIF or WebP image with a matching extension." }
-        }
-        if width <= 0 || height <= 0 {
-            return .Unsupported { message: "Invalid image dimensions." }
-        }
-        if width > workspace_ops.MAX_PREVIEW_PIXELS / height {
-            return .TooLarge { message: "Image exceeds the 12.6 megapixel preview limit." }
-        }
-        mut_mime = kind
-    }
-    .Ok {
-        info: workspace_ops.ImageInfo {
-            path,
-            mime: mut_mime,
-            size,
-            modified_ns: actual.modified.ns,
-            project: mut_project,
-        },
-    }
+    let image_roots = image_roots_for(server)
+    workspace_ops.read_validated_image(target, cwd, open_roots, image_roots, include_bytes)
 }
 
 // --- misc routes ---------------------------------------------------------
@@ -541,17 +434,13 @@ pub fn handle_image(server: Server, req: http.Request) -> http.Response
     let target = qparam(req, "target") ?? ""
     let cwd = qparam(req, "cwd") ?? ""
     let check = (qparam(req, "check") ?? "") == "1"
-    let result = validate_image_for(server, target, cwd)
+    let result = load_image_for(server, target, cwd, !check)
     match result {
-        .Ok { info } => {
+        .Ok { info, bytes } => {
             if check {
                 return http.Response.empty(204)
             }
-            let bytes = match (try { std.sys.Fs.read_regular_bounded(info.path, 20_971_520u64)? }) {
-                .Ok(b) => b,
-                .Err(_) => return error_response(403, "Cannot open image."),
-            }
-            http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes))
+            http.Response.bytes(200, bytes)
                 .with_content_type(info.mime)
                 .with_header("Cache-Control", "private, no-store")
                 .with_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")

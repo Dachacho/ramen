@@ -261,3 +261,14 @@ test "open URL and MCP base URL formatting" {
     assert !claude_disabled_value("")
     assert !claude_disabled_value("/bin/claude-agent-acp")
 }
+
+test "token_explicit distinguishes auto-generated loopback token from explicit config" {
+    let default_cfg = parse_config_from([], [], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert !default_cfg.token_explicit
+
+    let env_cfg = parse_config_from([], [("RAMEN_TOKEN", "0123456789abcdef")], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert env_cfg.token_explicit
+
+    let flag_cfg = parse_config_from(["--token", "0123456789abcdef"], [], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert flag_cfg.token_explicit
+}

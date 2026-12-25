@@ -21,6 +21,14 @@ pub enum ImageCheck {
     TooLarge { message: str }
 }
 
+@derive(Eq, Show)
+pub enum ImageBytesCheck {
+    Ok { info: ImageInfo, bytes: Vec<u8> }
+    Forbidden { message: str }
+    Unsupported { message: str }
+    TooLarge { message: str }
+}
+
 priv fn env_compat(suffix: str) -> Option<str> needs { std.sys.Env } {
     let primary = std.sys.Env.var("RAMEN_$suffix")
     match primary {
@@ -112,12 +120,46 @@ pub fn preview_roots_from_env() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     preview_roots(extra, mut_defaults)
 }
 
-/// Validates a linked local image against canonical open and image-only roots.
-pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_roots_list: Vec<str>) -> ImageCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn current_uid_via_id() -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("id")
+    std.sys.arg(mut cmd, "-u")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 {
+                return .None
+            }
+        }
+        .Signal { number: _ } => return .None,
+        .Unknown => return .None,
+    }
+    try {
+        .Some(std.text.parse_u64(out.stdout.trim().clone())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Validates a linked local image against canonical open and image-only roots,
+/// reading from the already-opened descriptor via `read_regular_bounded_fd`
+/// (eliminating path TOCTOU) and enforcing user ownership + single-link checks
+/// outside project roots.
+pub fn read_validated_image(
+    target: str,
+    cwd: str,
+    open_roots_list: Vec<str>,
+    image_roots_list: Vec<str>,
+    include_bytes: bool,
+) -> ImageBytesCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let resolved = try {
         resolve_open_target(target, cwd)?
     } catch {
-        Error { .. } => return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
+        Error { .. } => return ImageBytesCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
     }
     let path = resolved.path
     let mut_project_root = matching_root(path, open_roots_list)
@@ -125,61 +167,64 @@ pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_ro
     if !mut_project {
         mut_project_root = matching_root(path, image_roots_list)
         if mut_project_root.is_empty() {
-            return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() }
+            return ImageBytesCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() }
         }
     }
     let info = try {
         std.sys.Fs.lstat(path)?
     } catch {
-        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
+        std.sys.IoError { .. } => return ImageBytesCheck.Forbidden { message: UNAVAILABLE_IMAGE.clone() },
     }
     if info.kind == .Dir {
         if mut_project {
-            return ImageCheck.Unsupported { message: "Expected an image file." }
+            return ImageBytesCheck.Unsupported { message: "Expected an image file." }
         }
-        return ImageCheck.Forbidden { message: "Image must be a regular file." }
+        return ImageBytesCheck.Forbidden { message: "Image must be a regular file." }
     }
     if info.kind != .File {
-        return ImageCheck.Forbidden { message: "Image must be a regular file." }
+        return ImageBytesCheck.Forbidden { message: "Image must be a regular file." }
     }
     if info.len > MAX_PREVIEW_BYTES {
-        return ImageCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
+        return ImageBytesCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
     }
     let fd = try {
         std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     } catch {
-        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: "Cannot open image." },
+        std.sys.IoError { .. } => return ImageBytesCheck.Forbidden { message: "Cannot open image." },
     }
     defer std.sys.Fs.close_quiet(move fd)
     let actual = try {
         std.sys.Fs.stat_fd(fd)?
     } catch {
-        std.sys.IoError { .. } => return ImageCheck.Forbidden { message: "Image changed while opening." },
+        std.sys.IoError { .. } => return ImageBytesCheck.Forbidden { message: "Image changed while opening." },
     }
     if actual.kind != .File {
-        return ImageCheck.Forbidden { message: "Image changed while opening." }
+        return ImageBytesCheck.Forbidden { message: "Image changed while opening." }
     }
     if actual.inode != info.inode || actual.dev != info.dev || actual.inode_hi != info.inode_hi || actual.kind != info.kind {
-        return ImageCheck.Forbidden { message: "Image changed while opening." }
+        return ImageBytesCheck.Forbidden { message: "Image changed while opening." }
     }
     let size = actual.len
     if !mut_project {
+        if actual.nlink != 1 {
+            return ImageBytesCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." }
+        }
         let link_info = match stat_link_info(path) {
             .Some(v) => v,
-            .None => return ImageCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." },
+            .None => return ImageBytesCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." },
         }
         let (owner, nlink, dev, ino) = link_info
-        let current = std.os.current_euid()
+        let current = current_uid_via_id()
         let owns = match current {
-            .Some(uid) => uid.to_u64() == owner,
+            .Some(uid) => uid == owner,
             .None => false,
         }
         if !owns || nlink != 1 || dev != actual.dev || ino != actual.inode {
-            return ImageCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." }
+            return ImageBytesCheck.Forbidden { message: "Outside projects, only your own single-link images can be previewed." }
         }
     }
     if size > MAX_PREVIEW_BYTES {
-        return ImageCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
+        return ImageBytesCheck.TooLarge { message: "Image exceeds the 20 MiB preview limit." }
     }
     let ext_start = extension_lower(path)
     let mut_ext = ext_start
@@ -193,13 +238,18 @@ pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_ro
             mut_mime = "image/svg+xml"
         }
     }
-    if mut_mime.is_empty() {
-        let read_limit = std.num.min(size, 1 << 20)
-        let header = match read_prefix_nofollow(path, read_limit) {
-            .Some(v) => v,
-            .None => return ImageCheck.Forbidden { message: "Cannot open image." },
+    let body_bytes: Vec<u8> = if include_bytes || mut_mime.is_empty() {
+        let raw = try {
+            std.sys.Fs.read_regular_bounded_fd(fd, MAX_PREVIEW_BYTES)?
+        } catch {
+            std.sys.IoError { .. } => return ImageBytesCheck.Forbidden { message: "Cannot open image." },
         }
-        let parsed = raster_header(header)
+        std.bytes.Bytes.into_vec(move raw)
+    } else {
+        []
+    }
+    if mut_mime.is_empty() {
+        let parsed = raster_header(body_bytes)
         let (kind, width, height) = parsed
         let expected = if kind == "image/png" {
             ".png"
@@ -220,17 +270,18 @@ pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_ro
             mut_ext = ".png"
         }
         if expected.is_empty() || expected != mut_ext {
-            return ImageCheck.Unsupported { message: "Expected a valid PNG, JPEG, GIF or WebP image with a matching extension." }
+            return ImageBytesCheck.Unsupported { message: "Expected a valid PNG, JPEG, GIF or WebP image with a matching extension." }
         }
         if width <= 0 || height <= 0 {
-            return ImageCheck.Unsupported { message: "Invalid image dimensions." }
+            return ImageBytesCheck.Unsupported { message: "Invalid image dimensions." }
         }
         if width > MAX_PREVIEW_PIXELS / height {
-            return ImageCheck.TooLarge { message: "Image exceeds the 12.6 megapixel preview limit." }
+            return ImageBytesCheck.TooLarge { message: "Image exceeds the 12.6 megapixel preview limit." }
         }
         mut_mime = kind
     }
-    ImageCheck.Ok {
+    let out_bytes: Vec<u8> = if include_bytes { body_bytes } else { [] }
+    ImageBytesCheck.Ok {
         info: ImageInfo {
             path,
             mime: mut_mime,
@@ -238,6 +289,17 @@ pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_ro
             modified_ns: actual.modified.ns,
             project: mut_project,
         },
+        bytes: out_bytes,
+    }
+}
+
+/// Validates a linked local image against canonical open and image-only roots.
+pub fn validate_image(target: str, cwd: str, open_roots_list: Vec<str>, image_roots_list: Vec<str>) -> ImageCheck needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match read_validated_image(target, cwd, open_roots_list, image_roots_list, false) {
+        .Ok { info, bytes: _ } => ImageCheck.Ok { info },
+        .Forbidden { message } => ImageCheck.Forbidden { message },
+        .Unsupported { message } => ImageCheck.Unsupported { message },
+        .TooLarge { message } => ImageCheck.TooLarge { message },
     }
 }
 

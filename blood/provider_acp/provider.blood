@@ -354,6 +354,8 @@ priv fn spawn_child(mut p: AcpProvider) -> Result<(), types.ProviderError> needs
     let in_path = std.path.join(work_dir, ".ramen-acp-$file_tag.in.fifo")
     let out_path = std.path.join(work_dir, ".ramen-acp-$file_tag.out.fifo")
     let mkfifo = std.sys.command("/usr/bin/mkfifo")
+    std.sys.arg(mut mkfifo, "-m")
+    std.sys.arg(mut mkfifo, "0600")
     std.sys.arg(mut mkfifo, in_path)
     std.sys.arg(mut mkfifo, out_path)
     let mk_res: Result<std.sys.Output, std.sys.IoError> = try {
