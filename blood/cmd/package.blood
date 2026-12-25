@@ -1,8 +1,11 @@
 Package {
     name: "cmd"
     version: "0.1.0"
+    entry: "cmd.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
     deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "types", source: .Path { path: "../types" } }
         Dep { name: "store", source: .Path { path: "../store" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
         Dep { name: "provider_acp", source: .Path { path: "../provider_acp" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }

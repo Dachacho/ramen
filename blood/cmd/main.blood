@@ -1,0 +1,136 @@
+namespace cmd
+
+priv fn print_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn secret_env_name(flag_name: str) -> str {
+    if flag_name == "token" {
+        "RAMEN_TOKEN"
+    } else if flag_name == "opencode-password" {
+        "OPENCODE_PASSWORD"
+    } else {
+        flag_name.clone()
+    }
+}
+
+pub fn run_main() -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost,
+        ui.desktop.DesktopSys, http.Tls, http.HostLookup, http.WorkerLane, http.PipeLane,
+    } {
+    let args = std.os.args()
+    let vars = std.sys.Env.vars()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let default_db = store.default_db_path()
+    let parsed: Result<Config, Failure> = try parse_config_from(args, vars, home, default_db)
+    let cfg = match parsed {
+        .Ok(v) => v,
+        .Err(err) => {
+            log_line(err.message.clone())
+            return 2u8
+        },
+    }
+    if cfg.show_help {
+        print_stdout(HELP_TEXT)
+        return 0u8
+    }
+    if cfg.show_version {
+        print_stdout(version_line())
+        return 0u8
+    }
+    if cfg.preview {
+        return app.preview(cfg.capture_prefix.clone())
+    }
+    if cfg.smoke {
+        return app.smoke()
+    }
+    for flag_name in cfg.secret_flags {
+        let env_name = secret_env_name(flag_name.clone())
+        log_line("warning: --${flag_name} on the command line is visible to other local users (ps) and shell history; prefer the ${env_name} environment variable")
+    }
+    match check_listen_auth(cfg.clone()) {
+        .Err(err) => {
+            log_line(err.message)
+            return 1u8
+        },
+        .Ok(_) => (),
+    }
+    let dir_res: Result<(), Failure> = try ensure_parent_dir(cfg.db.clone())
+    match dir_res {
+        .Err(err) => {
+            log_line(err.message.clone())
+            return 1u8
+        },
+        .Ok(_) => (),
+    }
+    let lock_res = try store.lock_exclusive(cfg.db.clone())
+    let lock = match move lock_res {
+        .Ok(l) => l,
+        .Err(err) => {
+            log_line("lock database: ${err.message()}")
+            return 1u8
+        },
+    }
+    let token_res: Result<str, Failure> = try ensure_loopback_token(cfg.clone())
+    let code: u8 = 1u8
+    let setup_ok = false
+    match token_res {
+        .Ok(token) => {
+            cfg.token = token
+            setup_ok = true
+        },
+        .Err(err) => log_line(err.message.clone()),
+    }
+    if setup_ok {
+        let prep_res: Result<store.Store, store.Error> = try store.prepare_database(cfg.db.clone())
+        match prep_res {
+            .Ok(_) => {
+                let run_res: Result<u8, sql.Error> = try {
+                    provide { sql.sqlite.Open(cfg.db.clone(), .{}) } {
+                        run_with_db(cfg.clone())
+                    }
+                }
+                code = match run_res {
+                    .Ok(v) => v,
+                    .Err(err) => {
+                        log_line("open database: ${std.text.show(err)}")
+                        1u8
+                    },
+                }
+            },
+            .Err(err) => log_line("prepare database: ${err.message()}"),
+        }
+    }
+    lock.close()
+    code
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Live,
+        std.sys.Env.Snapshot,
+        std.sys.SystemStdio,
+        std.sys.Tty.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        http.TlsNone,
+        http.LiteralLookup,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        run_main()
+    }
+}

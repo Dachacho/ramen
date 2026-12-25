@@ -1,0 +1,475 @@
+namespace cmd
+
+priv layer CmdStopTicker(server: httpapi.Server): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if httpapi.Server.is_closed(server) {
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+pub fn addr_with_port(cfg_addr: str, port: u16) -> str {
+    let host = listen_host(cfg_addr)
+    let out = if host.is_empty() { "0.0.0.0" } else { host }
+    out.push(":")
+    out.push_u64(port.to_u64())
+    out
+}
+
+priv fn bind_bits(host: str) -> Result<u32, Failure> {
+    if host.is_empty() {
+        return .Ok(0u32)
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
+        return .Ok(0x7f00_0001u32)
+    }
+    match parse_ipv4_bits(host) {
+        .Some(bits) => .Ok(bits),
+        .None => .Err(Failure.new("unsupported listen host \"${host}\": pkg/http BoundServer binds IPv4 addresses only")),
+    }
+}
+
+priv fn serve_bind_config(bits: u32, port: u16) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: bits,
+        port,
+        drain_ms: 1_500u64,
+        ..http.ServerConfig {}
+    }
+}
+
+priv fn desktop_bind_config(bits: u32, port: u16) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: bits,
+        port,
+        tick_ms: .Some(100u64),
+        drain_ms: 1_500u64,
+        ..http.ServerConfig {}
+    }
+}
+
+pub fn apply_mobile_mode(cfg: Config, e: engine.Engine)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db, std.sys.Stdio,
+    } {
+    let mode_str = if cfg.mobile_explicit {
+        cfg.mobile.clone()
+    } else {
+        engine.Engine.saved_mobile_mode(e)
+    }
+    if mode_str.is_empty() || mode_str == "off" {
+        return
+    }
+    if !cfg.mobile_explicit {
+        log_line("mobile: restoring saved mode ${mode_str}")
+    }
+    match types.MobileMode.parse(mode_str) {
+        .Some(mode) => {
+            let res: Result<types.MobileStatus, engine.EngineError> = try engine.Engine.enable_mobile(e, mode)
+            match res {
+                .Ok(st) => {
+                    if st.enabled {
+                        if !st.url.is_empty() {
+                            log_line("mobile: enabled (${st.mode.wire()}) at ${st.url}")
+                        } else {
+                            log_line("mobile: enabled (${st.mode.wire()})")
+                        }
+                    } else if !st.error.is_empty() {
+                        log_line("mobile: enable ${mode_str} failed: ${st.error}")
+                    }
+                },
+                .Err(err) => log_line("mobile: enable ${mode_str} failed: ${err.message()}"),
+            }
+        },
+        .None => log_line("mobile: enable ${mode_str} failed: unknown mobile mode"),
+    }
+}
+
+priv fn worker_task(e: engine.Engine)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    engine.Engine.run_worker(e)
+}
+
+priv fn sse_task(server: httpapi.Server) needs { std.sys.Clock, http.SseHub } {
+    httpapi.Server.run_sse_pump(server)
+}
+
+priv fn headless_loop(
+    cfg: Config,
+    e: engine.Engine,
+    server: httpapi.Server,
+    move bound: http.BoundServer,
+    signals: std.sys.SignalWatcher,
+) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup,
+        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, sql.Db,
+    } {
+    let e_worker = engine.Engine.share(e)
+    let e_sse = engine.Engine.share(e)
+    let srv_sse = httpapi.Server.share(server)
+    let code: u8 = 0
+    scope {
+        let wt = fork { worker_task(e_worker) }
+        let st = fork { sse_task(srv_sse) }
+        let failed: bool = try {
+            bound.run_on_signals(signals)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            http.RouteConflict.Duplicate { .. } => true,
+            http.RouteConflict.AmbiguousParam { .. } => true,
+            http.RouteConflict.AmbiguousAffix { .. } => true,
+            http.RouteConflict.DuplicateRouteId { .. } => true,
+            http.RouteConflict.InvalidPattern { .. } => true,
+            http.RouteConflict.BacktrackLimitExceeded { .. } => true,
+        }
+        if failed {
+            log_line("http serving failed")
+            code = 1
+        }
+        log_line("received shutdown signal, shutting down")
+        httpapi.Server.close(server)
+        engine.Engine.shutdown(e)
+        let _ = std.tasks.Task.join_ok(move wt)
+        let _ = std.tasks.Task.join_ok(move st)
+    }
+    engine.Engine.close(move e_worker)
+    engine.Engine.close(move e_sse)
+    httpapi.Server.release(move srv_sse)
+    code
+}
+
+priv fn run_headless(
+    cfg: Config,
+    e: engine.Engine,
+    server: httpapi.Server,
+    move bound: http.BoundServer,
+) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup,
+        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, sql.Db,
+    } {
+    let sw_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+    ])
+    match move sw_res {
+        .Ok(signals) => {
+            let code = headless_loop(cfg, e, server, move bound, signals)
+            let _ = std.sys.Signals.close(move signals) ?? ()
+            code
+        },
+        .Err(err) => {
+            bound.close()
+            log_line("cannot watch signals: ${std.text.show(err)}")
+            1u8
+        },
+    }
+}
+
+priv fn desktop_server_task(server: httpapi.Server, host: str, port: u16)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup, http.SseHub,
+        http.WorkerLane, http.PipeLane, sql.Db,
+    } {
+    let bits = match bind_bits(host) {
+        .Ok(v) => v,
+        .Err(err) => {
+            log_line(err.message)
+            return
+        },
+    }
+    let bind_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(desktop_bind_config(bits, port))
+    match move bind_res {
+        .Ok(pair) => {
+            let (bound, handle) = pair
+            defer handle.release()
+            provide { httpapi.ApiExchange(server), CmdStopTicker(server) } {
+                let failed: bool = try {
+                    bound.run()?
+                    false
+                } catch {
+                    std.sys.IoError { .. } => true,
+                    http.RouteConflict.Duplicate { .. } => true,
+                    http.RouteConflict.AmbiguousParam { .. } => true,
+                    http.RouteConflict.AmbiguousAffix { .. } => true,
+                    http.RouteConflict.DuplicateRouteId { .. } => true,
+                    http.RouteConflict.InvalidPattern { .. } => true,
+                    http.RouteConflict.BacktrackLimitExceeded { .. } => true,
+                }
+                if failed {
+                    log_line("http serving failed")
+                }
+            }
+        },
+        .Err(err) => log_line("http listen failed on ${host}:${port}: ${std.text.show(err)}"),
+    }
+}
+
+priv fn desktop_signal_task(e: engine.Engine, server: httpapi.Server)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, http.Tls, http.HostLookup,
+        sql.Db, std.tasks.Tasks,
+    } {
+    let sw_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+    ])
+    let sw = match move sw_res {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    defer { let _ = std.sys.Signals.close(move sw) ?? () }
+    loop {
+        if httpapi.Server.is_closed(server) || engine.Engine.is_closed(e) {
+            break
+        }
+        let wait_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(
+            sw,
+            Option.Some(50_000_000u64),
+        )
+        match wait_res {
+            .Ok(opt) => {
+                match opt {
+                    .Some(_sig) => {
+                        log_line("received shutdown signal, shutting down")
+                        httpapi.Server.close(server)
+                        engine.Engine.shutdown(e)
+                        break
+                    },
+                    .None => (),
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn run_desktop(
+    cfg: Config,
+    e: engine.Engine,
+    server: httpapi.Server,
+    host: str,
+    port: u16,
+) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup,
+        http.SseHub, http.WorkerLane, http.PipeLane, sql.Db, ui.WindowHost, ui.desktop.DesktopSys,
+    } {
+    let e_worker = engine.Engine.share(e)
+    let e_sse = engine.Engine.share(e)
+    let e_signal = engine.Engine.share(e)
+    let e_control = engine.Engine.share(e)
+    let e_app = engine.Engine.share(e)
+    let srv_server = httpapi.Server.share(server)
+    let srv_sse = httpapi.Server.share(server)
+    let srv_signal = httpapi.Server.share(server)
+    let exit_code: u8 = 0
+    scope {
+        let wt = fork { worker_task(e_worker) }
+        let st = fork { sse_task(srv_sse) }
+        let srv_task = fork { desktop_server_task(srv_server, host.clone(), port) }
+        let sig_task = fork { desktop_signal_task(e_signal, srv_signal) }
+        exit_code = app.run(move e_app, app.AppOptions {})
+        httpapi.Server.close(server)
+        if !engine.Engine.is_closed(e_control) {
+            engine.Engine.shutdown(e_control)
+        }
+        let _ = std.tasks.Task.join_ok(move sig_task)
+        let _ = std.tasks.Task.join_ok(move srv_task)
+        let _ = std.tasks.Task.join_ok(move st)
+        let _ = std.tasks.Task.join_ok(move wt)
+    }
+    engine.Engine.close(move e_worker)
+    engine.Engine.close(move e_sse)
+    engine.Engine.close(move e_signal)
+    engine.Engine.close(move e_control)
+    httpapi.Server.release(move srv_server)
+    httpapi.Server.release(move srv_sse)
+    httpapi.Server.release(move srv_signal)
+    exit_code
+}
+
+priv fn run_serving(
+    cfg: Config,
+    e: engine.Engine,
+    server: httpapi.Server,
+    host: str,
+    port: u16,
+) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup,
+        http.SseHub, http.WorkerLane, http.PipeLane, sql.Db,
+        ui.WindowHost, ui.desktop.DesktopSys,
+    } {
+    if cfg.headless {
+        let bits = match bind_bits(host) {
+            .Ok(v) => v,
+            .Err(err) => {
+                log_line(err.message)
+                return 1u8
+            },
+        }
+        let bind_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(serve_bind_config(bits, port))
+        let pair = match move bind_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                log_line("http listen failed on ${host}:${port}: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+        let (bound, handle) = pair
+        defer handle.release()
+        let code = provide { httpapi.ApiExchange(server), http.Ticker.None } {
+            run_headless(cfg.clone(), e, server, move bound)
+        }
+        return code
+    }
+    run_desktop(cfg, e, server, host, port)
+}
+
+/// Runs after the SQLite layer is provided. Builds providers + engine + server,
+/// restores mobile mode, and serves headless or desktop until shutdown.
+pub fn run_with_db(cfg: Config) -> u8
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Tls, http.HostLookup,
+        http.WorkerLane, http.PipeLane, sql.Db,
+        ui.WindowHost, ui.desktop.DesktopSys,
+    } {
+    let store_res: Result<store.Store, store.Error> = try store.open(cfg.db)
+    let s = match store_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            log_line("open database: ${err.message()}")
+            return 1u8
+        },
+    }
+    let reset_res: Result<i64, store.Error> = try s.reset_running_threads()
+    match reset_res {
+        .Ok(n) => {
+            if n > 0i64 {
+                log_line("reset ${n} thread(s) left running by a previous session")
+            }
+        },
+        .Err(err) => log_line("reset stale running threads: ${err.message()}"),
+    }
+    let clear_res: Result<(), store.Error> = try s.clear_provider_sessions(types.ProviderKind.Acp)
+    match clear_res {
+        .Ok(_) => (),
+        .Err(err) => log_line("clear acp sessions on startup: ${err.message()}"),
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let configured_port = listen_port(cfg.addr)
+    let host = listen_host(cfg.addr)
+    let mut_port = configured_port
+    let mut_addr = addr_with_port(cfg.addr, configured_port)
+    if configured_port == 0u16 {
+        let bits0 = match bind_bits(host) {
+            .Ok(v) => v,
+            .Err(err) => {
+                log_line(err.message)
+                return 1u8
+            },
+        }
+        let pre_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(serve_bind_config(bits0, 0u16))
+        match move pre_res {
+            .Ok(pair) => {
+                let (pre_bound, pre_handle) = pair
+                mut_port = pre_handle.port()
+                pre_handle.release()
+                pre_bound.close()
+                mut_addr = addr_with_port(cfg.addr, mut_port)
+            },
+            .Err(err) => {
+                log_line("http listen failed on ${host}:0: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+    }
+    let port = mut_port
+    let effective_addr = mut_addr.clone()
+    let mcp_base = mcp_base_url(cfg.addr, port)
+    let web_root = resolve_web_root(cfg)
+    let worktree_root = default_worktree_root(home)
+    let db_dir = std.path.parent(cfg.db) ?? "."
+    let attachments_dir = std.path.join(db_dir, "attachments")
+    let project_roots = effective_project_roots(cfg, home)
+    let oc_password = ensure_opencode_password(cfg)
+    let providers = build_provider_set(cfg, oc_password)
+    let options = engine.EngineOptions {
+        worktree_root: worktree_root.clone(),
+        attachments_dir: attachments_dir.clone(),
+        data_dir: db_dir.clone(),
+        mcp_base_url: mcp_base.clone(),
+        listen_addr: effective_addr.clone(),
+        fixed_token: cfg.token.clone(),
+        mock_enabled: false,
+        ..engine.EngineOptions {}
+    }
+    let engine_res: Result<engine.Engine, engine.EngineError> = try engine.Engine.new(
+        s.clone(),
+        options,
+        providers,
+    )
+    engine.ProviderSet.release(providers)
+    let e = match engine_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            log_line("start engine: ${err.message()}")
+            return 1u8
+        },
+    }
+    apply_mobile_mode(cfg, e)
+
+    let server = httpapi.Server.new(engine.Engine.share(e), httpapi.ServerConfig {
+        token: cfg.token.clone(),
+        base_url: mcp_base.clone(),
+        worktree_root,
+        project_roots,
+        image_roots: [],
+        web_root,
+        tailscale_host: "",
+        attachments_dir,
+        lan_listener: false,
+        sse_max_clients: 64u64,
+    })
+    log_line("listening on http://${effective_addr} (db ${cfg.db})")
+    let effective_cfg = cfg.clone()
+    effective_cfg.addr = effective_addr.clone()
+    log_line("open ${open_url(effective_cfg)}")
+    if cfg.headless {
+        let notice = "E2E_LISTENING ${mcp_base}\n"
+        std.sys.Stdio.write_out(notice) ?? ()
+    }
+
+    let serve_result: Result<u8, std.sys.IoError> = try {
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            run_serving(cfg, e, server, host, port)
+        }
+    }
+    let code = match serve_result {
+        .Ok(v) => v,
+        .Err(err) => {
+            log_line("http server setup failed: ${std.text.show(err)}")
+            1u8
+        },
+    }
+    httpapi.Server.release(move server)
+    engine.Engine.close(move e)
+    code
+}

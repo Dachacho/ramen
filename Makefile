@@ -1,4 +1,10 @@
-.PHONY: build dist demo check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history
+.PHONY: build dist demo check check-fast lint typecheck-web test-go test-web test-e2e race check-binary bench bench-history blood-check blood-lint blood-test blood-build blood-bundle blood-clean
+
+BLOOD ?= $(HOME)/.blood/bin/blood
+BLOOD_TOOLCHAIN ?= 0.0.22
+BLOOD_OUT ?= .tmp/blood
+BLOOD_BIN := $(BLOOD_OUT)/ramen
+BLOOD_APP ?= Ramen.app
 
 STATICCHECK := go run honnef.co/go/tools/cmd/staticcheck@v0.8.2
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -63,3 +69,32 @@ bench:
 
 bench-history:
 	go test ./internal/store -run '^$$' -bench History -benchmem
+
+# Blood 0.0.22 rewrite targets. Run these one at a time: Blood owns each
+# package's build store and does not tolerate concurrent commands per package.
+blood-check:
+	cd blood && BLOOD_TOOLCHAIN=$(BLOOD_TOOLCHAIN) "$(BLOOD)" check
+
+blood-lint:
+	cd blood && BLOOD_TOOLCHAIN=$(BLOOD_TOOLCHAIN) "$(BLOOD)" lint
+
+blood-test:
+	cd blood && BLOOD_TOOLCHAIN=$(BLOOD_TOOLCHAIN) "$(BLOOD)" test
+
+blood-build:
+	mkdir -p $(BLOOD_OUT)
+	cd blood && BLOOD_TOOLCHAIN=$(BLOOD_TOOLCHAIN) "$(BLOOD)" build cmd.main -o ../$(BLOOD_BIN)
+	rm -rf $(BLOOD_OUT)/web
+	cp -R web $(BLOOD_OUT)/web
+
+blood-bundle: blood-build
+	rm -rf $(BLOOD_APP)
+	mkdir -p $(BLOOD_APP)/Contents/MacOS $(BLOOD_APP)/Contents/Resources
+	cp $(BLOOD_BIN) $(BLOOD_APP)/Contents/MacOS/ramen
+	cp blood/Info.plist $(BLOOD_APP)/Contents/Info.plist
+	cp -R web $(BLOOD_APP)/Contents/Resources/web
+	codesign --force --sign - $(BLOOD_APP)
+	codesign --verify --deep --strict $(BLOOD_APP)
+
+blood-clean:
+	rm -rf $(BLOOD_OUT) $(BLOOD_APP)
