@@ -90,7 +90,8 @@ blood-build:
 blood-bundle: blood-build
 	rm -rf $(BLOOD_APP)
 	mkdir -p $(BLOOD_APP)/Contents/MacOS $(BLOOD_APP)/Contents/Resources
-	cp $(BLOOD_BIN) $(BLOOD_APP)/Contents/MacOS/ramen
+	clang -fobjc-arc -O2 -Wall -Wextra -framework Cocoa -framework WebKit blood/macos/main.m -o $(BLOOD_APP)/Contents/MacOS/ramen
+	cp $(BLOOD_BIN) $(BLOOD_APP)/Contents/MacOS/ramen-server
 	cp blood/Info.plist $(BLOOD_APP)/Contents/Info.plist
 	cp -R web $(BLOOD_APP)/Contents/Resources/web
 	codesign --force --sign - $(BLOOD_APP)
