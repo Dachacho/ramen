@@ -4,7 +4,9 @@
 
 **electron ate my 8 gb mac. so i made ramen.**
 
-one go binary that runs claude code, codex, gemini and opencode side by side in your browser, on the subscriptions you already pay for. no electron, no account, no telemetry.
+claude code, codex, gemini and opencode side by side in a native macOS app (or your browser), on the subscriptions you already pay for. [blood](https://github.com/anomalyco/blood) backend, 117 KB macOS WebKit host, no electron, no account, no telemetry.
+
+looking for the earlier single-binary Go version? it lives on [`archive/go-v0.1`](https://github.com/Dachacho/ramen/tree/archive/go-v0.1) ([`v0.1.2`](https://github.com/Dachacho/ramen/releases/tag/v0.1.2)).
 
 <img src="site/hero.jpg" width="100%" alt="ramen on a laptop: codex delegated a read-only price check to claude code and the subagent shows done. next to it, the same thread on a phone, with claude's findings and a reply being typed.">
 
@@ -12,11 +14,12 @@ one go binary that runs claude code, codex, gemini and opencode side by side in 
 
 | | |
 | --- | --- |
-| binary | 13.9 MB |
-| memory, idle | ~15 MB |
-| memory, after opening 20 threads five times each | ~23 MB |
+| blood backend (`ramen-server`) | 11 MB |
+| macOS `WKWebView` host (`Ramen.app`) | 117 KB |
+| go CLI binary (`v0.1` / `install.sh`) | 13.9 MB |
+| go daemon idle / active (measured on `v0.1`) | ~15 MB / ~23 MB |
 
-measured on an m-series mac, the ramen process only. the agent CLIs it drives use their own memory either way, ramen just doesn't add a browser engine on top.
+measured on an m-series mac. the agent CLIs it drives use their own memory either way, ramen just doesn't bundle chromium on top.
 
 next to the electron agent app i used before, same mac, both idle with my real threads open: about 645 MB for it, about 71 MB for ramen plus its browser tab (agent CLIs left out on both sides).
 
@@ -48,9 +51,24 @@ real recordings at 1x.
 
 ## how it stays small
 
-go, a pure-go sqlite, and a vanilla js ui baked into the binary. no node build, no framework, no bundled chromium: the browser you already have open is the ui.
+a [blood](https://github.com/anomalyco/blood) (`0.0.22`) backend with native sqlite (`pkg/bsqlite`) and a vanilla js ui (`web/`). no node build, no framework, no bundled chromium. on macOS, `Ramen.app` wraps it in a 117 KB `WKWebView` shell using the system WebKit you already have; pass `--headless` (or use your phone over tailscale/LAN) to run it in any browser.
+
+the original pure-Go single-binary version is archived at [`archive/go-v0.1`](https://github.com/Dachacho/ramen/tree/archive/go-v0.1).
 
 ## install
+
+### macOS app (Blood `0.0.22` + `WKWebView`)
+
+requires Apple Silicon, macOS 15+, Xcode Command Line Tools, and [Blood `0.0.22`](https://github.com/anomalyco/blood/releases) at `~/.blood/bin/blood`:
+
+```bash
+make blood-bundle
+open Ramen.app
+```
+
+`Ramen.app` launches the Blood backend (`ramen-server --headless`), signs the window in automatically, and shuts the backend down on quit. pass `--headless` to `Ramen.app/Contents/MacOS/ramen` to run server-only.
+
+### prebuilt CLI (macOS or linux, Go build)
 
 macOS or linux, arm64 or x86_64:
 
@@ -58,7 +76,7 @@ macOS or linux, arm64 or x86_64:
 curl -fsSL https://raw.githubusercontent.com/Dachacho/ramen/main/install.sh | sh
 ```
 
-it downloads the release for your machine, checks it against the release's `SHA256SUMS`, and puts `ramen` in `~/.local/bin`. no sudo. set `RAMEN_INSTALL_DIR` to put it somewhere else, or `RAMEN_VERSION=v0.1.0` to pin a version.
+it downloads the release for your machine, checks it against the release's `SHA256SUMS`, and puts `ramen` in `~/.local/bin`. no sudo. set `RAMEN_INSTALL_DIR` to put it somewhere else, or `RAMEN_VERSION=v0.2.0` to pin a version.
 
 with go 1.27.5+ instead:
 
@@ -79,7 +97,7 @@ install whichever you use, sign in with its own CLI, and ramen finds it on the n
 
 **your logins stay yours.** ramen only starts the official CLIs. it never reads their credential files or tokens.
 
-**agents run with full access.** they edit files and run commands in the folder you point a thread at, without asking first. that's how i use them, so it's the default. point threads at repos you'd let an agent touch, use a worktree per thread if you want a sandbox, and lean on the per-turn checkpoints to revert. claude's mode can be turned down with `CLAUDE_ACP_MODE` (for example `acceptEdits` or `default`); codex and gemini always run with full access in v0.1.
+**agents run with full access.** they edit files and run commands in the folder you point a thread at, without asking first. that's how i use them, so it's the default. point threads at repos you'd let an agent touch, use a worktree per thread if you want a sandbox, and lean on the per-turn checkpoints to revert. claude's mode can be turned down with `CLAUDE_ACP_MODE` (for example `acceptEdits` or `default`); codex and gemini always run with full access.
 
 ## configuration
 
@@ -127,7 +145,12 @@ ramen was called acp-connector. Upgrading needs nothing: an existing `~/.local/s
 ## development
 
 ```bash
-make build           # CGO_ENABLED=0 binary with embedded web/
+make blood-check     # blood check across blood/ workspace
+make blood-lint      # blood lint across blood/ workspace
+make blood-test      # blood test across blood/ workspace (181 tests)
+make blood-build     # build Blood backend binary (.tmp/blood/ramen)
+make blood-bundle    # build + ad-hoc sign Ramen.app (WKWebView host + Blood backend)
+make build           # CGO_ENABLED=0 Go binary with embedded web/
 make check-fast      # gofmt, go mod tidy -diff, go vet, staticcheck, JS typecheck, Go tests, web tests
 make check           # check-fast + -race + Playwright E2E + binary size check
 make test-go         # go test ./...

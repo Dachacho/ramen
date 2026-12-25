@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ramen: electron ate my 8 gb mac</title>
-<meta name="description" content="one 14 MB go binary: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta name="description" content="claude code, codex, gemini and opencode side by side in a native macOS app or your browser, on the subs you already pay for. blood backend, zero electron.">
 <meta property="og:title" content="ramen: electron ate my 8 gb mac. so i made ramen.">
-<meta property="og:description" content="one 14 MB go binary: claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for.">
+<meta property="og:description" content="claude code, codex, gemini and opencode side by side in a native macOS app or your browser, on the subs you already pay for. blood backend, zero electron.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://dachacho.github.io/ramen/">
 <meta property="og:image" content="https://dachacho.github.io/ramen/ramen-poster.jpg">
@@ -172,16 +172,16 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       <div>
         <p class="prompt"><b>~</b> $ ramen --why</p>
         <h1>electron ate my<br>8 gb mac.<br>so i made <em>ramen</em>.</h1>
-        <p class="lede">claude code, codex, gemini and opencode side by side in your browser, on the subs you already pay for. one go binary. no electron, no account, no telemetry.</p>
+        <p class="lede">claude code, codex, gemini and opencode side by side in a native macOS app (or your browser), on the subs you already pay for. blood backend, 117 KB WebKit shell, no electron, no account, no telemetry.</p>
         <div class="install">
           <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/Dachacho/ramen/main/install.sh | sh</code>
           <button class="copy" type="button" data-copy="installCmd">copy</button>
         </div>
-        <p class="alt heads-up">heads up: agents run with full access in the folders you point them at. <a href="#what">more</a></p>
+        <p class="alt heads-up">heads up: agents run with full access in the folders you point them at. <a href="#what">more</a> · <a href="https://github.com/Dachacho/ramen/tree/archive/go-v0.1">go v0.1 archive</a></p>
         <div class="actions">
           <a class="btn" href="https://github.com/Dachacho/ramen">get it on github</a>
           <a class="btn ghost" href="demo/">try the demo</a>
-          <span class="alt">macOS + linux · or <code>go install github.com/Dachacho/ramen/cmd/ramen@latest</code></span>
+          <span class="alt">macOS app (<code>make blood-bundle</code>) · linux + macOS CLI</span>
         </div>
       </div>
 
@@ -200,8 +200,8 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
         <hr>
         <dl class="muted">
           <div class="row"><dt>electron</dt><span class="lead"></span><dd>0 MB</dd></div>
-          <div class="row"><dt>ramen, idle</dt><span class="lead"></span><dd>~15 MB</dd></div>
-          <div class="row"><dt>binary</dt><span class="lead"></span><dd>14 MB</dd></div>
+          <div class="row"><dt>blood backend</dt><span class="lead"></span><dd>11 MB</dd></div>
+          <div class="row"><dt>macOS host</dt><span class="lead"></span><dd>117 KB</dd></div>
         </dl>
         <hr>
         <div class="total"><span>TOTAL ELECTRON</span><span>0</span></div>
@@ -255,19 +255,19 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
       <h2 id="small-h">how small</h2>
       <p class="kicker">measured on my mac with my real threads, ramen's own process.</p>
       <dl class="numbers">
-        <div><dt>binary</dt><dd>13.9 <small>MB</small></dd></div>
-        <div><dt>memory, idle</dt><dd>~15 <small>MB</small></dd></div>
-        <div><dt>after opening 20 threads ×5</dt><dd>~23 <small>MB</small></dd></div>
+        <div><dt>blood backend</dt><dd>11 <small>MB</small></dd></div>
+        <div><dt>macOS WebKit host</dt><dd>117 <small>KB</small></dd></div>
+        <div><dt>bundled chromium</dt><dd>0 <small>MB</small></dd></div>
       </dl>
       <div class="vs">
         <h3>next to the electron app i used before</h3>
-        <p>same mac, both idle with my real threads open. ramen counted with its browser tab. agent CLIs left out on both sides.</p>
+        <p>same mac, both idle with my real threads open (measured on the <a href="https://github.com/Dachacho/ramen/tree/archive/go-v0.1">go v0.1</a> daemon + browser tab; agent CLIs left out on both sides).</p>
         <div class="bar"><b>electron agent app</b><span style="width:100%">~645 MB</span></div>
         <div class="bar ramen"><b>ramen + its tab</b><span style="width:11%">~71 MB</span></div>
       </div>
       <div class="prose">
-        <p>go, a pure-go sqlite, and a vanilla js ui baked into the binary. no node build, no framework, no bundled chromium: the browser you already have open is the ui.</p>
-        <p>the agent CLIs use their own memory either way. ramen just doesn't stack another browser engine on top of them.</p>
+        <p>a <a href="https://github.com/anomalyco/blood">blood</a> backend with native sqlite, a vanilla js ui, and a 117 KB macOS <code>WKWebView</code> shell using the system WebKit you already have — or run <code>--headless</code> in any browser. no node build, no framework, no bundled chromium.</p>
+        <p>the agent CLIs use their own memory either way. ramen just doesn't stack another browser engine on top of them. the original pure-Go single-binary version is archived on <a href="https://github.com/Dachacho/ramen/tree/archive/go-v0.1"><code>archive/go-v0.1</code></a>.</p>
       </div>
     </section>
 
@@ -288,7 +288,7 @@ footer { padding: 40px 0 56px; border-top: 1px solid #262119; color: var(--faint
 
   <footer>
     <span>ramen · MIT · made on an 8 gb mac</span>
-    <a href="https://github.com/Dachacho/ramen">github.com/Dachacho/ramen</a>
+    <span><a href="https://github.com/Dachacho/ramen/tree/archive/go-v0.1">go v0.1 archive</a> · <a href="https://github.com/Dachacho/ramen">github.com/Dachacho/ramen</a></span>
   </footer>
 </div>
 <script>
