@@ -1,0 +1,162 @@
+namespace httpapi
+
+// JSON request bodies accept both snake_case and camelCase aliases.
+@derive(std.Json)
+pub struct PrefsPatchReq {
+    @std.Json(rename: "pinnedModels")
+    pub pinned_models: Option<Vec<str>> = .None,
+    @std.Json(rename: "defaultDelegateProvider")
+    pub default_delegate_provider: Option<str> = .None,
+    @std.Json(rename: "defaultDelegateModel")
+    pub default_delegate_model: Option<str> = .None,
+    @std.Json(rename: "gitProvider")
+    pub git_provider: Option<str> = .None,
+    @std.Json(rename: "gitModel")
+    pub git_model: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CreateThreadReq {
+    pub title: str = "",
+    pub cwd: str = "",
+    pub provider: str = "",
+    @std.Json(rename: "activeProvider")
+    pub active_provider_camel: str = "",
+    @std.Json(rename: "active_provider")
+    pub active_provider_snake: str = "",
+    pub model: str = "",
+    @std.Json(rename: "activeModel")
+    pub active_model_camel: str = "",
+    @std.Json(rename: "active_model")
+    pub active_model_snake: str = "",
+    @std.Json(rename: "createWorktree")
+    pub create_worktree_camel: bool = false,
+    @std.Json(rename: "create_worktree")
+    pub create_worktree_snake: bool = false,
+    pub branch: str = "",
+    @std.Json(rename: "parentThreadId")
+    pub parent_camel: str = "",
+    @std.Json(rename: "parent_thread_id")
+    pub parent_snake: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchThreadReq {
+    pub title: Option<str> = .None,
+    @std.Json(rename: "active_provider")
+    pub active_provider_snake: Option<str> = .None,
+    @std.Json(rename: "activeProvider")
+    pub active_provider_camel: Option<str> = .None,
+    @std.Json(rename: "active_model")
+    pub active_model_snake: Option<str> = .None,
+    @std.Json(rename: "activeModel")
+    pub active_model_camel: Option<str> = .None,
+    @std.Json(rename: "worktree_branch")
+    pub worktree_branch_snake: Option<str> = .None,
+    @std.Json(rename: "worktreeBranch")
+    pub worktree_branch_camel: Option<str> = .None,
+    pub status: Option<str> = .None,
+    pub resolved: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct SendReq {
+    pub content: str = "",
+    pub provider: str = "",
+    @std.Json(rename: "active_provider")
+    pub active_provider_snake: str = "",
+    @std.Json(rename: "activeProvider")
+    pub active_provider_camel: str = "",
+    pub model: str = "",
+    @std.Json(rename: "active_model")
+    pub active_model_snake: str = "",
+    @std.Json(rename: "activeModel")
+    pub active_model_camel: str = "",
+    @std.Json(rename: "modelMentions")
+    pub model_mentions: Vec<types.ModelMention> = [],
+    @std.Json(rename: "model_mentions")
+    pub model_mentions_snake: Vec<types.ModelMention> = [],
+    pub attachments: Vec<types.AttachmentInput> = [],
+    @std.Json(rename: "redirectTurnId")
+    pub redirect_turn_id_camel: str = "",
+    @std.Json(rename: "redirect_turn_id")
+    pub redirect_turn_id_snake: str = "",
+}
+
+@derive(std.Json)
+pub struct EditReq {
+    pub content: str = "",
+    pub provider: str = "",
+    @std.Json(rename: "active_provider")
+    pub active_provider_snake: str = "",
+    @std.Json(rename: "activeProvider")
+    pub active_provider_camel: str = "",
+    pub model: str = "",
+    @std.Json(rename: "active_model")
+    pub active_model_snake: str = "",
+    @std.Json(rename: "activeModel")
+    pub active_model_camel: str = "",
+    @std.Json(rename: "modelMentions")
+    pub model_mentions: Vec<types.ModelMention> = [],
+    @std.Json(rename: "model_mentions")
+    pub model_mentions_snake: Vec<types.ModelMention> = [],
+    pub attachments: Vec<types.AttachmentInput> = [],
+    pub revert: bool = false,
+    @std.Json(rename: "checkpoint_id")
+    pub checkpoint_id_snake: str = "",
+    @std.Json(rename: "checkpointId")
+    pub checkpoint_id_camel: str = "",
+}
+
+@derive(std.Json)
+pub struct QueuePatchReq {
+    pub content: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+}
+
+@derive(std.Json)
+pub struct QueueReorderReq {
+    pub before: Vec<str> = [],
+    pub ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct RevertReq {
+    pub id: str = "",
+}
+
+@derive(std.Json)
+pub struct GitSuggestReq {
+    pub kind: str = "",
+    pub base: str = "",
+}
+
+@derive(std.Json)
+pub struct GitCommitReq {
+    pub message: str = "",
+    pub push: bool = false,
+}
+
+@derive(std.Json)
+pub struct GitPrReq {
+    pub title: str = "",
+    pub body: str = "",
+    pub base: str = "",
+}
+
+@derive(std.Json)
+pub struct GitMergeReq {
+    @std.Json(rename: "commitFirst")
+    pub commit_first_camel: bool = false,
+    @std.Json(rename: "commit_first")
+    pub commit_first_snake: bool = false,
+    pub squash: bool = false,
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct OpenTargetReq {
+    pub target: str = "",
+    pub cwd: str = "",
+}

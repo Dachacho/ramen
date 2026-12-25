@@ -1,0 +1,500 @@
+namespace app
+
+// Composer view: multiline line fields, unified model picker with pinned
+// models and effort variants, handoff pill, @ mentions, / commands, attachment
+// tray, prompt queue bar, edit mode and Stop/Queue/Send actions.
+
+priv fn cp_text(mut v: ui.View<Msg>, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn cp_mono(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn cp_btn(mut v: ui.View<Msg>, p: Palette, bg: ui.Color, fg: ui.Color, hot: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hot),
+        pressed_opacity: .Some(0.72),
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 5.0),
+        font: th_font(11.0, ui.FACE_MEDIUM),
+        color: .Some(fg),
+        animate: true,
+    })
+}
+
+priv fn cp_primary_btn(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    let bg = if active { p.send } else { p.surface2 }
+    let fg = if active { p.send_ink } else { p.faint }
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if active { p.send } else { p.surface }),
+        pressed_opacity: .Some(0.78),
+        radius: 9.0,
+        pad: ui.Insets.xy(14.0, 7.0),
+        font: th_font(12.0, ui.FACE_SEMIBOLD),
+        color: .Some(fg),
+        animate: true,
+        transition: ui.Transition.Snap,
+    })
+}
+
+priv fn cp_field_style(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.bg),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+        color: .Some(p.text),
+        pad: ui.Insets.xy(8.0, 5.0),
+    })
+}
+
+priv fn cp_handoff_line(preview: types.HandoffPreview) -> str {
+    let h = preview.handoff
+    if h.total <= 0 || h.text.trim().is_empty() {
+        return ""
+    }
+    let who = provider_label(preview.provider)
+    let out = "Handoff → ${who} · ${h.included}/${h.total} messages (~${format_compact(h.approx_tokens.to_u64())} tok)"
+    if h.dropped > 0 {
+        out.push(" · ${h.dropped} dropped")
+    }
+    if h.anchor_pinned {
+        out.push(" · first prompt kept")
+    }
+    out
+}
+
+priv fn cp_model_picker(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let panel = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: RADIUS_CARD,
+        border_w: 1.0,
+        border: .Some(p.line_strong),
+        pad: ui.Insets.all(10.0),
+    })
+    v.col("model-picker", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: panel }) { mut v =>
+        v.row("mp-head", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", "Models", cp_text(mut v, 12.0, ui.FACE_SEMIBOLD, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("close", "×", cp_btn(mut v, p, p.surface, p.dim, p.surface2), .CloseModelPicker)
+        }
+        let search_spec = ui.FieldSpec {
+            w: .Fill,
+            h: .Fixed(30.0),
+            font: .Some(th_font(12.0, ui.FACE_REGULAR)),
+            style: cp_field_style(mut v, p),
+        }
+        v.field("mp-search", "Search models", s.model_query.clone(), search_spec, { move text => .ModelQueryChanged(move text) })
+        v.scroll("mp-list", ui.Box { w: .Fill, h: .Fixed(260.0), gap: 3.0 }) { mut v =>
+            let rows = model_rows(s)
+            if rows.len() == 0 {
+                v.text("empty", "No matching models.", cp_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+            }
+            for i in 0..rows.len() {
+                cp_model_row(mut v, p, rows[i].clone())
+            }
+        }
+        v.text("mp-hint", "★ pinned · click effort chips to switch variant", cp_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+    }
+}
+
+priv fn cp_model_row(mut v: ui.View<Msg>, p: Palette, row: ModelRow) {
+    let row_bg = if row.selected { p.surface2 } else { p.surface }
+    let row_style = v.style(ui.Style {
+        bg: .Some(row_bg),
+        hover_bg: .Some(p.surface2),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let star = if row.pinned { "★" } else { "☆" }
+    let prov_style = cp_text(mut v, 10.0, ui.FACE_REGULAR, p.faint)
+    v.col("mrow-${row.key}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_style }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button_styled("pin", star, cp_btn(mut v, p, p.surface, p.warn, p.surface2), .TogglePinModel(row.key.clone()))
+            let default_id = selected_variant_model_id(row.clone(), "default")
+            v.button_styled("pick", row.name.clone(), cp_btn(mut v, p, p.surface, if row.selected { p.text } else { p.dim }, p.surface2), .PickModel(row.provider, default_id))
+            v.text("provider", provider_label(row.provider), prov_style)
+            v.spacer("flex", .Fill, .Hug)
+            if row.selected {
+                v.text("check", "✓", cp_text(mut v, 12.0, ui.FACE_MEDIUM, p.text))
+            }
+        }
+        if row.variants.len() > 1 {
+            v.row("efforts", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                for vi in 0..row.variants.len() {
+                    let variant = row.variants[vi].clone()
+                    let active = row.selected && s_selected_variant(row, variant.effort.clone())
+                    let label = if variant.effort == "default" { "Default" } else { effort_label(variant.effort.clone()) }
+                    v.button_styled("eff-${vi}", label, cp_btn(mut v, p, if active { p.accent } else { p.bg }, if active { p.accent_ink } else { p.dim }, p.surface2), .PickModelEffort(row.provider, row.base_id.clone(), variant.effort.clone()))
+                }
+            }
+        }
+    }
+}
+
+priv fn s_selected_variant(row: ModelRow, effort: str) -> bool {
+    if row.variants.len() == 0 {
+        return false
+    }
+    if effort == "default" {
+        return row.selected
+    }
+    row.selected
+}
+
+priv fn cp_popovers(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.model_picker_open {
+        cp_model_picker(mut v, p, s)
+        return
+    }
+    let active_text = match s.editing {
+        .Some(ed) => ed.content.clone(),
+        .None => s.composer_text.clone(),
+    }
+    match trailing_slash_query(active_text.clone()) {
+        .Some(q) => {
+            if !s.slash_suppressed {
+                let rows = slash_candidates(s, q.clone())
+                if rows.len() > 0 {
+                    let panel = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        radius: RADIUS_CARD,
+                        border_w: 1.0,
+                        border: .Some(p.line_strong),
+                        pad: ui.Insets.all(8.0),
+                    })
+                    v.col("slash-pop", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: panel }) { mut v =>
+                        v.text("hint", "Commands", cp_text(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+                        let shown = std.num.min(rows.len(), 8u64)
+                        for i in 0..shown {
+                            let cmd = rows[i].clone()
+                            let label = "/${cmd.name}   ${cmd.description}"
+                            v.button_styled("slash-${i}", label, cp_btn(mut v, p, p.surface, p.dim, p.surface2), .PickCommand(cmd.name.clone()))
+                        }
+                    }
+                    return
+                }
+            }
+            return
+        }
+        .None => ()
+    }
+    match trailing_mention_query(active_text.clone()) {
+        .Some(q) => {
+            if !s.mentions_suppressed {
+                let rows = mention_candidates(s, q.clone())
+                if rows.len() > 0 {
+                    let panel = v.style(ui.Style {
+                        bg: .Some(p.surface),
+                        radius: RADIUS_CARD,
+                        border_w: 1.0,
+                        border: .Some(p.line_strong),
+                        pad: ui.Insets.all(8.0),
+                    })
+                    v.col("mention-pop", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: panel }) { mut v =>
+                        v.text("hint", "Mention", cp_text(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+                        let shown = std.num.min(rows.len(), 8u64)
+                        for i in 0..shown {
+                            let cand = rows[i].clone()
+                            let label = "${cand.token}   ${cand.detail}"
+                            match cand.provider {
+                                .Some(kind) => {
+                                    v.button_styled("mention-${i}", label, cp_btn(mut v, p, p.surface, p.dim, p.surface2), .PickMention(kind, cand.model_id.clone(), cand.token.clone()))
+                                }
+                                .None => {
+                                    v.button_styled("mention-${i}", label, cp_btn(mut v, p, p.surface, p.dim, p.surface2), .PickFileMention(cand.token.clone()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn cp_queue_bar(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let tid = s.selected_thread_id.clone()
+    if tid.is_empty() {
+        return
+    }
+    let q = queue_for(s, tid.clone())
+    if q.items.len() == 0 && !q.paused {
+        return
+    }
+    let panel = v.style(ui.Style {
+        bg: .Some(p.surface2),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    let btn = cp_btn(mut v, p, p.surface, p.dim, p.surface2)
+    v.col("queue-bar", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: panel }) { mut v =>
+        v.row("qhead", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let toggle = if s.queue_collapsed { "▸ Queue" } else { "▾ Queue" }
+            v.button_styled("q-toggle", "${toggle} · ${q.items.len()}", cp_btn(mut v, p, p.surface2, p.text, p.surface), .ToggleQueueCollapsed)
+            if q.paused {
+                v.text("paused", "paused", cp_text(mut v, 10.5, ui.FACE_SEMIBOLD, p.warn))
+                v.button_styled("resume", "Resume", btn, .QueueResume)
+            } else if active_running(s) {
+                v.button_styled("pause", "Pause", btn, .QueuePause)
+            }
+            v.spacer("flex", .Fill, .Hug)
+            if q.items.len() > 0 {
+                v.button_styled("clear", "Clear", btn, .QueueClear)
+            }
+        }
+        if !s.queue_collapsed {
+            for i in 0..q.items.len() {
+                cp_queue_item(mut v, p, s, q.items[i].clone(), i)
+            }
+        }
+    }
+}
+
+priv fn cp_queue_item(mut v: ui.View<Msg>, p: Palette, s: State, item: types.QueueItem, index: u64) {
+    let editing = s.queue_edit_id == item.id
+    let btn = cp_btn(mut v, p, p.surface, p.dim, p.surface2)
+    v.row_at("qitem", index, ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        v.text("num", "${index + 1}", cp_mono(mut v, 10.0, p.faint))
+        if editing {
+            let spec = ui.FieldSpec {
+                w: .Fill,
+                h: .Fixed(30.0),
+                font: .Some(th_font(12.0, ui.FACE_REGULAR)),
+                style: cp_field_style(mut v, p),
+            }
+            v.field("qedit", "Edit queued prompt", s.queue_edit_text.clone(), spec, { move text => .QueueEditChanged(move text) })
+            v.button_styled("qsave", "Save", btn, .QueueEditCommit)
+            v.button_styled("qcancel", "×", btn, .QueueEditCancel)
+        } else {
+            let text = if item.content.trim().is_empty() { "(image prompt)" } else { item.content.clone() }
+            v.text("content", text, cp_text(mut v, 12.0, ui.FACE_REGULAR, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("up", "↑", btn, .QueueMoveUp(item.id.clone()))
+            v.button_styled("down", "↓", btn, .QueueMoveDown(item.id.clone()))
+            v.button_styled("now", "Send now", btn, .QueueSendNow(item.id.clone()))
+            v.button_styled("edit", "Edit", btn, .QueueEditStart(item.id.clone()))
+            v.button_styled("del", "×", btn, .QueueDelete(item.id.clone()))
+        }
+    }
+}
+
+priv fn cp_attachments(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.attachments.len() == 0 {
+        return
+    }
+    v.row("attachments", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..s.attachments.len() {
+            let att = s.attachments[i].clone()
+            let chip = v.style(ui.Style {
+                bg: .Some(p.surface),
+                radius: 8.0,
+                pad: ui.Insets.xy(8.0, 4.0),
+                border_w: 1.0,
+                border: .Some(p.line_strong),
+            })
+            v.row_at("att", i, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: chip }) { mut v =>
+                v.text("name", att.name.clone(), cp_text(mut v, 11.0, ui.FACE_MEDIUM, p.text))
+                v.text("size", format_bytes(att.size_bytes.to_u64()), cp_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+                v.button_styled("remove", "×", cp_btn(mut v, p, p.surface, p.dim, p.surface2), .RemoveAttachment(att.id.clone()))
+            }
+        }
+    }
+}
+
+priv fn cp_line_fields(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let lines = composer_lines(s.composer_text.clone())
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed(32.0),
+        font: .Some(th_font(13.0, ui.FACE_REGULAR)),
+        style: cp_field_style(mut v, p),
+    }
+    v.col("input-lines", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        let shown = std.num.min(lines.len(), 10u64)
+        for i in 0..shown {
+            let placeholder = if i == 0 { "Message ramen…" } else { "" }
+            v.field("line${i}", placeholder, lines[i].clone(), spec, { move text => .ComposerLineChanged(i, move text) })
+            v.on_key(.Enter, ui.Mods {}, .Submit)
+            v.on_key(.Enter, ui.Mods { cmd: true }, .SubmitSteer)
+            v.on_key(.Enter, ui.Mods { shift: true }, .ComposerNewline)
+        }
+        if lines.len() > shown {
+            v.text("more-lines", "… ${lines.len() - shown} more lines", cp_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+        }
+    }
+}
+
+priv fn cp_edit_fields(mut v: ui.View<Msg>, p: Palette, s: State, ed: EditDraft) {
+    let lines = composer_lines(ed.content.clone())
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed(32.0),
+        font: .Some(th_font(13.0, ui.FACE_REGULAR)),
+        style: cp_field_style(mut v, p),
+    }
+    v.col("edit-lines", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        let shown = std.num.min(lines.len(), 10u64)
+        for i in 0..shown {
+            let placeholder = if i == 0 { "Edit message…" } else { "" }
+            v.field("edit${i}", placeholder, lines[i].clone(), spec, { move text => .EditLineChanged(i, move text) })
+            v.on_key(.Enter, ui.Mods {}, .SubmitEdit)
+            v.on_key(.Enter, ui.Mods { cmd: true }, .SubmitEdit)
+            v.on_key(.Enter, ui.Mods { shift: true }, .ComposerNewline)
+        }
+    }
+}
+
+pub fn composer_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let dock_style = v.style(ui.Style {
+        bg: .Some(p.bg),
+        pad: ui.Insets.xy(24.0, 10.0),
+    })
+    v.col("composer", ui.Box { w: .Fill, h: .Hug, style: dock_style }) { mut v =>
+        v.col("composer-inner", ui.Box { w: .Fill, max_w: READING_MAX_W, h: .Hug, gap: 6.0 }) { mut v =>
+            if !s.toast.is_empty() {
+                let toast_style = v.style(ui.Style {
+                    bg: .Some(p.surface),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 5.0),
+                    border_w: 1.0,
+                    border: .Some(p.line_strong),
+                })
+                v.row("toast", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toast_style }) { mut v =>
+                    v.text("toast-text", s.toast.clone(), cp_text(mut v, 11.5, ui.FACE_MEDIUM, p.text))
+                    v.spacer("flex", .Fill, .Hug)
+                    v.button_styled("toast-x", "×", cp_btn(mut v, p, p.surface, p.dim, p.surface2), .DismissToast)
+                }
+            }
+            cp_popovers(mut v, p, s)
+            let card = v.style(ui.Style {
+                bg: .Some(p.surface),
+                radius: 17.0,
+                border_w: 1.0,
+                border: .Some(p.line_strong),
+                pad: ui.Insets.xy(12.0, 10.0),
+            })
+            v.col("composer-card", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card }) { mut v =>
+                // Handoff pill
+                match s.handoff {
+                    .Some(preview) => {
+                        let line = cp_handoff_line(preview.clone())
+                        if !line.is_empty() {
+                            let pill = v.style(ui.Style {
+                                bg: .Some(p.surface2),
+                                hover_bg: .Some(p.surface),
+                                radius: 7.0,
+                                pad: ui.Insets.xy(8.0, 4.0),
+                                font: th_font(10.5, ui.FACE_MEDIUM),
+                                color: .Some(if preview.handoff.dropped > 0 { p.warn } else { p.dim }),
+                            })
+                            v.button_styled("handoff-pill", line, pill, .ToggleHandoff)
+                            if s.handoff_expanded && !preview.handoff.text.trim().is_empty() {
+                                let preview_style = v.style(ui.Style {
+                                    bg: .Some(p.code_bg),
+                                    radius: 8.0,
+                                    pad: ui.Insets.xy(8.0, 5.0),
+                                })
+                                v.col("handoff-preview", ui.Box { w: .Fill, h: .Hug, style: preview_style }) { mut v =>
+                                    v.text("handoff-text", preview.handoff.text.clone(), cp_mono(mut v, 10.5, p.dim))
+                                }
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+                cp_queue_bar(mut v, p, s)
+                cp_attachments(mut v, p, s)
+                // Edit banner or main input
+                match s.editing {
+                    .Some(ed) => {
+                        let banner = v.style(ui.Style {
+                            bg: .Some(p.surface2),
+                            radius: 8.0,
+                            pad: ui.Insets.xy(8.0, 4.0),
+                        })
+                        v.row("edit-banner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: banner }) { mut v =>
+                            v.text("label", "Editing latest message", cp_text(mut v, 11.0, ui.FACE_MEDIUM, p.text))
+                            let cp_exists = s.checkpoint is .Some(_)
+                            if cp_exists {
+                                let rev_label = if ed.revert { "Revert workspace: on" } else { "Revert workspace: off" }
+                                v.button_styled("revert-toggle", rev_label, cp_btn(mut v, p, p.surface, if ed.revert { p.warn } else { p.dim }, p.surface), .ToggleEditRevert)
+                            }
+                            v.spacer("flex", .Fill, .Hug)
+                            v.button_styled("cancel-edit", "Cancel", cp_btn(mut v, p, p.surface, p.dim, p.surface), .CancelEdit)
+                        }
+                        cp_edit_fields(mut v, p, s, ed.clone())
+                    }
+                    .None => {
+                        cp_line_fields(mut v, p, s)
+                    }
+                }
+                // Action row
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let can_pick = !s.selected_thread_id.is_empty() || s.drafting
+                    let provider = provider_label(s.selected_provider)
+                    let model_name = selected_model_label(s)
+                    let effort = selected_effort_label(s)
+                    let pill_label = if effort.is_empty() {
+                        "${provider} · ${model_name}"
+                    } else {
+                        "${provider} · ${model_name} · ${effort}"
+                    }
+                    let pillar = cp_btn(mut v, p, p.surface2, p.text, p.surface)
+                    if can_pick {
+                        v.button_styled("model-pill", pill_label, pillar, .ToggleModelPicker)
+                    } else {
+                        v.text("model-none", "Select a thread", cp_text(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+                    }
+                    if s.drafting {
+                        let cwd_label = if s.draft_cwd.trim().is_empty() { "Choose folder" } else { project_name(s.draft_cwd.clone()) };
+                        v.button_styled("draft-folder", "📁 ${cwd_label}", cp_btn(mut v, p, p.surface, p.dim, p.surface2), .DraftCwdChanged(s.draft_cwd.clone()))
+                        v.button_styled("draft-worktree", if s.draft_worktree { "Worktree on" } else { "Worktree off" }, cp_btn(mut v, p, p.surface, p.dim, p.surface2), .DraftWorktreeToggled)
+                    }
+                    // Context usage meter
+                    match s.usage_info {
+                        .Some(u) => {
+                            if u.context_size > 0 || u.total_tokens > 0 {
+                                let label = if u.context_size > 0 {
+                                    "ctx ${format_compact(u.context_used.to_u64())}/${format_compact(u.context_size.to_u64())}"
+                                } else {
+                                    "${format_compact(u.total_tokens.to_u64())} tok"
+                                }
+                                v.text("ctx", label, cp_text(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+                            }
+                        }
+                        .None => ()
+                    }
+                    v.spacer("flex", .Fill, .Hug)
+                    let has_content = !s.composer_text.trim().is_empty() || s.attachments.len() > 0
+                    match s.editing {
+                        .Some(_) => {
+                            let can_save = !s.composer_text.trim().is_empty() || s.attachments.len() > 0 || true
+                            let _ = can_save
+                            v.button_styled("save-edit", "Save edit", cp_primary_btn(mut v, p, true), .SubmitEdit)
+                        }
+                        .None => {
+                            if active_running(s) {
+                                v.button_styled("stop", "Stop", cp_btn(mut v, p, p.surface2, p.danger, p.surface), .StopTurn)
+                                if has_content {
+                                    v.button_styled("queue", "Queue", cp_primary_btn(mut v, p, true), .Submit)
+                                    v.button_styled("steer", "Steer", cp_btn(mut v, p, p.surface2, p.text, p.surface), .SubmitSteer)
+                                }
+                            } else {
+                                v.button_styled("send", if s.drafting { "Send" } else { "Send" }, cp_primary_btn(mut v, p, has_content), .Submit)
+                            }
+                        }
+                    }
+                }
+                v.text("input-hint", "Enter send/queue · ⌘Enter steer · Shift+Enter new line · @ model · / command", cp_text(mut v, 9.5, ui.FACE_REGULAR, p.faint))
+            }
+        }
+    }
+}

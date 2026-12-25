@@ -1,0 +1,125 @@
+namespace app
+
+// Native desktop entry layer. `cmd` provides AppServices, constructs the
+// engine, starts its worker, and calls `run` (or `preview` / `smoke`).
+
+pub struct AppOptions {
+    pub title: str = "ramen"
+    pub width: f32 = 1200.0
+    pub height: f32 = 800.0
+}
+
+/// Draw one complete desktop frame from pure state.
+pub fn app_draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette_dark()
+    let root_style = v.style(ui.Style { bg: .Some(p.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_style }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .NewThread)
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .FocusSearch)
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .ToggleSidebar)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseTop)
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                let narrow = v.vp().w < 760.0
+                if !narrow {
+                    sidebar_view(mut v, p, s)
+                    v.rect("sidebar-rule", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+                }
+                v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    topbar_view(mut v, p, s)
+                    v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            timeline_view(mut v, p, s)
+                            composer_view(mut v, p, s)
+                        }
+                        if s.drawer_open {
+                            drawer_view(mut v, p, s)
+                        }
+                    }
+                }
+            }
+        }
+        if has_overlay(s) {
+            modal_layer_view(mut v, p, s)
+        }
+    }
+}
+
+priv fn app_focus_id(path: str) -> ui.Id {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        return ui.key("root")
+    }
+    let id = ui.key(parts[0].clone())
+    for i in 1..parts.len() {
+        id = id.child(parts[i].clone())
+    }
+    id
+}
+
+/// Pure event handler used by the live loop and view tests.
+pub fn app_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg)
+    if !s.focus_key.is_empty() {
+        let key = s.focus_key.clone()
+        s.focus_key = ""
+        cmds.focus(app_focus_id(key))
+    }
+    cmds
+}
+
+/// Live desktop loop. The caller owns the engine worker (`Engine.run_worker`
+/// in a task) and provides AppServices (including ui.WindowHost).
+pub fn run(move e: engine.Engine, options: AppOptions) -> u8 needs { AppServices } {
+    let sh = ui.Window.open(
+        options.width,
+        options.height,
+        options.title.clone(),
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard { min_w_pt: 840.0, min_h_pt: 560.0 },
+    )
+    if !sh.is_open() {
+        engine.Engine.close(move e)
+        return 2
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(4096, options.width, options.height)
+    scene.prefer(.Full)
+    let s = initial_state()
+    s.now_ms = app_now_ms()
+    s.rss_bytes = std.perf.rss_bytes() ?? 0u64
+    boot(mut s)
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let last_rev: u64 = 0
+    loop {
+        let now = app_now_ms()
+        tick_state(mut s, now)
+        s.rss_bytes = std.perf.rss_bytes() ?? s.rss_bytes
+        drain_engine_events(mut s, e)
+        pump_commands(mut s, e)
+        if !s.clipboard_request.is_empty() {
+            let _ = sh.clipboard_write(s.clipboard_request.clone())
+            s.clipboard_request = ""
+        }
+        if s.quit_requested {
+            break
+        }
+        let active = active_running(s)
+        if s.revision != last_rev || active {
+            last_rev = s.revision
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(s, mut sh, app_draw)
+        if !(kind is .Idle) || active {
+            let _ = sh.present(mut scene, kind, active)
+        }
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        let wait: u64 = if active { 16u64 } else { 60u64 }
+        if !sh.poll_inputs_with(wait, mut into, mut scene, mut s, ui.OutlineText {}, app_draw, app_on) {
+            break
+        }
+    }
+    shutdown_engine(mut s, e)
+    engine.Engine.close(move e)
+    0
+}

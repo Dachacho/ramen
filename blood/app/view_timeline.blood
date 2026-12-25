@@ -1,0 +1,647 @@
+namespace app
+
+// Top bar and conversation timeline: markdown + syntax-highlighted code,
+// thought/tool/subagent cards, checkpoint banner, lightbox thumbnails and
+// history pagination.
+
+priv fn tl_text_style(mut v: ui.View<Msg>, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn tl_mono_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn tl_button_style(mut v: ui.View<Msg>, p: Palette, bg: ui.Color, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(p.surface2),
+        pressed_opacity: .Some(0.72),
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 5.0),
+        font: th_font(11.0, ui.FACE_MEDIUM),
+        color: .Some(fg),
+        animate: true,
+    })
+}
+
+pub fn topbar_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let bar_style = v.style(ui.Style {
+        bg: .Some(p.bg),
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    let repo = match selected_thread(s) {
+        .Some(t) => {
+            let repo_path = opt_str(t.worktree_repo.clone())
+            if !repo_path.trim().is_empty() { project_name(repo_path) } else { project_name(t.cwd.clone()) }
+        }
+        .None => if s.drafting { project_name(s.draft_cwd.clone()) } else { "ramen" }
+    }
+    let branch = if s.drafting { s.draft_branch.trim().clone() } else { "" };
+    if branch.is_empty() && !s.drafting {
+        match selected_thread(s) {
+            .Some(t) => {
+                let wt = opt_str(t.worktree_branch.clone());
+                if !wt.trim().is_empty() {
+                    branch = wt.trim().clone()
+                } else if !t.git_branch.trim().is_empty() {
+                    branch = t.git_branch.trim().clone()
+                }
+            }
+            .None => ()
+        }
+    }
+    let title = "New thread";
+    match selected_thread(s) {
+        .Some(t) => {
+            if !t.title.trim().is_empty() {
+                title = t.title.clone()
+            }
+        }
+        .None => ()
+    }
+    let subagents_count = match current_live_turn(s) {
+        .Some(live) => live.subagents.len() + s.children.len()
+        .None => s.children.len()
+    }
+    v.row("topbar", ui.Box {
+        w: .Fill,
+        h: .Fixed(54.0),
+        align: .Center,
+        gap: 8.0,
+        pad: ui.Insets.xy(16.0, 0.0),
+        style: bar_style,
+    }) { mut v =>
+        v.text("repo", repo, tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.faint))
+        v.text("sep1", "/", tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.faint))
+        let branch_label = if branch.is_empty() { "main" } else { branch.clone() }
+        v.text("branch", "⎇ ${branch_label}", tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.faint))
+        v.text("sep2", "/", tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.faint))
+        if !s.renaming_thread_id.is_empty() {
+            let rename_style = v.style(ui.Style {
+                bg: .Some(p.surface),
+                radius: 6.0,
+                border_w: 1.0,
+                border: .Some(p.line_strong),
+                color: .Some(p.text),
+                pad: ui.Insets.xy(7.0, 4.0),
+            })
+            v.row("rename-row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.field("rename", "Thread title", s.rename_text.clone(), ui.FieldSpec {
+                    w: .Fixed(220.0),
+                    h: .Fixed(30.0),
+                    font: .Some(th_font(12.5, ui.FACE_MEDIUM)),
+                    style: rename_style,
+                }, { move text => .RenameChanged(move text) })
+                v.button_styled("rename-save", "Save", tl_button_style(mut v, p, p.surface2, p.text), .CommitRename)
+                v.button_styled("rename-cancel", "×", tl_button_style(mut v, p, p.surface, p.dim), .CancelRename)
+            }
+        } else {
+            v.text("title", title, tl_text_style(mut v, 13.0, ui.FACE_MEDIUM, p.text))
+            if !s.selected_thread_id.is_empty() && !s.drafting {
+                let rename_btn = tl_button_style(mut v, p, p.bg, p.faint)
+                v.button_styled("rename", "✎", rename_btn, .StartRename(s.selected_thread_id.clone()))
+            }
+        }
+        v.spacer("flex", .Fill, .Hug)
+        if s.drafting || s.selected_thread_id.is_empty() {
+            v.button_styled("collapse-inline", "☰", tl_button_style(mut v, p, p.bg, p.dim), .ToggleSidebar)
+        }
+        v.button_styled("drawer-diff", "Diff", tl_button_style(mut v, p, p.surface, p.dim), .ToggleDrawer(.Diff))
+        v.button_styled("drawer-subagents", "Agents ${subagents_count}", tl_button_style(mut v, p, p.surface, p.dim), .ToggleDrawer(.Subagents))
+        v.button_styled("drawer-usage", "Usage", tl_button_style(mut v, p, p.surface, p.dim), .ToggleDrawer(.Usage))
+        v.button_styled("mobile", "Mobile", tl_button_style(mut v, p, p.surface, p.dim), .OpenMobileModal)
+    }
+}
+
+priv fn tl_code_block(mut v: ui.View<Msg>, p: Palette, key: str, lang: str, code: str) {
+    let lines = code.split("\n")
+    let card_style = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        radius: 10.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    let header_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 8.0,
+        pad: ui.Insets.xy(8.0, 3.0),
+        font: th_mono(10.0),
+        color: .Some(p.dim),
+    })
+    let line_count: f32 = if lines.len() == 0 { 1.0 } else { lines.len().to_f32() }
+    let body_h: f32 = std.num.min(360.0, std.num.max(30.0, line_count * 16.0 + 10.0))
+    v.col("code-${key}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_style, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+            let label = if lang.trim().is_empty() { "text" } else { lang.trim().clone() }
+            v.text("lang", label, header_style)
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("copy", "Copy", tl_button_style(mut v, p, p.surface, p.dim), .CopyText(code.clone()))
+        }
+        v.scroll("body", ui.Box { w: .Fill, h: .Fixed(body_h), gap: 0.0 }) { mut v =>
+            let lx = syntax.start(lang.trim().clone())
+            let shown = std.num.min(lines.len(), 80u64)
+            for li in 0..shown {
+                let line = lines[li].clone()
+                let spans: Vec<syntax.Span> = []
+                syntax.lex_line(mut lx, line.clone(), mut spans)
+                v.row_at("cl", li, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                    if spans.len() == 0 {
+                        v.text("plain", if line.is_empty() { " " } else { line.clone() }, tl_mono_style(mut v, 11.5, p.text))
+                    }
+                    for si in 0..spans.len() {
+                        let sp = spans[si]
+                        let piece: str = ""
+                        if sp.start < line.len() && sp.end <= line.len() && sp.start <= sp.end {
+                            piece = line[sp.start..sp.end].clone()
+                        }
+                        if !piece.is_empty() {
+                            let tok_style = v.style(ui.Style {
+                                font: th_mono(11.5),
+                                color: .Some(th_tone_color(p, sp.tone)),
+                            })
+                            v.text("tok-${si}", piece, tok_style)
+                        }
+                    }
+                }
+            }
+            if lines.len() > shown {
+                v.text("more", "… ${lines.len() - shown} more lines", tl_mono_style(mut v, 10.5, p.faint))
+            }
+        }
+    }
+}
+
+priv fn tl_markdown(mut v: ui.View<Msg>, p: Palette, text: str, key_prefix: str) {
+    let blocks = markdown_blocks(text)
+    let prose_style = tl_text_style(mut v, 14.0, ui.FACE_REGULAR, p.text)
+    for bi in 0..blocks.len() {
+        match blocks[bi] {
+            .Prose(raw) => {
+                let plain = markdown_plain(raw)
+                if !plain.trim().is_empty() {
+                    v.col_at("p", bi, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                        v.text("prose", plain, prose_style)
+                    }
+                }
+            }
+            .Code { lang, code } => {
+                tl_code_block(mut v, p, "${key_prefix}-${bi}", lang, code)
+            }
+        }
+    }
+}
+
+priv fn tl_latest_user_index(s: State) -> i64 {
+    let idx: i64 = -1
+    for i in 0..s.messages.len() {
+        if s.messages[i].role == types.MessageRole.User {
+            idx = i.to_i64()
+        }
+    }
+    idx
+}
+
+priv fn tl_message(mut v: ui.View<Msg>, p: Palette, s: State, m: types.Message, index: u64, editable: bool) {
+    let mid = if m.id.is_empty() { "m-${index}" } else { m.id.clone() }
+    if m.role == types.MessageRole.User {
+        if m.content.starts_with("[subagent results]") {
+            let card_style = v.style(ui.Style {
+                bg: .Some(p.surface),
+                radius: 10.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+                border_w: 1.0,
+                border: .Some(p.line),
+            })
+            v.col("wake-${mid}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_style }) { mut v =>
+                v.text("head", "Subagent results", tl_text_style(mut v, 11.0, ui.FACE_SEMIBOLD, p.warn))
+                v.text("body", m.content, tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.dim))
+            }
+            return
+        }
+        let bubble_style = v.style(ui.Style {
+            bg: .Some(p.surface2),
+            radius: RADIUS_BUBBLE,
+            pad: ui.Insets.xy(14.0, 10.0),
+        })
+        v.row("user-row-${mid}", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 0.0 }) { mut v =>
+            v.col("user-bubble-${mid}", ui.Box { w: .Hug, max_w: 620.0, h: .Hug, gap: 6.0, style: bubble_style }) { mut v =>
+                if !m.content.trim().is_empty() {
+                    v.text("text", m.content.clone(), tl_text_style(mut v, 13.5, ui.FACE_REGULAR, p.text))
+                }
+                if m.attachments.len() > 0 {
+                    v.row("atts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        for ai in 0..m.attachments.len() {
+                            let att = m.attachments[ai].clone()
+                            let tile_style = v.style(ui.Style {
+                                bg: .Some(p.surface),
+                                radius: 8.0,
+                                border_w: 1.0,
+                                border: .Some(p.line_strong),
+                            })
+                            v.col_at("att", ai, ui.Box { w: .Fixed(58.0), h: .Hug, gap: 2.0 }) { mut v =>
+                                v.rect("thumb", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), style: tile_style })
+                                v.text("name", if att.name.is_empty() { "image" } else { att.name.clone() }, tl_text_style(mut v, 9.5, ui.FACE_REGULAR, p.dim))
+                            }
+                            v.on_click(.OpenLightbox(att.url.clone(), att.name.clone()))
+                        }
+                    }
+                }
+                if editable && !active_running(s) {
+                    let edit_style = tl_button_style(mut v, p, p.surface, p.dim)
+                    v.row("user-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.button_styled("edit", "Edit", edit_style, .StartEdit(mid.clone()))
+                        v.text("edited-hint", "latest", tl_text_style(mut v, 9.5, ui.FACE_REGULAR, p.faint))
+                    }
+                }
+            }
+        }
+        return
+    }
+    if m.role == types.MessageRole.System {
+        let is_card = m.content.contains("\"kind\":\"subagent\"") || m.content.contains("\"taskId\"")
+        let card_style = v.style(ui.Style {
+            bg: .Some(p.surface),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 7.0),
+            border_w: 1.0,
+            border: .Some(p.line),
+        })
+        v.col("system-${mid}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_style }) { mut v =>
+            if is_card {
+                v.text("kind", "Subagent card", tl_text_style(mut v, 10.5, ui.FACE_SEMIBOLD, p.dim))
+                let title = tl_json_field(m.content.clone(), "\"title\":\"")
+                let status = tl_json_field(m.content.clone(), "\"status\":\"")
+                v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let tlabel = if title.is_empty() { "Delegated task" } else { title.clone() }
+                    v.text("title", tlabel, tl_text_style(mut v, 12.5, ui.FACE_MEDIUM, p.text))
+                    v.spacer("flex", .Fill, .Hug)
+                    if !status.is_empty() {
+                        v.text("status", status, tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.dim))
+                    }
+                }
+                let child = tl_json_field(m.content.clone(), "\"childThreadId\":\"")
+                if !child.is_empty() {
+                    v.button_styled("open-agent", "Open transcript", tl_button_style(mut v, p, p.surface2, p.text), .SelectSubagent(child.clone()))
+                }
+            } else {
+                v.text("note", m.content.clone(), tl_text_style(mut v, 11.5, ui.FACE_REGULAR, p.dim))
+            }
+        }
+        return
+    }
+    if m.role == types.MessageRole.ToolSummary {
+        let card_style = v.style(ui.Style {
+            bg: .Some(p.surface),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 6.0),
+            border_w: 1.0,
+            border: .Some(p.line),
+        })
+        v.col("tool-msg-${mid}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_style }) { mut v =>
+            v.text("head", "Tool", tl_text_style(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+            v.text("body", m.content.clone(), tl_mono_style(mut v, 11.0, p.dim))
+        }
+        return
+    }
+    // Assistant message
+    let role_label = if m.provider is .Some(k) { provider_label(k) } else { "Assistant" }
+    let header = "$role_label${if m.model.is_empty() { "" } else { " · ${m.model}" }}"
+    v.col("assistant-${mid}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("who", header, tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.faint))
+            v.spacer("flex", .Fill, .Hug)
+            if m.created_at > 0 {
+                v.text("time", format_relative(s.now_ms, m.created_at), tl_text_style(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+            }
+        }
+        if !m.content.trim().is_empty() {
+            tl_markdown(mut v, p, m.content.clone(), "md-${mid}")
+        }
+    }
+}
+
+priv fn tl_json_field(content: str, marker: str) -> str {
+    let idx = content.find(marker) ?? 999_999u64
+    if idx >= content.len() {
+        return ""
+    }
+    let start = idx + marker.len()
+    let end = start
+    while end < content.len() {
+        let b = content.byte(end)
+        if b == '"' {
+            break
+        }
+        end += 1
+    }
+    if end <= content.len() && start <= end {
+        return content[start..end].clone()
+    }
+    ""
+}
+
+pub fn timeline_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.drafting || s.selected_thread_id.is_empty() {
+        tl_draft_state(mut v, p, s)
+        return
+    }
+    let canvas_style = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.scroll("timeline", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 12.0,
+        style: canvas_style,
+        pad: ui.Insets.xy(24.0, 16.0),
+    }) { mut v =>
+        v.col("column", ui.Box { w: .Fill, max_w: READING_MAX_W, h: .Hug, gap: 14.0 }) { mut v =>
+            if s.worktree_missing {
+                let warn_style = v.style(ui.Style {
+                    bg: .Some(p.surface),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    border_w: 1.0,
+                    border: .Some(p.warn),
+                })
+                v.col("missing", ui.Box { w: .Fill, h: .Hug, style: warn_style }) { mut v =>
+                    v.text("text", "Worktree is missing on disk. Changes may be unavailable.", tl_text_style(mut v, 11.5, ui.FACE_MEDIUM, p.warn))
+                }
+            }
+            if s.has_more {
+                let load_style = tl_button_style(mut v, p, p.surface, p.dim)
+                if s.loading_earlier {
+                    v.text("earlier-loading", "Loading earlier messages…", tl_text_style(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+                } else {
+                    v.button_styled("load-earlier", "Load earlier messages", load_style, .LoadEarlier)
+                }
+            }
+            if s.checkpoint is .Some(cp) {
+                if !s.checkpoint_dismissed {
+                    tl_checkpoint_banner(mut v, p, s, cp.clone())
+                }
+            }
+            let latest_user = tl_latest_user_index(s)
+            for i in 0..s.messages.len() {
+                let editable = i.to_i64() == latest_user && s.editing is .None && !active_running(s) && !s.messages[i].id.is_empty()
+                tl_message(mut v, p, s, s.messages[i].clone(), i, editable)
+            }
+            match current_live_turn(s) {
+                .Some(live) => tl_live_turn(mut v, p, s, live),
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn tl_checkpoint_banner(mut v: ui.View<Msg>, p: Palette, s: State, cp: types.CheckpointSummary) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        border_w: 1.0,
+        border: .Some(p.line_strong),
+    })
+    let label = if cp.undo { "Undo revert" } else { "Revert changes" }
+    let summary = if cp.notice.trim().is_empty() {
+        if cp.count > 0 { "${cp.count} changed files captured" } else { "Workspace checkpoint" }
+    } else {
+        cp.notice.trim().clone()
+    }
+    v.col("checkpoint-banner", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_style }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("label", label.clone(), tl_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, p.text))
+            v.text("summary", summary, tl_text_style(mut v, 11.0, ui.FACE_REGULAR, p.dim))
+            v.spacer("flex", .Fill, .Hug)
+            if cp.pending {
+                v.text("pending", "pending", tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.warn))
+            } else if cp.excluded {
+                v.text("excluded", "unavailable", tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.faint))
+            } else {
+                v.button_styled("revert", label, tl_button_style(mut v, p, p.surface2, p.text), .RevertCheckpoint)
+            }
+            v.button_styled("dismiss", "×", tl_button_style(mut v, p, p.surface, p.dim), .DismissCheckpoint)
+        }
+        if cp.paths.len() > 0 {
+            let paths = ""
+            for i in 0..cp.paths.len() {
+                if i > 0 {
+                    paths.push("  ")
+                }
+                paths.push(cp.paths[i].trim().clone())
+                if i >= 6u64 {
+                    paths.push("  …")
+                    break
+                }
+            }
+            v.text("paths", paths, tl_mono_style(mut v, 10.0, p.faint))
+        }
+    }
+}
+
+priv fn tl_live_turn(mut v: ui.View<Msg>, p: Palette, s: State, live: LiveTurn) {
+    let header = if live.running { "Streaming" } else if !live.status.is_empty() { live.status.clone() } else { "Turn" }
+    let who = match live.provider {
+        .Some(k) => provider_label(k)
+        .None => "Assistant"
+    }
+    let meta = "$who${if live.model.is_empty() { "" } else { " · ${live.model}" }}"
+    if live.started_at > 0 {
+        let elapsed = if live.running { s.now_ms - live.started_at } else { 0 }
+        if elapsed >= 0 {
+            meta = "${meta} · ${format_duration(elapsed)}"
+        }
+    }
+    let dot_style = v.style(ui.Style { bg: .Some(if live.running { p.sage } else if !live.error.is_empty() { p.danger } else { p.faint }), radius: 4.0 })
+    v.col("live", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("live-head", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_style })
+            v.text("meta", meta, tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.faint))
+            if live.running {
+                v.text("status", header, tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, p.sage))
+            } else if !live.error.is_empty() {
+                v.text("err", live.error.clone(), tl_text_style(mut v, 11.0, ui.FACE_MEDIUM, p.danger))
+            }
+        }
+        // Thought card
+        if !live.thought.trim().is_empty() {
+            let thought_key = "live-thought-${live.thread_id}"
+            let collapsed = s.collapsed_thoughts.contains(thought_key.clone())
+            let card_style = v.style(ui.Style {
+                bg: .Some(p.surface),
+                radius: 10.0,
+                pad: ui.Insets.xy(10.0, 6.0),
+                border_w: 1.0,
+                border: .Some(p.line),
+            })
+            v.col("thought", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_style }) { mut v =>
+                v.row("thead", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.on_click(.ToggleThought(thought_key.clone()))
+                    v.text("toggle", if collapsed { "▸ Thought" } else { "▾ Thought" }, tl_text_style(mut v, 11.0, ui.FACE_SEMIBOLD, p.dim))
+                }
+                if !collapsed {
+                    v.text("ttext", live.thought.clone(), tl_text_style(mut v, 12.0, ui.FACE_REGULAR, p.dim))
+                }
+            }
+        }
+        // Activity / tool cards
+        if live.tools.len() > 0 {
+            tl_activity_card(mut v, p, s, live.clone())
+        }
+        // Subagent cards
+        if live.subagents.len() > 0 {
+            v.col("subagents", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0..live.subagents.len() {
+                    tl_subagent_card(mut v, p, live.subagents[i].clone())
+                }
+            }
+        }
+        // Streaming markdown text
+        if !live.text.is_empty() {
+            tl_markdown(mut v, p, live.text.clone(), "live-${live.thread_id}")
+        }
+    }
+}
+
+priv fn tl_activity_card(mut v: ui.View<Msg>, p: Palette, s: State, live: LiveTurn) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    let expanded = !s.collapsed_activity
+    let head = "${live.tools.len()} tool calls"
+    v.col("activity", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_style }) { mut v =>
+        v.row("ahead", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleActivity)
+            v.text("toggle", if expanded { "▾ ${head}" } else { "▸ ${head}" }, tl_text_style(mut v, 11.0, ui.FACE_SEMIBOLD, p.dim))
+        }
+        if expanded {
+            for i in 0..live.tools.len() {
+                tl_tool_row(mut v, p, s, live.tools[i].clone(), i)
+            }
+        }
+    }
+}
+
+priv fn tl_tool_row(mut v: ui.View<Msg>, p: Palette, s: State, tool: types.ActiveTool, index: u64) {
+    let tid = if tool.id.is_empty() { "tool-${index}" } else { tool.id.clone() }
+    let open = !s.collapsed_tools.contains(tid.clone())
+    let dot = if tool.status == "running" || tool.status == "started" || tool.status == "pending" {
+        p.sage
+    } else if tool.status == "error" || tool.status == "failed" {
+        p.danger
+    } else {
+        p.faint
+    }
+    let dot_style = v.style(ui.Style { bg: .Some(dot), radius: 3.0 })
+    v.col_at("tool", index, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.ToggleTool(tid.clone()))
+            v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot_style })
+            let name = if tool.name.is_empty() { "tool" } else { tool.name.clone() }
+            v.text("name", "${if open { "▾" } else { "▸" }} $name", tl_mono_style(mut v, 11.0, p.text))
+            if !tool.summary.is_empty() {
+                v.text("summary", tool.summary.clone(), tl_text_style(mut v, 11.0, ui.FACE_REGULAR, p.dim))
+            }
+            v.spacer("flex", .Fill, .Hug)
+            v.text("status", tool.status, tl_text_style(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+        }
+        if open && (!tool.output.is_empty() || !tool.summary.is_empty()) {
+            let out = if tool.output.is_empty() { tool.summary.clone() } else { tool.output.clone() }
+            let out_style = v.style(ui.Style {
+                bg: .Some(p.code_bg),
+                radius: 6.0,
+                pad: ui.Insets.xy(7.0, 4.0),
+                font: th_mono(10.5),
+                color: .Some(p.dim),
+            })
+            v.col_at("out", index, ui.Box { w: .Fill, h: .Hug, style: out_style }) { mut v =>
+                v.text("text", out, tl_mono_style(mut v, 10.5, p.dim))
+            }
+        }
+    }
+}
+
+priv fn tl_subagent_card(mut v: ui.View<Msg>, p: Palette, sub: types.ActiveSubagent) {
+    let sid = if sub.child_thread_id.is_empty() { sub.task_id.clone() } else { sub.child_thread_id.clone() }
+    let card_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+        border_w: 1.0,
+        border: .Some(p.line),
+        hover_bg: .Some(p.surface2),
+    })
+    let dot = if sub.status == "running" { p.sage } else if sub.status == "error" || sub.status == "failed" { p.danger } else if sub.status == "cancelled" { p.faint } else { p.warn }
+    let dot_style = v.style(ui.Style { bg: .Some(dot), radius: 4.0 })
+    v.col("sub-${sid}", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_style }) { mut v =>
+        v.on_click(.SelectSubagent(sid.clone()))
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_style })
+            let title = if sub.title.is_empty() { "Subagent" } else { sub.title.clone() }
+            v.text("title", title, tl_text_style(mut v, 12.0, ui.FACE_SEMIBOLD, p.text))
+            if sub.native {
+                v.text("native", "native", tl_text_style(mut v, 9.5, ui.FACE_MEDIUM, p.faint))
+            }
+            v.spacer("flex", .Fill, .Hug)
+            v.text("status", sub.status, tl_text_style(mut v, 10.5, ui.FACE_MEDIUM, dot))
+        }
+        if !sub.summary.is_empty() {
+            v.text("summary", sub.summary.clone(), tl_text_style(mut v, 11.5, ui.FACE_REGULAR, p.dim))
+        }
+    }
+}
+
+priv fn tl_draft_state(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let canvas_style = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.col("draft-state", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 12.0,
+        align: .Center,
+        justify: .Center,
+        style: canvas_style,
+        pad: ui.Insets.all(32.0),
+    }) { mut v =>
+        let bowl_style = v.style(ui.Style { bg: .Some(p.chili), radius: 12.0 })
+        v.rect("mark", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), style: bowl_style })
+        v.text("heading", "What are we building?", tl_text_style(mut v, 22.0, ui.FACE_SEMIBOLD, p.text))
+        v.text("sub", "Pick a project, choose a model and send the first prompt.", tl_text_style(mut v, 12.5, ui.FACE_REGULAR, p.dim))
+        if s.drafting {
+            let folder_style = tl_button_style(mut v, p, p.surface, p.dim)
+            v.row("draft-meta", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let cwd = if s.draft_cwd.trim().is_empty() { "Choose folder" } else { s.draft_cwd.trim().clone() }
+                v.button_styled("folder", "📁 ${cwd}", folder_style, .NewThread)
+                v.button_styled("worktree", if s.draft_worktree { "Worktree: on" } else { "Worktree: off" }, folder_style, .DraftWorktreeToggled)
+            }
+            let folders = recent_folders(s)
+            if folders.len() > 0 {
+                v.col("recent", ui.Box { w: .Hug, max_w: 520.0, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("label", "RECENT PROJECTS", tl_text_style(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+                    for i in 0..folders.len() {
+                        let path = folders[i].clone()
+                        let label = "${project_name(path.clone())}   ${path}"
+                        v.button_styled("proj-${i}", label, tl_button_style(mut v, p, p.surface, p.dim), .PickProject(path.clone()))
+                    }
+                }
+            }
+        } else {
+            v.button_styled("new", "+ New thread", tl_button_style(mut v, p, p.surface2, p.text), .NewThread)
+            let folders = recent_folders(s)
+            if folders.len() > 0 {
+                v.col("recent", ui.Box { w: .Hug, max_w: 520.0, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("label", "RECENT PROJECTS", tl_text_style(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+                    for i in 0..folders.len() {
+                        let path = folders[i].clone()
+                        let label = "${project_name(path.clone())}   ${path}"
+                        v.button_styled("proj-${i}", label, tl_button_style(mut v, p, p.surface, p.dim), .PickProject(path.clone()))
+                    }
+                }
+            }
+        }
+        v.text("hints", "⌘N new thread   ⌘K search   ⌘B sidebar", tl_text_style(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+    }
+}

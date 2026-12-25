@@ -1,0 +1,403 @@
+namespace httpapi
+
+/// HTTP API configuration wired by `cmd`. The fixed bearer token is `token`;
+/// when empty, a fixed token is not enforced (mobile mode still requires the
+/// paired mobile token outside direct loopback requests).
+pub struct ServerConfig {
+    pub token: str = ""
+    pub base_url: str = ""
+    pub worktree_root: str = ""
+    pub project_roots: Vec<str> = []
+    pub image_roots: Vec<str> = []
+    pub web_root: str = ""
+    pub tailscale_host: str = ""
+    pub attachments_dir: str = ""
+    /// True only for the secondary LAN listener: Host-based loopback trust is
+    /// disabled so a LAN client cannot forge `Host: localhost`.
+    pub lan_listener: bool = false
+    /// Server-wide concurrent SSE subscriber cap (Go: 64).
+    pub sse_max_clients: u64 = 64
+}
+
+/// One SSE subscriber registered by `GET /api/threads/{id}/events`.
+pub struct SseSub {
+    pub conn: http.ConnId = http.ConnId { slot: 0u32, gen: 0u32 }
+    pub thread_id: str = ""
+    pub cursor: i64 = 0
+    pub last_beat_ms: i64 = 0
+}
+
+/// Shared server state protected by one mutex.
+pub struct ServerState {
+    pub sse_clients: u64 = 0
+    pub subs: Vec<SseSub> = []
+    pub closed: bool = false
+    /// Last pairing code consumed through `/api/mobile/pair/exchange`.
+    pub consumed_pair_code: str = ""
+}
+
+/// Public server handle. Clone/share with `Server.share` so the HTTP layer,
+/// the SSE pump, and cmd shutdown all observe the same state.
+pub struct Server {
+    priv state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    priv eng: engine.Engine,
+    pub config: ServerConfig,
+}
+
+@derive(std.Json)
+pub struct ErrorBody {
+    pub error: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderHealth {
+    pub name: str = ""
+    pub ok: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct HealthResponse {
+    pub ok: bool = false
+    pub rss_mb: f64 = 0.0
+    pub providers: Vec<ProviderHealth> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelsResponse {
+    pub models: Vec<types.ModelInfo> = []
+    pub fallback: bool = false
+    pub fallback_providers: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadsResponse {
+    pub threads: Vec<types.ThreadSummary> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateThreadResponse {
+    pub thread: types.Thread = types.Thread {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PatchThreadResponse {
+    pub thread: types.Thread = types.Thread {}
+    @std.Json(omit_empty)
+    pub worktree_removed: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub worktree_kept: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MessagePageResponse {
+    pub messages: Vec<types.Message> = []
+    pub has_more: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadDetailResponse {
+    pub thread: types.Thread = types.Thread {}
+    pub messages: Vec<types.Message> = []
+    pub has_more: bool = false
+    pub children: Vec<types.Thread> = []
+    @std.Json(omit_empty)
+    pub active_turn: Option<types.ActiveTurnSnapshot> = .None
+    @std.Json(omit_empty)
+    pub checkpoint: Option<types.CheckpointSummary> = .None
+    @std.Json(omit_empty)
+    pub pending_question: Option<types.PendingQuestion> = .None
+    @std.Json(omit_empty)
+    pub queue: Vec<types.QueueItem> = []
+    @std.Json(omit_empty)
+    pub queue_paused: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub usage: Option<types.UsageInfo> = .None
+    @std.Json(omit_empty)
+    pub worktree_missing: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SendStartedResponse {
+    pub message: types.Message = types.Message {}
+    pub status: str = "running"
+    @std.Json(omit_empty)
+    pub title: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct QueuedResponse {
+    pub queued: bool = true
+    pub item: types.QueueItem = types.QueueItem {}
+    pub queue: Vec<types.QueueItem> = []
+    pub queue_paused: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RedirectedResponse {
+    pub redirected: bool = true
+    pub item: types.QueueItem = types.QueueItem {}
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct OkResponse {
+    pub ok: bool = true
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct KeptWorktreesResponse {
+    pub kept_worktrees: Vec<str> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CheckpointResponse {
+    pub checkpoint: Option<types.CheckpointSummary> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProjectsResponse {
+    pub projects: Vec<types.ProjectEntry> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CommandsResponse {
+    pub commands: Vec<types.CommandInfo> = []
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PairExchangeRequest {
+    pub code: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TokenResponse {
+    pub token: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EnableMobileRequest {
+    pub mode: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitCommitResponse {
+    pub ok: bool = true
+    pub commit: str = ""
+    pub message: str = ""
+    pub pushed: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitPushResponse {
+    pub ok: bool = true
+    pub branch: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitPrResponse {
+    pub ok: bool = true
+    pub url: str = ""
+    pub title: str = ""
+    pub body: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitMergeResponse {
+    pub ok: bool = true
+    pub target_branch: str = ""
+    pub merged_branch: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitSuggestCommitResponse {
+    pub message: str = ""
+    pub source: str = "deterministic",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GitSuggestPrResponse {
+    pub title: str = ""
+    pub body: str = ""
+    pub source: str = "deterministic",
+}
+
+/// Flattened files/directory preview shapes for `/api/file`.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DirEntryResponse {
+    pub name: str = ""
+    pub path: str = ""
+    pub is_dir: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileDirResponse {
+    pub path: str = ""
+    pub name: str = ""
+    pub is_dir: bool = true
+    pub truncated: bool = false
+    pub entries: Vec<DirEntryResponse> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileBinaryResponse {
+    pub path: str = ""
+    pub name: str = ""
+    pub lang: str = ""
+    pub line: i64 = 0
+    pub end_line: i64 = 0
+    pub binary: bool = true
+    pub size: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileTextResponse {
+    pub path: str = ""
+    pub name: str = ""
+    pub lang: str = ""
+    pub line: i64 = 0
+    pub end_line: i64 = 0
+    pub content: str = ""
+    pub truncated: bool = false
+    pub size: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OpenTargetRequest {
+    pub target: str = ""
+    pub cwd: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OpenTargetResponse {
+    pub ok: bool = true
+    pub path: str = ""
+    pub line: i64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PickFolderResponse {
+    pub path: str = ""
+    pub cancelled: bool = false,
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct SendNowResponse {
+    pub ok: bool = true
+    pub dispatched: bool = false
+}
+
+/// Wire shape of `StreamEvent` matching Go's `omitempty` tags.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WireStreamEvent {
+    @std.Json(rename: "type")
+    pub r#type: types.EventType = types.EventType.Done,
+    pub thread_id: str = "",
+    @std.Json(omit_empty)
+    pub seq: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub turn_id: str = "",
+    @std.Json(omit_empty)
+    pub text: str = "",
+    @std.Json(omit_empty)
+    pub offset: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub tool_id: str = "",
+    @std.Json(omit_empty)
+    pub tool_name: str = "",
+    @std.Json(omit_empty)
+    pub status: str = "",
+    @std.Json(omit_empty)
+    pub summary: str = "",
+    @std.Json(omit_empty)
+    pub error: str = "",
+    @std.Json(omit_empty)
+    pub child_thread_id: str = "",
+    @std.Json(omit_empty)
+    pub child_session_id: str = "",
+    @std.Json(omit_empty)
+    pub provider: Option<types.ProviderKind> = .None,
+    @std.Json(omit_empty)
+    pub model: str = "",
+    @std.Json(omit_empty)
+    pub native: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub subagent_tool: Option<types.SubagentToolUpdate> = .None,
+    @std.Json(omit_empty)
+    pub usage: Option<types.UsageInfo> = .None,
+    @std.Json(omit_empty)
+    pub question: Option<types.PendingQuestion> = .None,
+    @std.Json(omit_empty)
+    pub queue: Option<types.QueueState> = .None,
+    @std.Json(omit_empty)
+    pub attachments: Vec<types.AttachmentMeta> = [],
+    @std.Json(omit_empty)
+    pub started_at: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub finished_at: Option<i64> = .None,
+}
+
+pub fn wire_stream_event(ev: types.StreamEvent) -> WireStreamEvent {
+    let seq_opt: Option<i64> = if ev.seq != 0 { .Some(ev.seq) } else { .None }
+    let offset_opt: Option<i64> = if ev.offset != 0 { .Some(ev.offset) } else { .None }
+    let native_opt: Option<bool> = if ev.native { .Some(true) } else { .None }
+    let started_opt: Option<i64> = if ev.started_at != 0 { .Some(ev.started_at) } else { .None }
+    let finished_opt: Option<i64> = if ev.finished_at != 0 { .Some(ev.finished_at) } else { .None }
+    WireStreamEvent {
+        r#type: ev.r#type,
+        thread_id: ev.thread_id.clone(),
+        seq: seq_opt,
+        turn_id: ev.turn_id.clone(),
+        text: ev.text.clone(),
+        offset: offset_opt,
+        tool_id: ev.tool_id.clone(),
+        tool_name: ev.tool_name.clone(),
+        status: ev.status.clone(),
+        summary: ev.summary.clone(),
+        error: ev.error.clone(),
+        child_thread_id: ev.child_thread_id.clone(),
+        child_session_id: ev.child_session_id.clone(),
+        provider: ev.provider,
+        model: ev.model.clone(),
+        native: native_opt,
+        subagent_tool: ev.subagent_tool.clone(),
+        usage: ev.usage.clone(),
+        question: ev.question.clone(),
+        queue: ev.queue.clone(),
+        attachments: ev.attachments.clone(),
+        started_at: started_opt,
+        finished_at: finished_opt,
+    }
+}

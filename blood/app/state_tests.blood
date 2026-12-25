@@ -1,0 +1,870 @@
+namespace app
+
+// Pure state / composer / helper unit tests. No services and no sleeps.
+
+pub const TST_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+priv fn tst_thread(id: str, title: str, cwd: str, updated: i64) -> types.Thread {
+    types.Thread {
+        id: id.clone(),
+        title: title.clone(),
+        cwd: cwd.clone(),
+        active_provider: types.ProviderKind.Opencode,
+        active_model: "opencode-go/deepseek-v4.1-flash",
+        status: "idle",
+        created_at: updated - 1000,
+        updated_at: updated,
+    }
+}
+
+priv fn tst_summary(thread: types.Thread) -> types.ThreadSummary {
+    types.ThreadSummary { thread: thread.clone(), pending_question: .None }
+}
+
+priv fn tst_models() -> Vec<types.ModelInfo> {
+    [
+        types.ModelInfo { provider: types.ProviderKind.Acp, id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            reasoning_efforts: ["low", "high"],
+            default_effort: "high",
+        },
+        types.ModelInfo { provider: types.ProviderKind.Opencode, id: "opencode-go/deepseek-v4-pro", label: "DeepSeek V4 Pro" },
+        types.ModelInfo { provider: types.ProviderKind.Codex, id: "default", label: "Codex (default)" },
+        types.ModelInfo { provider: types.ProviderKind.Claude, id: "default", label: "Claude (default)" },
+    ]
+}
+
+priv fn tst_thread_state() -> State {
+    let t = tst_thread("th1", "Ramen rewrite", "/dev/repo", 1_000_000)
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.thread = .Some(t.clone())
+    s.threads = [tst_summary(t)]
+    s.detail_loaded = true
+    s.models = tst_models()
+    s.models_loaded = true
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash"
+    s.commands_cwd = "/dev/repo"
+    s.now_ms = 2_000_000
+    s
+}
+
+test "sidebar groups worktree threads under repo and filters search and resolved" {
+    let base = tst_thread("repo", "Ramen rewrite", "/dev/repo", 100)
+    let wt = tst_thread("wt", "Native UI views", "/dev/worktrees/x", 200)
+    wt.worktree_repo = .Some("/dev/repo")
+    wt.worktree_branch = .Some("feat/blood-rewrite")
+    let res = tst_thread("res", "Old bug", "/dev/other", 50)
+    res.resolved = true
+    let s = State {}
+    s.threads = [tst_summary(base), tst_summary(wt), tst_summary(res)]
+    let groups = sidebar_groups(s)
+    assert groups.len() == 1
+    assert groups[0].path == "/dev/repo"
+    assert groups[0].name == "repo"
+    assert groups[0].threads.len() == 2
+    assert groups[0].threads[0].thread.id == "repo"
+    assert groups[0].threads[1].thread.id == "wt"
+    assert resolved_count(s) == 1
+
+    let with_resolved = State {}
+    with_resolved.threads = s.threads.clone()
+    with_resolved.show_resolved = true
+    assert sidebar_groups(with_resolved).len() == 2
+
+    let searched = State {}
+    searched.threads = s.threads.clone()
+    searched.search_query = "native"
+    let hit = sidebar_groups(searched)
+    assert hit.len() == 1 && hit[0].threads.len() == 1 && hit[0].threads[0].thread.id == "wt"
+
+    let by_branch = State {}
+    by_branch.threads = s.threads.clone()
+    by_branch.search_query = "blood"
+    let hit2 = sidebar_groups(by_branch)
+    assert hit2.len() == 1 && hit2[0].threads[0].thread.id == "wt"
+
+    let none = State {}
+    none.threads = s.threads.clone()
+    none.search_query = "zzzz"
+    assert sidebar_groups(none).len() == 0
+
+    assert base_name("/a/b/") == "b"
+    assert project_name("/a/b/") == "b"
+}
+
+test "thread selection and new draft emit navigation commands" {
+    let t = tst_thread("repo", "Ramen rewrite", "/dev/repo", 100)
+    let s = State {}
+    s.threads = [tst_summary(t)]
+    update(mut s, Msg.SelectThread("repo"))
+    assert s.selected_thread_id == "repo"
+    assert !s.drafting
+    assert s.selected_provider == types.ProviderKind.Opencode
+    assert s.selected_model == "opencode-go/deepseek-v4.1-flash"
+    assert s.outbox.len() == 4
+    match s.outbox[0] {
+        .Subscribe { thread_id } => assert thread_id == "repo",
+        _ => assert false,
+    }
+    match s.outbox[1] {
+        .GetThread { thread_id } => assert thread_id == "repo",
+        _ => assert false,
+    }
+    match s.outbox[2] {
+        .GetCommands { thread_id, cwd, .. } => assert thread_id == "repo" && cwd == "/dev/repo",
+        _ => assert false,
+    }
+    match s.outbox[3] {
+        .GetHandoffPreview { thread_id, .. } => assert thread_id == "repo",
+        _ => assert false,
+    }
+    update(mut s, Msg.NewThread)
+    assert s.drafting
+    assert s.selected_thread_id.is_empty()
+    assert s.draft_cwd == "/dev/repo"
+    assert s.focus_key.contains("line0")
+    s.outbox.clear()
+    update(mut s, Msg.NewThread)
+    assert s.drafting
+}
+
+test "draft first send creates a thread then sends once created" {
+    let s = State {}
+    s.drafting = true
+    s.draft_cwd = "/dev/repo"
+    s.models = tst_models()
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash"
+    s.composer_text = "  Fix the sidebar  "
+    update(mut s, Msg.Submit)
+    assert s.pending_send is .Some(pending) && pending.title == "Fix the sidebar" && pending.content == "Fix the sidebar"
+    assert s.composer_text.is_empty()
+    assert s.outbox.len() == 1
+    match s.outbox[0] {
+        .CreateThread { title, cwd, provider, model, create_worktree, branch, parent_thread_id } => {
+            assert title == "Fix the sidebar"
+            assert cwd == "/dev/repo"
+            assert provider == types.ProviderKind.Opencode
+            assert model == "opencode-go/deepseek-v4.1-flash"
+            assert !create_worktree && branch.is_empty() && parent_thread_id.is_empty()
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.Submit)
+    assert s.outbox.len() == 0
+
+    let created = tst_thread("new1", "Fix the sidebar", "/dev/repo", 2_000_000)
+    apply_engine_event(mut s, types.EngineEvent.ThreadChanged { thread: created })
+    assert s.selected_thread_id == "new1"
+    assert !s.drafting
+    assert s.pending_send is .None
+    let sent = false
+    for cmd in s.outbox {
+        match cmd {
+            .SendMessage { thread_id, content, provider, model, .. } => {
+                assert thread_id == "new1" && content == "Fix the sidebar"
+                assert provider == .Some(types.ProviderKind.Opencode)
+                assert model == .Some("opencode-go/deepseek-v4.1-flash")
+                sent = true
+            }
+            _ => ()
+        }
+    }
+    assert sent
+    assert live_turn_for(s, "new1") is .Some(live) && live.running
+}
+
+test "create thread error restores the pending draft" {
+    let s = State {}
+    s.drafting = true
+    s.draft_cwd = "/dev/repo"
+    s.models = tst_models()
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash"
+    s.composer_text = "Keep me"
+    update(mut s, Msg.Submit)
+    assert s.pending_send is .Some(_)
+    apply_engine_event(mut s, types.EngineEvent.Error { context: "create_thread", message: "boom" })
+    assert s.pending_send is .None
+    assert s.composer_text == "Keep me"
+    assert s.drafting
+    assert s.toast.contains("create_thread")
+}
+
+test "draft without a working folder is rejected with a toast" {
+    let s = State {}
+    s.drafting = true
+    s.composer_text = "Hello"
+    update(mut s, Msg.Submit)
+    assert s.pending_send is .None
+    assert s.outbox.len() == 0
+    assert s.composer_text == "Hello"
+    assert s.toast.contains("project folder")
+}
+
+test "composer sends while idle, queues while running, and steers with Cmd+Enter" {
+    let s = tst_thread_state()
+    s.composer_text = "First"
+    update(mut s, Msg.Submit)
+    assert s.composer_text.is_empty()
+    assert s.outbox.len() == 1
+    match s.outbox[0] {
+        .SendMessage { thread_id, content, redirect_turn_id, .. } => {
+            assert thread_id == "th1" && content == "First" && redirect_turn_id.is_empty()
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    s.live_turns = [LiveTurn { thread_id: "th1", turn_id: "turn-9", running: true, started_at: 1_500_000 }]
+    s.composer_text = "Queued"
+    update(mut s, Msg.Submit)
+    match s.outbox[0] {
+        .SendMessage { content, redirect_turn_id, .. } => {
+            assert content == "Queued" && redirect_turn_id.is_empty()
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    s.composer_text = "Steer!"
+    update(mut s, Msg.SubmitSteer)
+    match s.outbox[0] {
+        .SendMessage { content, redirect_turn_id, .. } => {
+            assert content == "Steer!" && redirect_turn_id == "turn-9"
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.StopTurn)
+    match s.outbox[0] {
+        .CancelTurn { thread_id } => assert thread_id == "th1",
+        _ => assert false,
+    }
+}
+
+test "mirrored passive threads reject queued sends" {
+    let s = tst_thread_state()
+    s.live_turns = [LiveTurn { thread_id: "th1", turn_id: "mirror", running: true, mirrored: true }]
+    s.composer_text = "Nope"
+    update(mut s, Msg.Submit)
+    assert s.outbox.len() == 0
+    assert s.composer_text == "Nope"
+    assert s.toast.contains("read-only")
+}
+
+test "multiline composer line edits and newline insertion" {
+    let s = tst_thread_state()
+    update(mut s, Msg.ComposerChanged("one"))
+    update(mut s, Msg.ComposerNewline)
+    assert s.composer_text == "one\n"
+    update(mut s, Msg.ComposerLineChanged(1u64, "two"))
+    assert s.composer_text == "one\ntwo"
+    update(mut s, Msg.ComposerLineChanged(9u64, "ignored"))
+    assert s.composer_text == "one\ntwo"
+    assert composer_lines(s.composer_text.clone()).len() == 2
+    update(mut s, Msg.Submit)
+    match s.outbox[0] {
+        .SendMessage { content, .. } => assert content == "one\ntwo",
+        _ => assert false,
+    }
+}
+
+test "attachments validate mime, decode header, cap at four, and remove" {
+    let s = tst_thread_state()
+    assert !add_attachment(mut s, "bad.txt", "text/plain", TST_PNG)
+    assert s.attachments.len() == 0
+    assert !add_attachment(mut s, "bad.png", "image/png", "not-base64")
+    for i in 0..4u64 {
+        let name = "shot-${i}.png"
+        assert add_attachment(mut s, name, "image/png", TST_PNG)
+    }
+    assert s.attachments.len() == 4
+    assert !add_attachment(mut s, "five.png", "image/png", TST_PNG)
+    assert s.toast.contains("up to 4")
+    let first_id = s.attachments[0].id.clone()
+    update(mut s, Msg.RemoveAttachment(first_id))
+    assert s.attachments.len() == 3
+    let inputs = attachment_inputs(s)
+    assert inputs.len() == 3 && inputs[0].mime_type == "image/png"
+    update(mut s, Msg.AttachImage("via-msg.png", "image/png", TST_PNG.clone()))
+    assert s.attachments.len() == 4
+}
+
+test "edit latest user message with checkpoint revert and undo banner" {
+    let s = tst_thread_state()
+    s.messages = [
+        types.Message { id: "m1", thread_id: "th1", seq: 1, role: types.MessageRole.User, content: "old" },
+        types.Message { id: "m2", thread_id: "th1", seq: 2, role: types.MessageRole.Assistant, content: "answer" },
+    ]
+    s.checkpoint = .Some(types.CheckpointSummary { id: "cp1", seq: 1, count: 2, paths: ["a.blood"], undo: false, pending: false, notice: "", excluded: false })
+    update(mut s, Msg.StartEdit("m2"))
+    assert s.editing is .None
+    update(mut s, Msg.StartEdit("m1"))
+    assert s.editing is .Some(ed) && ed.content == "old" && ed.revert && ed.checkpoint_id == "cp1"
+    update(mut s, Msg.EditChanged("new"))
+    update(mut s, Msg.EditLineChanged(0u64, "edited"))
+    assert s.editing is .Some(ed) && ed.content == "edited"
+    update(mut s, Msg.ToggleEditRevert)
+    assert s.editing is .Some(ed) && !ed.revert
+    update(mut s, Msg.ToggleEditRevert)
+    update(mut s, Msg.SubmitEdit)
+    assert s.editing is .None
+    match s.outbox[0] {
+        .EditMessage { thread_id, message_id, content, revert, checkpoint_id, .. } => {
+            assert thread_id == "th1" && message_id == "m1" && content == "edited"
+            assert revert && checkpoint_id == "cp1"
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.RevertCheckpoint)
+    match s.outbox[0] {
+        .RevertCheckpoint { thread_id, checkpoint_id } => assert thread_id == "th1" && checkpoint_id == "cp1",
+        _ => assert false,
+    }
+    update(mut s, Msg.DismissCheckpoint)
+    assert s.checkpoint_dismissed
+    update(mut s, Msg.StartEdit("m1"))
+    update(mut s, Msg.CancelEdit)
+    assert s.editing is .None
+}
+
+test "queue bar actions emit engine commands and reorder locally" {
+    let s = tst_thread_state()
+    s.queues = [ThreadQueue {
+        thread_id: "th1",
+        state: types.QueueState {
+            items: [
+                types.QueueItem { id: "q1", content: "one" },
+                types.QueueItem { id: "q2", content: "two" },
+                types.QueueItem { id: "q3", content: "three" },
+            ],
+            paused: false,
+        },
+    }]
+    update(mut s, Msg.QueueMoveUp("q2"))
+    assert s.outbox.len() == 1
+    match s.outbox[0] {
+        .ReorderQueue { before, ids, .. } => {
+            assert before == ["q1", "q2", "q3"]
+            assert ids == ["q2", "q1", "q3"]
+        }
+        _ => assert false,
+    }
+    let q = queue_for(s, "th1")
+    assert q.items[0].id == "q2" && q.items[1].id == "q1"
+    s.outbox.clear()
+    update(mut s, Msg.QueueMoveUp("q2"))
+    assert s.outbox.len() == 0
+    update(mut s, Msg.QueueMoveDown("q1"))
+    match s.outbox[0] {
+        .ReorderQueue { ids, .. } => assert ids == ["q2", "q3", "q1"],
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueueEditStart("q1"))
+    assert s.queue_edit_id == "q1" && s.queue_edit_text == "one"
+    update(mut s, Msg.QueueEditChanged("one edited"))
+    update(mut s, Msg.QueueEditCommit)
+    match s.outbox[0] {
+        .EditQueueItem { item_id, content, .. } => assert item_id == "q1" && content == "one edited",
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueueSendNow("q3"))
+    match s.outbox[0] {
+        .SendQueueItemNow { item_id, .. } => assert item_id == "q3",
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueueDelete("q3"))
+    match s.outbox[0] {
+        .DeleteQueueItem { item_id, .. } => assert item_id == "q3",
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueueClear)
+    match s.outbox[0] {
+        .ClearQueue { .. } => (),
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueueResume)
+    match s.outbox[0] {
+        .ResumeQueue { .. } => (),
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.QueuePause)
+    match s.outbox[0] {
+        .CancelTurn { .. } => (),
+        _ => assert false,
+    }
+    update(mut s, Msg.ToggleQueueCollapsed)
+    assert s.queue_collapsed
+}
+
+test "models group effort variants, pins, filtering and selection" {
+    let s = State {}
+    s.models = tst_models()
+    s.pinned_models = ["opencode::opencode-go/deepseek-v4.1-flash"]
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash#effort=high"
+    let rows = model_rows(s)
+    assert rows.len() == 5
+    let flash = model_row_for(rows.clone(), types.ProviderKind.Opencode, "opencode-go/deepseek-v4.1-flash")
+    assert flash is .Some(row) && row.variants.len() == 3 && row.pinned && row.selected
+    assert flash is .Some(row2) && row2.default_effort == "high"
+    let flash_variants = match flash { .Some(r) => r.variants, .None => [] }
+    assert flash_variants[0].effort == "default"
+    assert flash_variants[1].effort == "low"
+    assert flash_variants[2].model_id == "opencode-go/deepseek-v4.1-flash#effort=high"
+    assert selected_model_label(s) == "DeepSeek V4.1 Flash"
+    assert selected_effort_label(s) == "High"
+
+    let queried = State {}
+    queried.models = s.models.clone()
+    queried.model_query = "flash"
+    assert model_rows(queried).len() == 1
+    assert split_model_effort("model#effort=high") == ("model", "high")
+    let (first_provider, first_model) = first_selection(tst_models(), [])
+    assert first_provider == types.ProviderKind.Acp && first_model == "gemini-4-neon-high"
+
+    let t = tst_thread_state()
+    update(mut t, Msg.PickModelEffort(types.ProviderKind.Opencode, "opencode-go/deepseek-v4.1-flash", "low"))
+    assert t.selected_model == "opencode-go/deepseek-v4.1-flash#effort=low"
+    s.outbox.clear()
+    let bumped = false
+    for cmd in t.outbox {
+        match cmd {
+            .UpdateThread { provider, model, .. } => {
+                assert provider == .Some(types.ProviderKind.Opencode)
+                assert model == .Some("opencode-go/deepseek-v4.1-flash#effort=low")
+                bumped = true
+            }
+            .GetHandoffPreview { .. } => ()
+            _ => ()
+        }
+    }
+    assert bumped
+    t.outbox.clear()
+    update(mut t, Msg.TogglePinModel("acp::gemini-4-neon-high"))
+    assert t.pinned_models[0] == "acp::gemini-4-neon-high"
+    assert t.pinned_models.len() == 1
+    match t.outbox[0] {
+        .UpdatePrefs { patch } => match patch.pinned_models {
+            .Some(list) => assert list.len() == 1 && list[0] == "acp::gemini-4-neon-high",
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    t.outbox.clear()
+    update(mut t, Msg.TogglePinModel("acp::gemini-4-neon-high"))
+    assert t.pinned_models.len() == 0
+    let _ = s
+}
+
+test "mentions resolve model tokens and insert file mentions" {
+    let models = tst_models()
+    let mentions = resolve_mentions("Use @opencode/deepseek-v4.1-flash, and @nobody please", models.clone())
+    assert mentions.len() == 1
+    assert mentions[0].token == "@opencode/deepseek-v4.1-flash"
+    assert mentions[0].provider == types.ProviderKind.Opencode
+    assert mentions[0].label == "DeepSeek V4.1 Flash"
+    assert trailing_mention_query("hello @flo") is .Some(q) && q == "flo"
+    assert trailing_mention_query("mail@host") is .None
+    assert trailing_mention_query("no mention") is .None
+
+    let s = tst_thread_state()
+    s.mention_files = ["src/app.blood"]
+    s.composer_text = "Look at @src"
+    let candidates = mention_candidates(s, "src")
+    let has_file = false
+    for cand in candidates {
+        if cand.token == "@src/app.blood" {
+            has_file = true
+        }
+    }
+    assert has_file
+    update(mut s, Msg.PickFileMention("@src/app.blood"))
+    assert s.composer_text == "Look at @src/app.blood "
+
+    s.composer_text = "Try @deep"
+    let mc = mention_candidates(s, "deep")
+    assert mc.len() >= 1
+    let token = ""
+    for cand in mc {
+        match cand.provider {
+            .Some(_) => {
+                token = cand.token.clone()
+                break
+            }
+            .None => ()
+        }
+    }
+    assert token.starts_with("@opencode/")
+    update(mut s, Msg.PickMention(types.ProviderKind.Opencode, "opencode-go/deepseek-v4.1-flash", token.clone()))
+    assert s.composer_text == "Try ${token} "
+}
+
+test "slash commands filter, insert, and execute native actions" {
+    let s = tst_thread_state()
+    s.commands = [
+        types.CommandInfo { name: "resolve", description: "Resolve", kind: "native", source: "ui" },
+        types.CommandInfo { name: "reopen", description: "Reopen", kind: "native", source: "ui" },
+        types.CommandInfo { name: "new", description: "New", kind: "native", source: "ui" },
+        types.CommandInfo { name: "usage", description: "Usage", kind: "native", source: "ui" },
+        types.CommandInfo { name: "plan", description: "Plan first", kind: "acp", source: "acp" },
+    ]
+    assert slash_candidates(s, "").len() == 4
+    assert trailing_slash_query("/pl") is .Some(q) && q == "pl"
+    assert trailing_slash_query("/plan arg") is .None
+    assert slash_candidates(s, "plan").len() == 1
+    s.threads[0].thread.resolved = true
+    s.thread = .Some(s.threads[0].thread.clone())
+    let resolved_rows = slash_candidates(s, "")
+    let has_resolve = false
+    let has_reopen = false
+    for row in resolved_rows {
+        if row.name == "resolve" { has_resolve = true }
+        if row.name == "reopen" { has_reopen = true }
+    }
+    assert !has_resolve && has_reopen
+
+    let t = tst_thread_state()
+    t.composer_text = "/new"
+    update(mut t, Msg.Submit)
+    assert t.drafting && t.composer_text.is_empty()
+    assert t.outbox.len() == 1
+    match t.outbox[0] {
+        .GetCommands { .. } => (),
+        _ => assert false,
+    }
+
+    let u = tst_thread_state()
+    u.composer_text = "/usage"
+    update(mut u, Msg.Submit)
+    assert u.drawer_open && u.drawer_kind == DrawerKind.Usage
+    match u.outbox[0] {
+        .GetUsage { .. } => (),
+        _ => assert false,
+    }
+
+    let r = tst_thread_state()
+    r.composer_text = "/resolve"
+    update(mut r, Msg.Submit)
+    match r.outbox[0] {
+        .UpdateThread { resolved, .. } => assert resolved == .Some(true),
+        _ => assert false,
+    }
+
+    let p = tst_thread_state()
+    p.composer_text = "/pl"
+    update(mut p, Msg.PickCommand("plan"))
+    assert p.composer_text == "/plan "
+
+    p.composer_text = "/unknown arg"
+    p.outbox.clear()
+    update(mut p, Msg.Submit)
+    match p.outbox[0] {
+        .SendMessage { content, .. } => assert content == "/unknown arg",
+        _ => assert false,
+    }
+}
+
+test "questions select options across steps and build reply" {
+    let q = types.PendingQuestion {
+        id: "q1",
+        thread_id: "th1",
+        questions: [
+            types.QuestionItem { question: "Layout?", options: ["Grouped", "Flat"], is_multi_select: false },
+            types.QuestionItem { question: "Extras?", options: ["Pins", "Chips"], is_multi_select: true },
+        ],
+    }
+    let s = tst_thread_state()
+    s.pending_questions = [q.clone()]
+    s.threads[0].pending_question = .Some(q.clone())
+    reset_question_drafts(mut s, q.clone())
+    assert current_question(s) is .Some(_)
+    update(mut s, Msg.QuestionSubmit)
+    assert s.outbox.len() == 0
+    assert s.toast.contains("every question")
+    update(mut s, Msg.QuestionPickOption(0u64))
+    update(mut s, Msg.QuestionPickOption(1u64))
+    assert s.question_answers[0].selected == ["Flat"]
+    update(mut s, Msg.QuestionNext)
+    assert s.question_index == 1
+    update(mut s, Msg.QuestionPickOption(0u64))
+    assert s.question_answers[1].selected == ["Pins"]
+    update(mut s, Msg.QuestionPickOption(0u64))
+    assert s.question_answers[1].selected.len() == 0
+    update(mut s, Msg.QuestionPickOption(1u64))
+    update(mut s, Msg.QuestionOtherChanged("custom"))
+    update(mut s, Msg.QuestionPrev)
+    assert s.question_index == 0
+    update(mut s, Msg.QuestionNext)
+    update(mut s, Msg.QuestionSubmit)
+    assert current_question(s) is .None
+    match s.outbox[0] {
+        .AnswerQuestion { thread_id, question_id, reply } => {
+            assert thread_id == "th1" && question_id == "q1"
+            assert !reply.cancelled
+            assert reply.answers.len() == 2
+            assert reply.answers[0].selected == ["Flat"]
+            assert reply.answers[1].selected == ["Chips", "custom"]
+            assert reply.answers[1].other == "custom"
+        }
+        _ => assert false,
+    }
+
+    let c = tst_thread_state()
+    c.pending_questions = [q.clone()]
+    reset_question_drafts(mut c, q)
+    update(mut c, Msg.QuestionCancel)
+    assert current_question(c) is .None
+    match c.outbox[0] {
+        .AnswerQuestion { reply, .. } => assert reply.cancelled,
+        _ => assert false,
+    }
+}
+
+test "drawers, modals, lightbox and mobile commands" {
+    let s = tst_thread_state()
+    update(mut s, Msg.OpenDrawer(DrawerKind.Diff))
+    assert s.drawer_open && s.drawer_kind == DrawerKind.Diff
+    assert s.outbox.len() == 3
+    match s.outbox[0] { .GetDiffSummary { .. } => (), _ => assert false }
+    match s.outbox[1] { .GetDiffFiles { .. } => (), _ => assert false }
+    match s.outbox[2] { .QueryGitStatus { .. } => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.ToggleDrawer(DrawerKind.Diff))
+    assert !s.drawer_open
+    update(mut s, Msg.ToggleDrawer(DrawerKind.Subagents))
+    assert s.drawer_open && s.drawer_kind == DrawerKind.Subagents
+    update(mut s, Msg.SelectSubagent("child1"))
+    assert s.selected_subagent == "child1" && s.subagent_detail is .None
+    match s.outbox[0] { .GetThread { thread_id } => assert thread_id == "child1", _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.OpenDrawer(DrawerKind.Usage))
+    match s.outbox[0] { .GetUsage { refresh } => assert !refresh, _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.RefreshUsage)
+    match s.outbox[0] { .GetUsage { refresh } => assert refresh, _ => assert false }
+
+    s.outbox.clear()
+    update(mut s, Msg.OpenMobileModal)
+    assert s.modal == ModalKind.MobilePairing
+    match s.outbox[0] { .GetMobileStatus => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.EnableMobile(types.MobileMode.Tailscale))
+    match s.outbox[0] { .EnableMobile { mode } => assert mode == types.MobileMode.Tailscale, _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.DisableMobile)
+    match s.outbox[0] { .DisableMobile => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.PairMobile)
+    match s.outbox[0] { .PairMobile => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.RotateMobileToken)
+    match s.outbox[0] { .RotateMobileToken => (), _ => assert false }
+    update(mut s, Msg.CloseModal)
+    assert s.modal == ModalKind.NoModal
+
+    update(mut s, Msg.OpenLightbox("preview://a.png", "a.png"))
+    assert s.modal == ModalKind.Lightbox && s.lightbox is .Some(item) && item.url == "preview://a.png"
+    update(mut s, Msg.CloseLightbox)
+    assert s.modal == ModalKind.NoModal && s.lightbox is .None
+
+    update(mut s, Msg.ToggleModelPicker)
+    update(mut s, Msg.CloseTop)
+    assert !s.model_picker_open
+    update(mut s, Msg.OpenDrawer(DrawerKind.Diff))
+    update(mut s, Msg.CloseTop)
+    assert !s.drawer_open
+    update(mut s, Msg.OpenMobileModal)
+    update(mut s, Msg.CloseTop)
+    assert s.modal == ModalKind.NoModal
+}
+
+test "git actions build commands and diff rows parse patches" {
+    let s = tst_thread_state()
+    s.git_base = "main"
+    update(mut s, Msg.GitMessageChanged("feat(app): shell"))
+    update(mut s, Msg.GitPushToggled)
+    assert s.git_push
+    update(mut s, Msg.GitCommit)
+    match s.outbox[0] {
+        .CommitGit { thread_id, message, push } => {
+            assert thread_id == "th1" && message == "feat(app): shell" && push
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.GitPush)
+    match s.outbox[0] { .PushGit { .. } => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.GitCreatePr)
+    assert s.outbox.len() == 0
+    update(mut s, Msg.GitTitleChanged("Native shell"))
+    update(mut s, Msg.GitBodyChanged("Body text"))
+    update(mut s, Msg.GitCreatePr)
+    match s.outbox[0] {
+        .CreateGitPr { title, body, base, .. } => {
+            assert title == "Native shell" && body == "Body text" && base == "main"
+        }
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.GitMerge)
+    match s.outbox[0] { .MergeGit { .. } => (), _ => assert false }
+    s.outbox.clear()
+    update(mut s, Msg.GitSuggest("commit"))
+    match s.outbox[0] {
+        .SuggestGit { kind, base, .. } => assert kind == "commit" && base == "main",
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.RefreshDiff)
+    assert s.outbox.len() == 3
+
+    let rows = diff_rows("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n")
+    assert rows.len() == 6
+    assert rows[0].kind == "meta" && rows[2].kind == "hunk"
+    assert rows[3].kind == "del" && rows[4].kind == "add" && rows[5].kind == "ctx"
+}
+
+test "usage quota summary and formatting helpers" {
+    let now: i64 = 2_000_000
+    let s = State {}
+    s.now_ms = now
+    s.usage = [
+        types.ProviderUsageEntry {
+            name: types.ProviderKind.Acp,
+            summary: types.ProviderUsage {
+                quota: .Some(types.QuotaSnapshot {
+                    provider: types.ProviderKind.Acp,
+                    windows: [
+                        types.QuotaWindow { label: "5h", used_percent: 44.0, remaining_percent: 56.0 },
+                    ],
+                }),
+            },
+        },
+        types.ProviderUsageEntry {
+            name: types.ProviderKind.Opencode,
+            summary: types.ProviderUsage {
+                quota: .Some(types.QuotaSnapshot {
+                    provider: types.ProviderKind.Opencode,
+                    budgets: [types.QuotaBudget { id: "monthly", limit_usd: 20.0, spent_usd: 3.42 }],
+                }),
+            },
+        },
+    ]
+    let line = quota_summary(s)
+    assert line.contains("Antigravity 56% left")
+    assert line.contains("OpenCode $16.58 left")
+    assert format_usd(1.42) == "$1.42"
+    assert format_usd(0.0) == "$0.00"
+    assert format_usd(0.05) == "$0.05"
+    assert format_bytes(18_400_000) == "17.5 MB"
+    assert format_bytes(2048) == "2.0 KB"
+    assert format_compact(512_000) == "512.0k"
+    assert format_duration(62_000) == "1m 02s"
+    assert format_duration(3_720_000) == "1h 02m"
+    assert format_relative(now, now - 120_000) == "2m"
+    assert format_reset(now + 3_600_000, now) == "resets in 1h"
+    assert format_percent(56.4) == "56%"
+    assert provider_label(types.ProviderKind.Acp) == "Antigravity"
+    assert effort_label("xhigh") == "XHigh"
+}
+
+test "QR parser reads native svg modules and fallback is deterministic" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 29 29\"><path d=\"M4,4h1v1h-1zM5,4h1v1h-1zM4,5h1v1h-1z\"/></svg>"
+    let parsed = qr_grid_from_svg(svg)
+    assert parsed is .Some(g) && g.size == 29
+    let grid = match parsed { .Some(g) => g, .None => QrGrid {} }
+    assert grid.cells[4 * 29 + 4] == 1
+    assert grid.cells[4 * 29 + 5] == 1
+    assert grid.cells[5 * 29 + 4] == 1
+    assert grid.cells[0] == 0
+    assert qr_grid_from_svg("not svg") is .None
+    let a = qr_grid_fallback("https://a.example/pair")
+    let b = qr_grid_fallback("https://a.example/pair")
+    let c = qr_grid_fallback("https://b.example/pair")
+    assert a == b
+    assert a != c
+    assert a.size == 29 && a.cells.len() == 29 * 29
+
+    let st = types.MobileStatus {
+        pairing: .Some(types.PairInfo { pair_url: "https://x/y", qr_svg: svg.clone(), ..types.PairInfo {} }),
+    }
+    let pg = qr_grid_for_pairing(st)
+    assert pg.size == 29 && pg.cells[4 * 29 + 4] == 1
+    let fallback = types.MobileStatus {
+        pairing: .Some(types.PairInfo { pair_url: "https://x/y", ..types.PairInfo {} }),
+    }
+    assert qr_grid_for_pairing(fallback).size == 29
+}
+
+test "markdown blocks split fenced code and strip ANSI" {
+    let src = "hello\n\n```blood\nlet x = 1\n```\nbye"
+    let blocks = markdown_blocks(src)
+    assert blocks.len() == 3
+    match blocks[0] { .Prose(p) => assert p == "hello", _ => assert false }
+    match blocks[1] {
+        .Code { lang, code } => assert lang == "blood" && code == "let x = 1",
+        _ => assert false,
+    }
+    match blocks[2] { .Prose(p) => assert p == "bye", _ => assert false }
+    let plain = markdown_plain("**bold** and `code`")
+    assert plain == "bold and code"
+    let unfenced = markdown_blocks("just text")
+    assert unfenced.len() == 1
+    match unfenced[0] { .Prose(p) => assert p == "just text", _ => assert false }
+    assert derive_title("  First line\nsecond line", 0u64) == "First line"
+    assert derive_title("", 2u64) == "Image attachment"
+}
+
+test "misc UI messages update toasts rename search and quit" {
+    let s = tst_thread_state()
+    update(mut s, Msg.Tick(1_000_000))
+    assert s.now_ms == 1_000_000
+    update(mut s, Msg.CopyText("clip"))
+    assert s.clipboard_request == "clip" && s.toast == "Copied"
+    update(mut s, Msg.Tick(1_001_000))
+    assert !s.toast.is_empty()
+    update(mut s, Msg.Tick(1_000_000 + TOAST_MS + 1))
+    assert s.toast.is_empty()
+    update(mut s, Msg.StartRename("th1"))
+    assert s.renaming_thread_id == "th1" && s.rename_text == "Ramen rewrite"
+    update(mut s, Msg.RenameChanged("New title"))
+    update(mut s, Msg.CommitRename)
+    match s.outbox[0] {
+        .UpdateThread { title, .. } => match title { .Some(t) => assert t == "New title", .None => assert false },
+        _ => assert false,
+    }
+    assert s.renaming_thread_id.is_empty()
+    s.outbox.clear()
+    update(mut s, Msg.ToggleResolved("th1"))
+    match s.outbox[0] {
+        .UpdateThread { resolved, .. } => assert resolved == .Some(true),
+        _ => assert false,
+    }
+    s.outbox.clear()
+    update(mut s, Msg.DeleteThread("th1"))
+    match s.outbox[0] { .DeleteThread { thread_id } => assert thread_id == "th1", _ => assert false }
+    update(mut s, Msg.SearchChanged("x"))
+    update(mut s, Msg.ToggleShowResolved)
+    update(mut s, Msg.ToggleSidebar)
+    update(mut s, Msg.ClearSearch)
+    assert s.search_query.is_empty() && s.show_resolved && s.sidebar_collapsed
+    update(mut s, Msg.FocusSearch)
+    assert s.focus_key.contains("search")
+    update(mut s, Msg.DismissToast)
+    update(mut s, Msg.Quit)
+    assert s.quit_requested
+}

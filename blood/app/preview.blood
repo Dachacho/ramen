@@ -1,0 +1,774 @@
+namespace app
+
+// Deterministic preview fixtures, textual sheet renderer and headless PNG
+// frame capture. No live engine, providers or network are involved here.
+
+pub fn preview_scenarios() -> Vec<str> {
+    [
+        "main",
+        "question",
+        "diff",
+        "subagents",
+        "usage",
+        "mobile",
+        "lightbox",
+        "empty",
+    ]
+}
+
+priv fn pv_models() -> Vec<types.ModelInfo> {
+    [
+        types.ModelInfo {
+            provider: types.ProviderKind.Acp,
+            id: "gemini-4-neon-high",
+            label: "Gemini 4 Neon (High)",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            reasoning_efforts: ["low", "high"],
+            default_effort: "high",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4-pro",
+            label: "DeepSeek V4 Pro",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Codex,
+            id: "default",
+            label: "Codex (default)",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Claude,
+            id: "default",
+            label: "Claude (default)",
+        },
+    ]
+}
+
+priv fn pv_thread(
+    id: str,
+    title: str,
+    cwd: str,
+    status: str,
+    updated_at: i64,
+    provider: types.ProviderKind,
+    model: str,
+) -> types.Thread {
+    types.Thread {
+        id: id.clone(),
+        title: title.clone(),
+        cwd: cwd.clone(),
+        active_provider: provider,
+        active_model: model.clone(),
+        status: status.clone(),
+        created_at: updated_at - 600_000,
+        updated_at,
+    }
+}
+
+priv fn pv_message(
+    id: str,
+    thread_id: str,
+    seq: i64,
+    role: types.MessageRole,
+    content: str,
+    provider: Option<types.ProviderKind>,
+    model: str,
+    created_at: i64,
+) -> types.Message {
+    types.Message {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        seq,
+        role,
+        provider,
+        model: model.clone(),
+        content: content.clone(),
+        created_at,
+    }
+}
+
+priv fn pv_usage_entries(now: i64) -> Vec<types.ProviderUsageEntry> {
+    [
+        types.ProviderUsageEntry {
+            name: types.ProviderKind.Acp,
+            summary: types.ProviderUsage {
+                tier: .Some(types.TierInfo { name: "Google AI Pro", id: "pro" }),
+                quota: .Some(types.QuotaSnapshot {
+                    provider: types.ProviderKind.Acp,
+                    plan: "Google AI Pro",
+                    source: "acp",
+                    windows: [
+                        types.QuotaWindow {
+                            label: "5-hour",
+                            used_percent: 18.0,
+                            remaining_percent: 82.0,
+                            limited: false,
+                            resets_at: now + 7_200_000,
+                        },
+                        types.QuotaWindow {
+                            label: "Weekly",
+                            used_percent: 44.0,
+                            remaining_percent: 56.0,
+                            limited: false,
+                            resets_at: now + 259_200_000,
+                        },
+                    ],
+                    fetched_at: now - 30_000,
+                }),
+                today: types.UsageBucket { turns: 14, input_tokens: 120000, output_tokens: 42000, total_tokens: 162000, cost_usd: 0.0 },
+                week: types.UsageBucket { turns: 62, input_tokens: 610000, output_tokens: 180000, total_tokens: 790000, cost_usd: 0.0 },
+                all_time: types.UsageBucket { turns: 214, input_tokens: 2100000, output_tokens: 680000, total_tokens: 2780000, cost_usd: 0.0 },
+            },
+        },
+        types.ProviderUsageEntry {
+            name: types.ProviderKind.Opencode,
+            summary: types.ProviderUsage {
+                quota: .Some(types.QuotaSnapshot {
+                    provider: types.ProviderKind.Opencode,
+                    plan: "OpenCode Go",
+                    source: "opencode",
+                    budgets: [
+                        types.QuotaBudget { id: "monthly", limit_usd: 20.0, spent_usd: 3.42, resets_at: now + 864_000_000 },
+                    ],
+                    fetched_at: now - 120_000,
+                }),
+                today: types.UsageBucket { turns: 9, input_tokens: 88000, output_tokens: 31000, total_tokens: 119000, cost_usd: 1.42 },
+                week: types.UsageBucket { turns: 41, input_tokens: 420000, output_tokens: 140000, total_tokens: 560000, cost_usd: 6.18 },
+                all_time: types.UsageBucket { turns: 120, input_tokens: 1000000, output_tokens: 390000, total_tokens: 1390000, cost_usd: 12.04 },
+            },
+        },
+        types.ProviderUsageEntry {
+            name: types.ProviderKind.Codex,
+            summary: types.ProviderUsage {
+                quota: .Some(types.QuotaSnapshot {
+                    provider: types.ProviderKind.Codex,
+                    plan: "ChatGPT Plus",
+                    source: "codex",
+                    windows: [
+                        types.QuotaWindow {
+                            label: "5-hour",
+                            used_percent: 12.0,
+                            remaining_percent: 88.0,
+                            limited: false,
+                            resets_at: now + 3_600_000,
+                        },
+                    ],
+                    fetched_at: now - 10_000,
+                }),
+                today: types.UsageBucket { turns: 3, input_tokens: 21000, output_tokens: 9000, total_tokens: 30000, cost_usd: 0.0 },
+                week: types.UsageBucket { turns: 11, input_tokens: 90000, output_tokens: 31000, total_tokens: 121000, cost_usd: 0.0 },
+                all_time: types.UsageBucket { turns: 44, input_tokens: 310000, output_tokens: 105000, total_tokens: 415000, cost_usd: 0.0 },
+            },
+        },
+    ]
+}
+
+pub fn preview_state(name: str) -> State {
+    let now: i64 = 1_700_000_000_000i64
+    let s = initial_state()
+    s.now_ms = now
+    s.rss_bytes = 18_400_000
+    s.initialized = true
+    s.revision = 1
+    s.models = pv_models()
+    s.models_loaded = true
+    s.pinned_models = ["opencode::opencode-go/deepseek-v4.1-flash"]
+    s.prefs = types.Prefs {
+        pinned_models: s.pinned_models.clone(),
+        default_delegate_provider: "opencode",
+        default_delegate_model: "opencode-go/deepseek-v4.1-flash",
+        git_provider: "",
+        git_model: "",
+    }
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash#effort=high"
+    s.projects = [
+        types.ProjectEntry { path: "/Users/dev/acp-connector", name: "acp-connector", recent: true, is_git: true },
+        types.ProjectEntry { path: "/Users/dev/site", name: "site", recent: true, is_git: true },
+        types.ProjectEntry { path: "/Users/dev/orbit", name: "orbit", recent: false, is_git: true },
+    ]
+    s.commands = [
+        types.CommandInfo { name: "resolve", description: "Mark current thread resolved", kind: "native", source: "ui" },
+        types.CommandInfo { name: "new", description: "Create a new thread", kind: "native", source: "ui" },
+        types.CommandInfo { name: "usage", description: "Open usage and limits panel", kind: "native", source: "ui" },
+        types.CommandInfo { name: "plan", description: "Plan step-by-step before executing", kind: "acp", source: "acp" },
+        types.CommandInfo { name: "tests", description: "Run the scoped test suite", kind: "command", source: "project" },
+    ]
+    if name == "empty" {
+        s.drafting = false
+        s.selected_thread_id = ""
+        s.selected_provider = types.ProviderKind.Acp
+        s.selected_model = "gemini-4-neon-high"
+        return s
+    }
+
+    let main_thread = pv_thread(
+        "th_main",
+        "Ramen rewrite",
+        "/Users/dev/acp-connector",
+        "running",
+        now - 120_000,
+        types.ProviderKind.Opencode,
+        "opencode-go/deepseek-v4.1-flash#effort=high",
+    )
+    let wt1 = pv_thread(
+        "th_wt",
+        "Native UI views",
+        "/Users/dev/worktrees/ramen-blood",
+        "idle",
+        now - 420_000,
+        types.ProviderKind.Acp,
+        "gemini-4-neon-high",
+    )
+    wt1.worktree_branch = .Some("feat/blood-rewrite")
+    wt1.worktree_repo = .Some("/Users/dev/acp-connector")
+    wt1.worktree_base = .Some("601bb00")
+    let done_thread = pv_thread(
+        "th_resolved",
+        "Sidebar search bug",
+        "/Users/dev/orbit",
+        "idle",
+        now - 3_600_000,
+        types.ProviderKind.Acp,
+        "gemini-4-neon-high",
+    )
+    done_thread.resolved = true
+    let site_thread = pv_thread(
+        "th_site",
+        "Landing page copy",
+        "/Users/dev/site",
+        "idle",
+        now - 7_200_000,
+        types.ProviderKind.Claude,
+        "default",
+    )
+    let child_thread = pv_thread(
+        "th_child",
+        "Inspect sidebar styles",
+        "/Users/dev/acp-connector",
+        "running",
+        now - 40_000,
+        types.ProviderKind.Opencode,
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    let child_for_list = child_thread.clone()
+    child_for_list.parent_thread_id = .Some("th_main")
+
+    let pending = types.PendingQuestion {
+        id: "q_preview",
+        thread_id: "th_main",
+        questions: [
+            types.QuestionItem {
+                question: "Which sidebar layout should ship?",
+                options: ["Grouped by project", "Flat recents"],
+                is_multi_select: false,
+            },
+            types.QuestionItem {
+                question: "Which indicators should stay visible?",
+                options: ["Pinned models", "Effort chips", "Quota meters"],
+                is_multi_select: true,
+            },
+        ],
+        created_at: now - 5_000,
+    }
+
+    s.threads = [
+        types.ThreadSummary { thread: main_thread.clone(), pending_question: .None },
+        types.ThreadSummary { thread: wt1.clone(), pending_question: .None },
+        types.ThreadSummary { thread: done_thread.clone(), pending_question: .None },
+        types.ThreadSummary { thread: site_thread.clone(), pending_question: .None },
+    ]
+    s.selected_thread_id = "th_main"
+    s.thread = .Some(main_thread.clone())
+    s.detail_loaded = true
+    s.children = [child_for_list.clone()]
+    s.selected_provider = types.ProviderKind.Opencode
+    s.selected_model = "opencode-go/deepseek-v4.1-flash#effort=high"
+    s.messages = [
+        pv_message(
+            "m_user",
+            "th_main",
+            12,
+            types.MessageRole.User,
+            "Make the desktop app feel native and keep every ramen flow.",
+            .Some(types.ProviderKind.Opencode),
+            "opencode-go/deepseek-v4.1-flash#effort=high",
+            now - 180_000,
+        ),
+        pv_message(
+            "m_assistant",
+            "th_main",
+            13,
+            types.MessageRole.Assistant,
+            "## Native shell\n\nThe desktop app now groups worktree threads under their source repo, keeps the model picker unified, and shows live RSS and quota meters.\n\n- project groups with branch badges\n- streaming markdown and tool cards\n- queue bar with pause and steer\n\n```blood\npub fn preview_sheet_text() -> str {\n    \"deterministic frame\".clone()\n}\n```",
+            .Some(types.ProviderKind.Opencode),
+            "opencode-go/deepseek-v4.1-flash#effort=high",
+            now - 170_000,
+        ),
+        pv_message(
+            "m_sys",
+            "th_main",
+            14,
+            types.MessageRole.System,
+            "{\"kind\":\"subagent\",\"taskId\":\"task_1\",\"childThreadId\":\"th_child\",\"title\":\"Inspect sidebar styles\",\"status\":\"running\",\"summary\":\"Reading view files\"}",
+            .None,
+            "",
+            now - 60_000,
+        ),
+    ]
+    let att = types.Attachment {
+        id: "att_png",
+        thread_id: "th_main",
+        message_id: "m_user",
+        name: "sidebar.png",
+        mime_type: "image/png",
+        size_bytes: 184_320,
+        url: "preview://sidebar.png",
+        created_at: now - 180_000,
+    }
+    let atts: Vec<types.Attachment> = []
+    atts.push(att)
+    s.messages[0].attachments = atts
+
+    let live = LiveTurn {
+        thread_id: "th_main",
+        turn_id: "turn_1",
+        text: "Streaming a **live** frame while the turn runs.\n\n```rust\nfn main() { println!(\"ramen\"); }\n```",
+        thought: "Checking project grouping, queue order and the handoff preview.",
+        tools: [
+            types.ActiveTool { id: "tool_1", name: "read_file", status: "done", summary: "view_sidebar.blood", output: "read 84 lines" },
+            types.ActiveTool { id: "tool_2", name: "shell", status: "running", summary: "blood check .", output: "" },
+        ],
+        subagents: [
+            types.ActiveSubagent {
+                started_at: now - 45_000,
+                finished_at: 0,
+                task_id: "task_1",
+                child_thread_id: "th_child",
+                title: "Inspect sidebar styles",
+                status: "running",
+                summary: "Reading view files",
+                native: false,
+                tools: [
+                    types.ActiveTool { id: "st_1", name: "read_file", status: "done", summary: "state.blood", output: "" },
+                ],
+            },
+        ],
+        provider: .Some(types.ProviderKind.Opencode),
+        model: "opencode-go/deepseek-v4.1-flash#effort=high",
+        started_at: now - 62_000,
+        seq: 42,
+        running: true,
+        mirrored: false,
+        status: "",
+        error: "",
+        usage: .Some(types.UsageInfo {
+            provider: .Some(types.ProviderKind.Opencode),
+            model: "opencode-go/deepseek-v4.1-flash#effort=high",
+            context_used: 48_000,
+            context_size: 128_000,
+            total_tokens: 512_000,
+            cost_usd: 1.42,
+        }),
+    }
+    s.live_turns = [live]
+    s.usage_info = .Some(types.UsageInfo {
+        provider: .Some(types.ProviderKind.Opencode),
+        model: "opencode-go/deepseek-v4.1-flash#effort=high",
+        context_used: 48_000,
+        context_size: 128_000,
+        total_tokens: 512_000,
+        cost_usd: 1.42,
+    })
+    s.queues = [
+        ThreadQueue {
+            thread_id: "th_main",
+            state: types.QueueState {
+                items: [
+                    types.QueueItem { id: "q1", content: "Update footer meters", provider: .Some(types.ProviderKind.Opencode), model: "opencode-go/deepseek-v4.1-flash", created_at: now - 20_000 },
+                    types.QueueItem { id: "q2", content: "Add preview smoke test", provider: .Some(types.ProviderKind.Acp), model: "gemini-4-neon-high", created_at: now - 10_000 },
+                ],
+                paused: false,
+            },
+        },
+    ]
+    s.checkpoint = .Some(types.CheckpointSummary {
+        id: "cp_preview",
+        seq: 12,
+        count: 3,
+        paths: ["src/app.blood", "web/js/state.js", "web/style.css"],
+        undo: false,
+        pending: false,
+        notice: "",
+        excluded: false,
+    })
+    s.handoff = .Some(types.HandoffPreview {
+        provider: types.ProviderKind.Opencode,
+        active_provider: types.ProviderKind.Acp,
+        handoff: types.HandoffReport {
+            text: "<context_handoff>\n[user] Make the desktop app feel native...\n[assistant] Native shell ready.\n[...earlier context truncated]\n</context_handoff>",
+            mode: "delta",
+            total: 6,
+            included: 4,
+            dropped: 2,
+            anchor_pinned: true,
+            chars: 1240,
+            approx_tokens: 310,
+        },
+    })
+    s.usage = pv_usage_entries(now)
+    s.diff_summary = .Some(types.DiffSummary { added: 184, deleted: 41, truncated: false })
+    s.diff_files = [
+        types.DiffFile {
+            path: "src/app.blood",
+            added: 96,
+            deleted: 12,
+            patch: "--- a/src/app.blood\n+++ b/src/app.blood\n@@ -1,3 +1,5 @@\n-old line\n+new line\n+another line\n context\n",
+            binary: false,
+            untracked: false,
+        },
+        types.DiffFile {
+            path: "README.md",
+            added: 18,
+            deleted: 4,
+            patch: "@@ -10,2 +10,4 @@\n+Preview frames are deterministic.\n-Old description\n context\n",
+            binary: false,
+            untracked: false,
+        },
+    ]
+    s.git_status = .Some(types.GitStatus {
+        is_git: true,
+        branch: "feat/blood-rewrite",
+        base_branch: "main",
+        is_worktree: true,
+        dirty: true,
+        ahead: 2,
+        has_remote: true,
+        has_gh: true,
+        scope: .Some(types.GitScope { files: 3, added: 184, deleted: 41 }),
+        suggested_message: "feat(app): native desktop shell",
+        pr_url: "",
+    })
+    s.git_message = "feat(app): native desktop shell"
+    s.git_base = "main"
+    s.git_title = "Native desktop shell"
+    s.git_body = "Adds the Blood 0.0.22 native pkg/ui surface."
+
+    match name {
+        "question" => {
+            s.pending_questions = [pending.clone()]
+            reset_question_drafts(mut s, pending.clone())
+            s.question_answers[0] = QuestionAnswerDraft { selected: ["Grouped by project"], other: "" }
+            s.threads[0].pending_question = .Some(pending.clone())
+        }
+        "diff" => {
+            s.drawer_open = true
+            s.drawer_kind = .Diff
+            s.git_action = .Some(types.GitActionResult { ok: true, action: "suggest_commit", message: "feat(app): native desktop shell" })
+        }
+        "subagents" => {
+            s.drawer_open = true
+            s.drawer_kind = .Subagents
+            s.selected_subagent = "th_child"
+            s.subagent_detail = .Some(types.ThreadDetail {
+                thread: child_for_list.clone(),
+                messages: [
+                    pv_message("cm1", "th_child", 1, types.MessageRole.User, "Inspect the sidebar styles and report issues.", .Some(types.ProviderKind.Opencode), "opencode-go/deepseek-v4.1-flash", now - 55_000),
+                    pv_message("cm2", "th_child", 2, types.MessageRole.Assistant, "Reading view_sidebar.blood and state.blood. No blocking issues found yet.", .Some(types.ProviderKind.Opencode), "opencode-go/deepseek-v4.1-flash", now - 42_000),
+                ],
+                has_more: false,
+                children: [],
+                active_turn: .None,
+                checkpoint: .None,
+                pending_question: .None,
+                queue: [],
+                queue_paused: false,
+                usage: .None,
+                worktree_missing: false,
+            })
+            s.live_turns.push(LiveTurn {
+                thread_id: "th_child",
+                turn_id: "cturn",
+                text: "Checking view_sidebar.blood…",
+                thought: "",
+                tools: [],
+                subagents: [],
+                provider: .Some(types.ProviderKind.Opencode),
+                model: "opencode-go/deepseek-v4.1-flash",
+                started_at: now - 30_000,
+                seq: 4,
+                running: true,
+                mirrored: false,
+                status: "",
+                error: "",
+                usage: .None,
+            })
+        }
+        "usage" => {
+            s.drawer_open = true
+            s.drawer_kind = .Usage
+        }
+        "mobile" => {
+            s.modal = .MobilePairing
+            s.mobile = types.MobileStatus {
+                enabled: true,
+                mode: types.MobileMode.Tailscale,
+                url: "https://ramen.tail1234.ts.net",
+                error: "",
+                tailscale: types.TailscaleInfo {
+                    installed: true,
+                    running: true,
+                    dns_name: "ramen.tail1234.ts.net",
+                    owner_login: "dev@example.com",
+                    error: "",
+                },
+                lan: types.LanInfo { available: true, ip: "192.168.1.24" },
+                pairing: .Some(types.PairInfo {
+                    code: "ABCD-EFGH",
+                    pair_url: "https://ramen.tail1234.ts.net/#pair=ABCD-EFGH",
+                    qr_svg: "",
+                    expires_at: now + 300_000,
+                }),
+            }
+            s.mobile_loaded = true
+        }
+        "lightbox" => {
+            s.modal = .Lightbox
+            s.lightbox = .Some(LightboxItem { url: "preview://sidebar.png", name: "sidebar.png" })
+        }
+        _ => ()
+    }
+    s
+}
+
+priv fn pv_trunc(text: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count >= max_chars {
+            out.push("…")
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        count += 1
+    }
+    out
+}
+
+priv fn pv_first_line(text: str, max_chars: u64) -> str {
+    let lines = text.split("\n")
+    let first = ""
+    if lines.len() > 0 {
+        first = lines[0].clone()
+    }
+    pv_trunc(first, max_chars)
+}
+
+priv fn pv_push(mut out: str, line: str) {
+    out.push(line.clone())
+    out.push("\n")
+}
+
+pub fn preview_sheet_for(name: str) -> str {
+    let s = preview_state(name.clone())
+    let out = ""
+    pv_push(mut out, "=== ramen native preview: ${name} ===")
+    // Sidebar
+    pv_push(mut out, "sidebar:")
+    let sidebar_state = State {}
+    sidebar_state.threads = s.threads.clone()
+    sidebar_state.search_query = s.search_query.clone()
+    sidebar_state.show_resolved = false
+    let groups = sidebar_groups(sidebar_state)
+    for group in groups {
+        pv_push(mut out, "  [${group.name}] ${group.path}")
+        for th in group.threads {
+            let id = th.thread.id.clone()
+            let selected = if id == s.selected_thread_id { "*" } else { " " }
+            let mark = "·"
+            if thread_is_running(s, id.clone()) { mark = ">" }
+            if thread_has_question(s, id.clone()) { mark = "?" }
+            if thread_failed(s, id.clone()) { mark = "!" }
+            if th.thread.resolved { mark = "x" }
+            let branch = opt_str(th.thread.worktree_branch.clone())
+            let btext = if branch.is_empty() { "" } else { "  [${branch}]" }
+            pv_push(mut out, "   ${selected}${mark} ${th.thread.title}${btext}  ~${format_relative(s.now_ms, th.thread.updated_at)}")
+        }
+    }
+    pv_push(mut out, "  resolved_count=${resolved_count(s)} search=\"${s.search_query}\"")
+    pv_push(mut out, "  footer: quota=\"${quota_summary(s)}\" rss=${format_bytes(s.rss_bytes)}")
+    // Topbar
+    let repo = match selected_thread(s) {
+        .Some(t) => {
+            let r = opt_str(t.worktree_repo.clone())
+            if !r.trim().is_empty() { project_name(r) } else { project_name(t.cwd.clone()) }
+        }
+        .None => "ramen",
+    }
+    let title = match selected_thread(s) {
+        .Some(t) => t.title.clone(),
+        .None => "New thread",
+    }
+    pv_push(mut out, "topbar: ${repo} / main / ${title}")
+    // Timeline
+    pv_push(mut out, "timeline: messages=${s.messages.len()} has_more=${s.has_more}")
+    for m in s.messages {
+        let role = match m.role {
+            .User => "user",
+            .Assistant => "assistant",
+            .ToolSummary => "tool",
+            .System => "system",
+        }
+        let line = "  [${role}] ${pv_first_line(m.content.clone(), 84)}"
+        if m.attachments.len() > 0 {
+            line = "${line}  (attachments: ${m.attachments.len()})"
+        }
+        pv_push(mut out, line)
+    }
+    match s.checkpoint.clone() {
+        .Some(cp) => {
+            let label = if cp.undo { "undo-revert" } else { "revert" }
+            pv_push(mut out, "  checkpoint: ${label} files=${cp.count} hidden=${s.checkpoint_dismissed}")
+        }
+        .None => ()
+    }
+    match current_live_turn(s) {
+        .Some(live) => {
+            let elapsed = s.now_ms - live.started_at
+            pv_push(mut out, "  live: running=${live.running} elapsed=${format_duration(elapsed)} tools=${live.tools.len()} subagents=${live.subagents.len()} model=${live.model}")
+            if !live.thought.is_empty() {
+                pv_push(mut out, "    thought: ${pv_first_line(live.thought.clone(), 72)}")
+            }
+            if !live.text.is_empty() {
+                pv_push(mut out, "    text: ${pv_first_line(live.text.clone(), 72)}")
+            }
+        }
+        .None => ()
+    }
+    // Composer
+    let q = queue_for(s, s.selected_thread_id.clone())
+    pv_push(mut out, "composer: model=${provider_label(s.selected_provider)}/${selected_model_label(s)} effort=${selected_effort_label(s)} lines=${composer_lines(s.composer_text.clone()).len()} attachments=${s.attachments.len()} running=${active_running(s)}")
+    pv_push(mut out, "  queue: items=${q.items.len()} paused=${q.paused} collapsed=${s.queue_collapsed}")
+    match s.handoff.clone() {
+        .Some(h) => {
+            let summary = cp_handoff_line(h.clone())
+            if !summary.is_empty() {
+                pv_push(mut out, "  handoff: ${summary} expanded=${s.handoff_expanded}")
+            }
+        }
+        .None => ()
+    }
+    // Overlays
+    let drawer = if s.drawer_open {
+        match s.drawer_kind {
+            .Diff => "Diff",
+            .Subagents => "Subagents",
+            .Usage => "Usage",
+        }
+    } else {
+        "none"
+    }
+    let modal = match s.modal {
+        .NoModal => "none",
+        .Lightbox => "Lightbox",
+        .MobilePairing => "MobilePairing",
+    }
+    let question = match current_question(s) {
+        .Some(q) => "question=${q.questions.len()} current=${s.question_index}",
+        .None => "question=none",
+    }
+    pv_push(mut out, "overlays: drawer=${drawer} modal=${modal} ${question}")
+    if s.diff_files.len() > 0 {
+        let rows = diff_rows(s.diff_files[0].patch.clone())
+        let summary_text = "none"
+        match s.diff_summary {
+            .Some(sum) => summary_text = "+${sum.added}/-${sum.deleted}",
+            .None => ()
+        }
+        pv_push(mut out, "  diff: files=${s.diff_files.len()} rows=${rows.len()} summary=${summary_text}")
+    }
+    if s.mobile.pairing is .Some(pair) {
+        let g = qr_grid_for_pairing(s.mobile.clone())
+        pv_push(mut out, "  mobile: code=${pair.code} qr=${g.size}x${g.size} tailscale=${s.mobile.tailscale.running}")
+    }
+    pv_push(mut out, "  toast=\"${s.toast}\"")
+    out
+}
+
+pub fn preview_sheet_text() -> str {
+    let out = ""
+    let names = preview_scenarios()
+    for i in 0..names.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(preview_sheet_for(names[i].clone()))
+    }
+    out
+}
+
+/// Render deterministic PNG frames for every preview scenario. `capture_prefix`
+/// is prepended to each scenario name; an empty prefix uses build/ramen-preview.
+pub fn preview(capture_prefix: str) -> u8 needs { ui.WindowHost } {
+    let prefix = if capture_prefix.trim().is_empty() {
+        "build/ramen-preview"
+    } else {
+        capture_prefix.trim().clone()
+    }
+    let sh = ui.Window.open(
+        1200.0,
+        800.0,
+        "ramen preview",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if !sh.is_open() {
+        return 2
+    }
+    defer sh.close()
+    let names = preview_scenarios()
+    for i in 0..names.len() {
+        let s = preview_state(names[i].clone())
+        let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+        scene.prefer(.Instant)
+        let kind = scene.step_host_with(s, mut sh, app_draw)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        let path = "${prefix}-${names[i]}.png"
+        if !sh.screenshot(path) {
+            return 3
+        }
+    }
+    0
+}
+
+/// Headless smoke check: render the main frame once and validate the pure sheet.
+pub fn smoke() -> u8 needs { ui.WindowHost } {
+    let sheet = preview_sheet_text()
+    if sheet.len() < 200 {
+        return 4
+    }
+    let sh = ui.Window.open(
+        1200.0,
+        800.0,
+        "ramen smoke",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x },
+    )
+    if !sh.is_open() {
+        return 2
+    }
+    defer sh.close()
+    let s = preview_state("main")
+    let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+    scene.prefer(.Instant)
+    let kind = scene.step_host_with(s, mut sh, app_draw)
+    if kind is .Idle {
+        return 5
+    }
+    let _ = sh.present_offscreen(mut scene, kind, false)
+    0
+}

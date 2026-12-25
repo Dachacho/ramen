@@ -1,0 +1,1167 @@
+namespace app
+
+// ---------------------------------------------------------------------------
+// Engine boundary: EngineEvent -> State reducer + EngineCommand dispatch loop.
+// Only this file and app.blood know about the engine package.
+// ---------------------------------------------------------------------------
+
+/// Services required by engine command dispatch and the live app loop.
+pub bundle EngineServices = {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+    http.Tls,
+    http.HostLookup,
+    sql.Db,
+}
+
+/// Full live desktop service set (engine + native window host).
+pub bundle AppServices = {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+    http.Tls,
+    http.HostLookup,
+    sql.Db,
+    ui.WindowHost,
+}
+
+pub fn app_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+pub fn boot(mut s: State) {
+    update(mut s, Msg.Bootstrap)
+}
+
+// ---------------------------------------------------------------------------
+// Live turn helpers
+// ---------------------------------------------------------------------------
+
+priv fn ct_utf16_units(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() {
+        if c > 0xFFFFu32 {
+            units += 2u64
+        } else {
+            units += 1u64
+        }
+    }
+    units
+}
+
+priv fn ct_truncate_units(text: str, limit: u64) -> str {
+    let out = ""
+    let units: u64 = 0
+    for c in text.chars() {
+        let add: u64 = if c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units + add > limit {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        units += add
+    }
+    out
+}
+
+priv fn ct_drop_units(text: str, skip: u64) -> str {
+    let out = ""
+    let units: u64 = 0
+    for c in text.chars() {
+        let add: u64 = if c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units >= skip {
+            out.push(std.text.from_scalar(c))
+        }
+        units += add
+    }
+    out
+}
+
+/// Offset-aware append matching provider text_delta semantics.
+pub fn apply_text_delta(current: str, chunk: str, offset: i64) -> str {
+    if chunk.is_empty() {
+        return current.clone()
+    }
+    if offset < 0 {
+        return ct_append(current, chunk)
+    }
+    let off = offset.to_u64()
+    let units = ct_utf16_units(current.clone())
+    if off >= units {
+        return ct_append(current, chunk)
+    }
+    let skip = units - off
+    let tail = ct_drop_units(chunk, skip)
+    ct_append(current, tail)
+}
+
+priv fn ct_append(base: str, extra: str) -> str {
+    let out = base.clone()
+    out.push(extra.clone())
+    out
+}
+
+pub fn ct_ensure_live_turn(mut s: State, thread_id: str) -> LiveTurn {
+    for i in 0..s.live_turns.len() {
+        if s.live_turns[i].thread_id == thread_id {
+            return s.live_turns[i].clone()
+        }
+    }
+    let provider: Option<types.ProviderKind> = match s.thread {
+        .Some(t) => Option.Some(t.active_provider),
+        .None => Option.Some(s.selected_provider),
+    }
+    let turn = LiveTurn {
+        thread_id: thread_id.clone(),
+        provider,
+        model: s.selected_model.clone(),
+        started_at: s.now_ms,
+        running: true,
+    }
+    s.live_turns.push(turn.clone())
+    turn
+}
+
+pub fn ct_upsert_live_turn(mut s: State, turn: LiveTurn) {
+    for i in 0..s.live_turns.len() {
+        if s.live_turns[i].thread_id == turn.thread_id {
+            s.live_turns[i] = turn.clone()
+            return
+        }
+    }
+    s.live_turns.push(turn.clone())
+}
+
+pub fn ct_remove_live_turn(mut s: State, thread_id: str) {
+    let kept: Vec<LiveTurn> = []
+    for t in s.live_turns {
+        if t.thread_id != thread_id {
+            kept.push(t.clone())
+        }
+    }
+    s.live_turns = kept
+}
+
+priv fn ct_tool_upsert(mut tools: Vec<types.ActiveTool>, next: types.ActiveTool) {
+    if next.id.is_empty() && next.name.is_empty() {
+        return
+    }
+    for i in 0..tools.len() {
+        let matches = if !next.id.is_empty() {
+            tools[i].id == next.id
+        } else {
+            tools[i].name == next.name && tools[i].status == "running"
+        }
+        if matches {
+            if !next.id.is_empty() {
+                tools[i].id = next.id.clone()
+            }
+            if !next.name.is_empty() {
+                tools[i].name = next.name.clone()
+            }
+            if !next.status.is_empty() {
+                tools[i].status = next.status.clone()
+            }
+            if !next.summary.is_empty() {
+                tools[i].summary = next.summary.clone()
+            }
+            if !next.output.is_empty() {
+                tools[i].output = next.output.clone()
+            }
+            return
+        }
+    }
+    if next.id.is_empty() && next.status != "running" {
+        return
+    }
+    tools.push(next.clone())
+    if tools.len() > 50u64 {
+        let skip = tools.len() - 50u64
+        let kept: Vec<types.ActiveTool> = []
+        for i in skip..tools.len() {
+            kept.push(tools[i].clone())
+        }
+        tools = kept
+    }
+}
+
+priv fn ct_subagent_upsert(mut subs: Vec<types.ActiveSubagent>, next: types.ActiveSubagent) {
+    if next.task_id.is_empty() && next.child_thread_id.is_empty() {
+        return
+    }
+    for i in 0..subs.len() {
+        let matches = (!next.task_id.is_empty() && subs[i].task_id == next.task_id)
+            || (!next.child_thread_id.is_empty() && subs[i].child_thread_id == next.child_thread_id)
+        if matches {
+            if !next.child_thread_id.is_empty() {
+                subs[i].child_thread_id = next.child_thread_id.clone()
+            }
+            if !next.title.is_empty() {
+                subs[i].title = next.title.clone()
+            }
+            if !next.status.is_empty() {
+                subs[i].status = next.status.clone()
+            }
+            if !next.summary.is_empty() {
+                subs[i].summary = next.summary.clone()
+            }
+            if subs[i].started_at == 0 {
+                subs[i].started_at = next.started_at
+            }
+            if subs[i].finished_at == 0 {
+                subs[i].finished_at = next.finished_at
+            }
+            if next.native {
+                subs[i].native = true
+            }
+            let merged = subs[i].tools.clone()
+            for tool in next.tools {
+                ct_tool_upsert(mut merged, tool.clone())
+            }
+            subs[i].tools = merged
+            return
+        }
+    }
+    let created = next.clone()
+    for tool in next.tools {
+        ct_tool_upsert(mut created.tools, tool.clone())
+    }
+    subs.push(created)
+}
+
+priv fn ct_live_from_snapshot(tid: str, snap: types.ActiveTurnSnapshot, now_ms: i64) -> LiveTurn {
+    let tools: Vec<types.ActiveTool> = []
+    for t in snap.tools {
+        tools.push(t.clone())
+    }
+    let subs: Vec<types.ActiveSubagent> = []
+    for sb in snap.subagents {
+        subs.push(sb.clone())
+    }
+    let provider = snap.provider
+
+    LiveTurn {
+        thread_id: tid.clone(),
+        turn_id: snap.turn_id.clone(),
+        text: snap.text.clone(),
+        thought: snap.thought.clone(),
+        tools,
+        subagents: subs,
+        provider,
+        model: snap.model.clone(),
+        started_at: if snap.started_at > 0 { snap.started_at } else { now_ms },
+        seq: snap.seq,
+        running: true,
+        mirrored: snap.mirrored,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event reducer
+// ---------------------------------------------------------------------------
+
+pub fn apply_engine_event(mut s: State, move event: types.EngineEvent) {
+    match move event {
+        .ThreadList { threads } => {
+            s.threads = threads
+            let exists = false
+            for th in s.threads {
+                if th.thread.id == s.selected_thread_id {
+                    exists = true
+                    break
+                }
+            }
+            if !exists && !s.selected_thread_id.is_empty() {
+                s.selected_thread_id = ""
+                s.thread = .None
+                s.detail_loaded = false
+                s.messages = []
+                s.children = []
+                s.checkpoint = .None
+                s.pending_questions = []
+                s.question_answers = []
+                s.subagent_detail = .None
+                s.selected_subagent = ""
+            }
+            if !exists && !s.drafting && s.pending_send is .None && s.threads.len() > 0 {
+                let first = ""
+                for th in s.threads {
+                    if th.thread.parent_thread_id is .None && !th.thread.resolved {
+                        first = th.thread.id.clone()
+                        break
+                    }
+                }
+                if first.is_empty() {
+                    for th in s.threads {
+                        if th.thread.parent_thread_id is .None {
+                            first = th.thread.id.clone()
+                            break
+                        }
+                    }
+                }
+                if !first.is_empty() {
+                    select_thread_impl(mut s, first)
+                }
+            }
+        }
+        .Thread { detail } => {
+            let tid = detail.thread.id.clone()
+            if tid == s.selected_thread_id || (s.selected_thread_id.is_empty() && detail.thread.parent_thread_id is .None && !s.drafting) {
+                if s.selected_thread_id.is_empty() {
+                    s.selected_thread_id = tid.clone()
+                }
+                ct_apply_thread_detail(mut s, detail)
+            } else if tid == s.selected_subagent || ct_is_child_of_open(s, tid.clone()) {
+                s.subagent_detail = .Some(detail)
+            }
+        }
+        .MessagePage { thread_id, messages, has_more } => {
+            if thread_id == s.selected_thread_id {
+                let merged: Vec<types.Message> = []
+                for m in messages {
+                    merged.push(m.clone())
+                }
+                for m in s.messages {
+                    merged.push(m.clone())
+                }
+                s.messages = merged
+                s.has_more = has_more
+                s.loading_earlier = false
+            } else {
+                match s.subagent_detail {
+                    .Some(cd) => {
+                        if cd.thread.id == thread_id {
+                            let copy = cd.clone()
+                            let merged: Vec<types.Message> = []
+                            for m in messages {
+                                merged.push(m.clone())
+                            }
+                            for m in cd.messages {
+                                merged.push(m.clone())
+                            }
+                            copy.messages = merged
+                            copy.has_more = has_more
+                            s.subagent_detail = .Some(copy)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .ThreadChanged { thread } => {
+            let tid = thread.id.clone()
+            let existed = ct_thread_in_list(s, tid.clone())
+            ct_update_thread_summary(mut s, thread.clone())
+            if tid == s.selected_thread_id {
+                s.thread = .Some(thread.clone())
+                if thread.parent_thread_id is .None {
+                    s.selected_provider = thread.active_provider
+                    s.selected_model = thread.active_model.clone()
+                }
+            }
+            match s.subagent_detail {
+                .Some(cd) => {
+                    if cd.thread.id == tid {
+                        let copy = cd.clone()
+                        copy.thread = thread.clone()
+                        s.subagent_detail = .Some(copy)
+                    }
+                }
+                .None => ()
+            }
+            let is_new_top = !existed && thread.parent_thread_id is .None
+            if is_new_top && s.pending_send is .Some {
+                let pending_opt = s.pending_send.clone()
+                s.pending_send = .None
+                match pending_opt {
+                    .Some(pending) => {
+                        ct_begin_created_thread(mut s, thread.clone(), pending)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .ThreadDeleted { thread_id } => {
+            let tid = thread_id.clone()
+            let kept: Vec<types.ThreadSummary> = []
+            for th in s.threads {
+                if th.thread.id != tid {
+                    kept.push(th.clone())
+                }
+            }
+            s.threads = kept
+            let kept_children: Vec<types.Thread> = []
+            for child in s.children {
+                if child.id != tid {
+                    kept_children.push(child.clone())
+                }
+            }
+            s.children = kept_children
+            ct_remove_live_turn(mut s, tid.clone())
+            ct_remove_queue(mut s, tid.clone())
+            ct_remove_pending_question(mut s, tid.clone(), "")
+            if s.selected_subagent == tid {
+                s.selected_subagent = ""
+                s.subagent_detail = .None
+            }
+            if s.selected_thread_id == tid {
+                s.selected_thread_id = ""
+                s.thread = .None
+                s.detail_loaded = false
+                s.messages = []
+                s.has_more = false
+                s.children = []
+                s.checkpoint = .None
+                s.pending_questions = []
+                s.question_answers = []
+                s.subagent_detail = .None
+                s.selected_subagent = ""
+                s.usage_info = .None
+                s.queue_edit_id = ""
+                s.queue_edit_text = ""
+                s.editing = .None
+                s.composer_text = ""
+                s.attachments = []
+                s.handoff = .None
+                let next_id = ""
+                for th in s.threads {
+                    if th.thread.parent_thread_id is .None && !th.thread.resolved {
+                        next_id = th.thread.id.clone()
+                        break
+                    }
+                }
+                if next_id.is_empty() {
+                    start_new_draft(mut s)
+                } else {
+                    select_thread_impl(mut s, next_id)
+                }
+            }
+        }
+        .Stream { event } => {
+            ct_apply_stream(mut s, event)
+        }
+        .Queue { thread_id, state } => {
+            set_queue_state(mut s, thread_id, state)
+        }
+        .Checkpoint { thread_id, checkpoint } => {
+            if thread_id == s.selected_thread_id {
+                s.checkpoint = checkpoint
+                s.checkpoint_dismissed = false
+            }
+        }
+        .DiffSummary { thread_id, summary } => {
+            if thread_id == s.selected_thread_id {
+                s.diff_summary = .Some(summary)
+            }
+        }
+        .DiffFiles { thread_id, response } => {
+            if thread_id == s.selected_thread_id {
+                s.diff_files = response.files
+                s.diff_truncated = response.truncated
+                s.diff_loaded = true
+                let files: Vec<str> = []
+                for f in s.diff_files {
+                    files.push(f.path.clone())
+                }
+                if files.len() > 0 {
+                    s.mention_files = files
+                }
+            }
+        }
+        .Git { thread_id, status } => {
+            if thread_id == s.selected_thread_id {
+                if s.git_base.trim().is_empty() && !status.base_branch.trim().is_empty() {
+                    s.git_base = status.base_branch.clone()
+                }
+                if s.git_message.trim().is_empty() && !status.suggested_message.trim().is_empty() {
+                    s.git_message = status.suggested_message.clone()
+                }
+                s.git_status = .Some(status)
+            }
+        }
+        .GitAction { thread_id, result } => {
+            if thread_id == s.selected_thread_id {
+                let action = result.action.clone()
+                if action == "suggest_commit" && !result.message.trim().is_empty() {
+                    s.git_message = result.message.clone()
+                } else if action == "suggest_pr" {
+                    if !result.title.trim().is_empty() {
+                        s.git_title = result.title.clone()
+                    }
+                    if !result.body.trim().is_empty() {
+                        s.git_body = result.body.clone()
+                    }
+                }
+                let suggested = action.starts_with("suggest");
+                s.git_action = .Some(result.clone())
+                if !suggested {
+                    let tid = s.selected_thread_id.clone()
+                    s.outbox.push(types.EngineCommand.GetDiffSummary { thread_id: tid.clone() })
+                    s.outbox.push(types.EngineCommand.GetDiffFiles { thread_id: tid.clone() })
+                    s.outbox.push(types.EngineCommand.QueryGitStatus { thread_id: tid })
+                }
+            }
+        }
+        .Models { models, fallback, fallback_providers } => {
+            s.models = models
+            s.models_loaded = true
+            s.models_fallback = fallback
+            s.fallback_providers = fallback_providers
+            if s.selected_model.is_empty() {
+                let rows = model_rows(s)
+                if rows.len() > 0 {
+                    let row = rows[0].clone()
+                    s.selected_provider = row.provider
+                    s.selected_model = selected_variant_model_id(row.clone(), row.default_effort.clone())
+                }
+            }
+        }
+        .Prefs { prefs } => {
+            s.prefs = prefs.clone()
+            s.pinned_models = prefs.pinned_models.clone()
+        }
+        .Handoff { thread_id, preview } => {
+            if thread_id == s.selected_thread_id {
+                s.handoff = .Some(preview)
+            }
+        }
+        .Usage { providers } => {
+            s.usage = providers
+        }
+        .Commands { thread_id, commands } => {
+            if thread_id == s.selected_thread_id {
+                s.commands = commands
+                if s.drafting {
+                    s.commands_cwd = s.draft_cwd.trim().clone()
+                } else {
+                    match s.thread {
+                        .Some(t) => s.commands_cwd = t.cwd.trim().clone(),
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .Projects { projects } => {
+            s.projects = projects
+        }
+        .Mobile { status } => {
+            s.mobile = status
+            s.mobile_loaded = true
+        }
+        .Error { context, message } => {
+            s.error = context.clone()
+            s.toast = "${context}: ${message}"
+            s.toast_until_ms = s.now_ms + TOAST_MS
+            if context == "create_thread" {
+                ct_restore_pending_send(mut s)
+            }
+        }
+        .ShutdownComplete => {
+            s.quit_requested = true
+        }
+    }
+}
+
+priv fn ct_thread_in_list(s: State, id: str) -> bool {
+    for th in s.threads {
+        if th.thread.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ct_is_child_of_open(s: State, id: str) -> bool {
+    if s.selected_subagent == id {
+        return true
+    }
+    for child in s.children {
+        if child.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ct_update_thread_summary(mut s: State, thread: types.Thread) {
+    if thread.parent_thread_id is .Some(_) {
+        for i in 0..s.children.len() {
+            if s.children[i].id == thread.id {
+                s.children[i] = thread.clone()
+                return
+            }
+        }
+        return
+    }
+    for i in 0..s.threads.len() {
+        if s.threads[i].thread.id == thread.id {
+            s.threads[i].thread = thread.clone()
+            return
+        }
+    }
+    s.threads.push(types.ThreadSummary { thread: thread.clone(), pending_question: .None })
+}
+
+priv fn ct_remove_queue(mut s: State, thread_id: str) {
+    let kept: Vec<ThreadQueue> = []
+    for q in s.queues {
+        if q.thread_id != thread_id {
+            kept.push(q.clone())
+        }
+    }
+    s.queues = kept
+}
+
+priv fn ct_remove_pending_question(mut s: State, thread_id: str, question_id: str) {
+    let kept: Vec<types.PendingQuestion> = []
+    for q in s.pending_questions {
+        let drop_thread = q.thread_id == thread_id && question_id.is_empty()
+        let drop_id = !question_id.is_empty() && q.id == question_id
+        if !drop_thread && !drop_id {
+            kept.push(q.clone())
+        }
+    }
+    s.pending_questions = kept
+    for i in 0..s.threads.len() {
+        if s.threads[i].thread.id == thread_id {
+            let clear = question_id.is_empty()
+            match s.threads[i].pending_question {
+                .Some(q) => {
+                    if !question_id.is_empty() && q.id == question_id {
+                        clear = true
+                    }
+                }
+                .None => ()
+            }
+            if clear {
+                s.threads[i].pending_question = .None
+            }
+            break
+        }
+    }
+}
+
+priv fn ct_restore_pending_send(mut s: State) {
+    let pending_opt = s.pending_send.clone()
+    s.pending_send = .None
+    match pending_opt {
+        .Some(pending) => {
+            s.composer_text = pending.content.clone()
+            let restored: Vec<PendingAttachment> = []
+            for input in pending.attachments {
+                s.attachment_seq += 1
+                restored.push(PendingAttachment {
+                    id: "att-${s.attachment_seq}",
+                    name: input.name.clone(),
+                    mime_type: input.mime_type.clone(),
+                    data: input.data.clone(),
+                    size_bytes: 0,
+                })
+            }
+            s.attachments = restored
+            s.drafting = true
+            s.draft_cwd = pending.cwd.clone()
+        }
+        .None => ()
+    }
+}
+
+priv fn ct_begin_created_thread(mut s: State, thread: types.Thread, pending: PendingSend) {
+    let tid = thread.id.clone()
+    s.drafting = false
+    s.selected_thread_id = tid.clone()
+    s.thread = .Some(thread.clone())
+    s.selected_provider = pending.provider
+    s.selected_model = pending.model.clone()
+    s.detail_loaded = false
+    s.messages = []
+    s.has_more = false
+    s.loading_earlier = false
+    s.children = []
+    s.checkpoint = .None
+    s.checkpoint_dismissed = false
+    s.question_answers = []
+    s.question_index = 0
+    s.usage_info = .None
+    s.subagent_detail = .None
+    s.selected_subagent = ""
+    s.composer_text = ""
+    s.attachments = []
+    s.editing = .None
+    s.model_picker_open = false
+    s.handoff = .None
+    s.queue_edit_id = ""
+    s.queue_edit_text = ""
+    let live = LiveTurn {
+        thread_id: tid.clone(),
+        turn_id: "",
+        text: "",
+        thought: "",
+        tools: [],
+        subagents: [],
+        provider: .Some(pending.provider),
+        model: pending.model.clone(),
+        started_at: s.now_ms,
+        seq: 0,
+        running: true,
+        mirrored: false,
+        status: "",
+        error: "",
+        usage: .None,
+    }
+    ct_upsert_live_turn(mut s, live)
+    s.outbox.push(types.EngineCommand.Subscribe { thread_id: tid.clone() })
+    s.outbox.push(types.EngineCommand.GetThread { thread_id: tid.clone() })
+    s.outbox.push(types.EngineCommand.GetCommands {
+        thread_id: tid.clone(),
+        cwd: thread.cwd.clone(),
+        provider: .Some(pending.provider),
+    })
+    s.outbox.push(types.EngineCommand.SendMessage {
+        thread_id: tid,
+        content: pending.content.clone(),
+        provider: .Some(pending.provider),
+        model: .Some(pending.model.clone()),
+        mentions: pending.mentions.clone(),
+        attachments: pending.attachments.clone(),
+        redirect_turn_id: "",
+    })
+}
+
+priv fn ct_apply_thread_detail(mut s: State, move detail: types.ThreadDetail) {
+    let tid = detail.thread.id.clone()
+    let active_snapshot = detail.active_turn
+    let question = detail.pending_question
+    let queue_items = detail.queue
+    let queue_paused = detail.queue_paused
+    let checkpoint = detail.checkpoint
+    let usage = detail.usage
+    let children = detail.children
+    let messages = detail.messages
+    let thread = detail.thread
+    let has_more = detail.has_more
+    let worktree_missing = detail.worktree_missing
+
+    s.detail_loaded = true
+    s.selected_provider = thread.active_provider
+    s.selected_model = thread.active_model.clone()
+    s.thread = .Some(thread)
+    s.messages = messages
+    s.has_more = has_more
+    s.children = children
+    s.worktree_missing = worktree_missing
+    s.checkpoint = checkpoint
+    s.checkpoint_dismissed = false
+    s.usage_info = usage
+    s.loading_earlier = false
+
+    ct_remove_pending_question(mut s, tid.clone(), "")
+    match question {
+        .Some(q) => {
+            let qq = q.clone()
+            if qq.thread_id.is_empty() {
+                qq.thread_id = tid.clone()
+            }
+            s.pending_questions.push(qq.clone())
+            if tid == s.selected_thread_id {
+                reset_question_drafts(mut s, qq)
+            }
+        }
+        .None => {
+            if tid == s.selected_thread_id {
+                s.question_answers = []
+                s.question_index = 0
+            }
+        }
+    }
+
+    let qs = types.QueueState { items: queue_items, paused: queue_paused }
+    set_queue_state(mut s, tid.clone(), qs)
+
+    match active_snapshot {
+        .Some(snap) => {
+            let live = ct_live_from_snapshot(tid.clone(), snap.clone(), s.now_ms)
+            if live.provider is .None {
+                if s.thread  is .Some(t) {
+                    live.provider = .Some(t.active_provider)
+                    if live.model.is_empty() {
+                        live.model = t.active_model.clone()
+                    }
+                }
+            }
+            // Merge with any local streaming cache when it describes the same turn.
+            if live_turn_for(s, tid.clone())  is .Some(existing) {
+                if !existing.turn_id.is_empty() && existing.turn_id == live.turn_id {
+                    if ct_utf16_units(existing.text.clone()) >= ct_utf16_units(live.text.clone()) {
+                        live.text = existing.text.clone()
+                    }
+                    if existing.thought.len() > live.thought.len() {
+                        live.thought = existing.thought.clone()
+                    }
+                    live.started_at = existing.started_at
+                    live.seq = if existing.seq > live.seq { existing.seq } else { live.seq }
+                    live.mirrored = existing.mirrored || live.mirrored
+                    for tool in existing.tools {
+                        ct_tool_upsert(mut live.tools, tool.clone())
+                    }
+                    for sub in existing.subagents {
+                        ct_subagent_upsert(mut live.subagents, sub.clone())
+                    }
+                }
+            }
+            ct_upsert_live_turn(mut s, live)
+        }
+        .None => {
+            ct_remove_live_turn(mut s, tid)
+        }
+    }
+}
+
+priv fn ct_apply_stream(mut s: State, move ev: types.StreamEvent) {
+    let tid = ev.thread_id.clone()
+    if tid.is_empty() {
+        return
+    }
+    let etype = ev.r#type
+    match etype {
+        .UserMessage => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            if live.turn_id.is_empty() && !ev.turn_id.is_empty() {
+                live.turn_id = ev.turn_id.clone()
+            }
+            live.running = true
+            if live.started_at == 0 {
+                live.started_at = s.now_ms
+            }
+            if ev.provider is .Some(_) {
+                live.provider = ev.provider
+            }
+            if !ev.model.is_empty() {
+                live.model = ev.model.clone()
+            }
+            ct_upsert_live_turn(mut s, live)
+            if tid == s.selected_thread_id {
+                let mid = ev.tool_id.clone()
+                let present = false
+                if !mid.is_empty() {
+                    for m in s.messages {
+                        if m.id == mid {
+                            present = true
+                            break
+                        }
+                    }
+                }
+                if !present {
+                    let atts: Vec<types.Attachment> = []
+                    for meta in ev.attachments {
+                        atts.push(types.Attachment {
+                            id: meta.id.clone(),
+                            thread_id: tid.clone(),
+                            name: meta.name.clone(),
+                            mime_type: meta.mime_type.clone(),
+                            url: meta.url.clone(),
+                        })
+                    }
+                    s.messages.push(types.Message {
+                        id: mid,
+                        thread_id: tid.clone(),
+                        seq: 0,
+                        role: types.MessageRole.User,
+                        provider: ev.provider,
+                        model: ev.model.clone(),
+                        content: ev.text.clone(),
+                        attachments: atts,
+                        created_at: s.now_ms,
+                    })
+                }
+            }
+        }
+        .TextDelta => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            if !ev.turn_id.is_empty() {
+                if !live.turn_id.is_empty() && live.turn_id != ev.turn_id {
+                    live = ct_fresh_turn_for(s, tid.clone(), ev.turn_id.clone(), ev.provider, ev.model.clone())
+                } else if live.turn_id.is_empty() {
+                    live.turn_id = ev.turn_id.clone()
+                }
+            }
+            live.text = apply_text_delta(live.text, ev.text.clone(), ev.offset)
+            live.running = true
+            if live.turn_id.is_empty() && !ev.turn_id.is_empty() {
+                live.turn_id = ev.turn_id.clone()
+            }
+            if ev.provider is .Some(_) {
+                live.provider = ev.provider
+            }
+            if !ev.model.is_empty() {
+                live.model = ev.model.clone()
+            }
+            ct_upsert_live_turn(mut s, live)
+        }
+        .ThoughtDelta => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            if !ev.turn_id.is_empty() {
+                if !live.turn_id.is_empty() && live.turn_id != ev.turn_id {
+                    live = ct_fresh_turn_for(s, tid.clone(), ev.turn_id.clone(), ev.provider, ev.model.clone())
+                } else if live.turn_id.is_empty() {
+                    live.turn_id = ev.turn_id.clone()
+                }
+            }
+            live.thought = apply_text_delta(live.thought, ev.text.clone(), ev.offset)
+            live.running = true
+            ct_upsert_live_turn(mut s, live)
+        }
+        .ToolStart => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            let id = if ev.tool_id.is_empty() { ev.tool_name.clone() } else { ev.tool_id.clone() }
+            let next = types.ActiveTool {
+                id,
+                name: ev.tool_name.clone(),
+                status: "running",
+                summary: ev.summary.clone(),
+                output: "",
+            }
+            ct_tool_upsert(mut live.tools, next)
+            live.running = true
+            ct_upsert_live_turn(mut s, live)
+        }
+        .ToolEnd => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            let id = if ev.tool_id.is_empty() { ev.tool_name.clone() } else { ev.tool_id.clone() }
+            let status = if ev.status.is_empty() { "done" } else { ev.status.clone() }
+            let output = if !ev.summary.is_empty() {
+                ev.summary.clone()
+            } else if !ev.error.is_empty() {
+                ev.error.clone()
+            } else {
+                ev.text.clone()
+            }
+            let next = types.ActiveTool {
+                id,
+                name: ev.tool_name.clone(),
+                status,
+                summary: ev.summary.clone(),
+                output,
+            }
+            ct_tool_upsert(mut live.tools, next)
+            ct_upsert_live_turn(mut s, live)
+        }
+        .SubagentUpdate => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            let title = if ev.tool_name.is_empty() { "Subagent" } else { ev.tool_name.clone() }
+            let status = if ev.status.is_empty() { "running" } else { ev.status.clone() }
+            let summary = if !ev.summary.is_empty() { ev.summary.clone() } else { ev.text.clone() }
+            let tools: Vec<types.ActiveTool> = []
+            match ev.subagent_tool {
+                .Some(st) => tools.push(types.ActiveTool {
+                    id: st.id.clone(),
+                    name: st.name.clone(),
+                    status: st.status.clone(),
+                    summary: st.summary.clone(),
+                    output: "",
+                }),
+                .None => ()
+            }
+            let next = types.ActiveSubagent {
+                started_at: ev.started_at,
+                finished_at: ev.finished_at,
+                task_id: ev.tool_id.clone(),
+                child_thread_id: ev.child_thread_id.clone(),
+                title,
+                status,
+                summary,
+                native: ev.native,
+                tools,
+            }
+            ct_subagent_upsert(mut live.subagents, next)
+            ct_upsert_live_turn(mut s, live)
+        }
+        .ChildSession => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            let title = if ev.tool_name.is_empty() { "Subagent" } else { ev.tool_name.clone() }
+            let next = types.ActiveSubagent {
+                started_at: ev.started_at,
+                finished_at: ev.finished_at,
+                task_id: ev.tool_id.clone(),
+                child_thread_id: ev.child_thread_id.clone(),
+                title,
+                status: "running",
+                summary: ev.summary.clone(),
+                native: ev.native,
+                tools: [],
+            }
+            ct_subagent_upsert(mut live.subagents, next)
+            ct_upsert_live_turn(mut s, live)
+        }
+        .UsageUpdate => {
+            match ev.usage {
+                .Some(u) => {
+                    let live = ct_ensure_live_turn(mut s, tid.clone())
+                    live.usage = .Some(u.clone())
+                    ct_upsert_live_turn(mut s, live)
+                    if tid == s.selected_thread_id {
+                        s.usage_info = .Some(u)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Question => {
+            match ev.question {
+                .Some(qin) => {
+                    let q = qin.clone()
+                    if q.thread_id.is_empty() {
+                        q.thread_id = tid.clone()
+                    }
+                    ct_remove_pending_question(mut s, tid.clone(), "")
+                    s.pending_questions.push(q.clone())
+                    for i in 0..s.threads.len() {
+                        if s.threads[i].thread.id == tid {
+                            s.threads[i].pending_question = .Some(q.clone())
+                            break
+                        }
+                    }
+                    if tid == s.selected_thread_id {
+                        reset_question_drafts(mut s, q)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .QuestionResolved => {
+            ct_remove_pending_question(mut s, tid.clone(), ev.tool_id.clone())
+            if tid == s.selected_thread_id {
+                s.question_answers = []
+                s.question_index = 0
+            }
+        }
+        .QueueUpdated => {
+            match ev.queue {
+                .Some(q) => set_queue_state(mut s, tid.clone(), q),
+                .None => ()
+            }
+        }
+        .SnapshotRequired => {
+            ct_remove_live_turn(mut s, tid.clone())
+            if tid == s.selected_thread_id {
+                s.outbox.push(types.EngineCommand.GetThread { thread_id: tid.clone() })
+                match s.checkpoint {
+                    .Some(_) => s.outbox.push(types.EngineCommand.GetCheckpoint { thread_id: tid.clone() }),
+                    .None => ()
+                }
+            }
+        }
+        .Done => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            live.running = false
+            live.status = if ev.status.is_empty() { "done" } else { ev.status.clone() }
+            ct_upsert_live_turn(mut s, live)
+            if tid == s.selected_thread_id {
+                s.outbox.push(types.EngineCommand.GetThread { thread_id: tid.clone() })
+                s.outbox.push(types.EngineCommand.GetCheckpoint { thread_id: tid })
+            } else {
+                s.outbox.push(types.EngineCommand.ListThreads)
+            }
+        }
+        .Error => {
+            let live = ct_ensure_live_turn(mut s, tid.clone())
+            live.running = false
+            live.status = "error"
+            live.error = ev.error.clone()
+            ct_upsert_live_turn(mut s, live)
+            if tid == s.selected_thread_id {
+                s.toast = ev.error.clone()
+                s.toast_until_ms = s.now_ms + TOAST_MS
+                s.outbox.push(types.EngineCommand.GetThread { thread_id: tid.clone() })
+            } else {
+                s.outbox.push(types.EngineCommand.ListThreads)
+            }
+        }
+        .ThreadUpdated => {
+            if tid == s.selected_thread_id {
+                s.outbox.push(types.EngineCommand.GetThread { thread_id: tid })
+            } else {
+                s.outbox.push(types.EngineCommand.ListThreads)
+            }
+        }
+    }
+}
+
+priv fn ct_fresh_turn_for(s: State, tid: str, turn_id: str, provider: Option<types.ProviderKind>, model: str) -> LiveTurn {
+    LiveTurn {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        provider,
+        model: model.clone(),
+        started_at: s.now_ms,
+        running: true,
+
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Effect loop wiring
+// ---------------------------------------------------------------------------
+
+/// Drain queued EngineEvents into the pure state reducer.
+pub fn drain_engine_events(mut s: State, e: engine.Engine) {
+    let events = engine.Engine.drain_app_events(e)
+    for event in move events {
+        apply_engine_event(mut s, move event)
+    }
+}
+
+/// Flush State.outbox through the engine and absorb resulting events.
+pub fn pump_commands(mut s: State, e: engine.Engine) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+    http.Tls,
+    http.HostLookup,
+    sql.Db,
+} {
+    let rounds: u64 = 0
+    while rounds < 8u64 {
+        let pending: Vec<types.EngineCommand> = std.mem.replace(mut s.outbox, [])
+        if pending.len() == 0 {
+            break
+        }
+        for cmd in move pending {
+            engine.Engine.dispatch_command(e, cmd)
+        }
+        drain_engine_events(mut s, e)
+        rounds += 1
+    }
+}
+
+pub fn shutdown_engine(mut s: State, e: engine.Engine) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+    http.Tls,
+    http.HostLookup,
+    sql.Db,
+} {
+    s.outbox.push(types.EngineCommand.Shutdown)
+    pump_commands(mut s, e)
+}

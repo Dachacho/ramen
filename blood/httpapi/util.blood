@@ -1,0 +1,475 @@
+namespace httpapi
+
+pub const MAX_BODY_BYTES: u64 = 2_097_152
+pub const MAX_UPLOAD_BODY_BYTES: u64 = 18_874_368
+pub const SSE_MAX_CLIENTS_DEFAULT: u64 = 64
+pub const SSE_HEARTBEAT_MS: i64 = 15_000
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn error_response(status: u16, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: message.clone() })
+}
+
+priv fn json_ok<T: std.Json>(status: u16, value: T) -> http.Response {
+    http.Response.json(status, value)
+}
+
+priv fn engine_error_response(err: engine.EngineError) -> http.Response {
+    error_response(err.status(), err.message())
+}
+
+priv fn body_text(bytes: [u8]) -> Result<str, str> {
+    try {
+        .Ok(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid JSON body")
+    }
+}
+
+/// Decodes a strict JSON body: `Content-Type: application/json`, bounded size,
+/// one non-null JSON value with no trailing data.
+priv fn decode_json<T: std.Json>(req: http.Request, limit: u64) -> Result<T, str> {
+    let ct = match req.header("content-type") {
+        .Some(v) => v,
+        .None => return .Err("content-type must be application/json"),
+    }
+    let lower = std.text.ascii_lower_str(ct.trim())
+    let semi = try { lower.find(";")? } catch {
+        std.NotFound { .. } => lower.len(),
+    }
+    let media = lower[0..semi].trim().clone()
+    if media != "application/json" {
+        return .Err("content-type must be application/json")
+    }
+    let raw = req.body_bytes()
+    if raw.len > limit {
+        return .Err("request body too large")
+    }
+    let text = match body_text(raw) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Err("invalid JSON body")
+    }
+    if trimmed == "null" {
+        return .Err("invalid JSON body: null is not allowed")
+    }
+    let decoded: Result<T, std.json.Bad> = try {
+        .Ok(std.json.decode<T>(text.clone())?)
+    } catch {
+        err => .Err { error: err }
+    }
+    match decoded {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON body"),
+    }
+}
+
+priv fn query_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.query()) ?? ""
+}
+
+priv fn qparam(req: http.Request, key: str) -> Option<str> {
+    let q = query_text(req)
+    if q.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.url.query_param(q, key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn path_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.path()) ?? ""
+}
+
+priv fn path_param(req: http.Request, idx: u64) -> str {
+    req.param(idx) ?? ""
+}
+
+priv fn parse_i64_text(raw: str) -> Option<i64> {
+    try {
+        .Some(std.text.parse_i64(raw.trim().clone())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_provider_opt(raw: str) -> Result<Option<types.ProviderKind>, str> {
+    let name = raw.trim()
+    if name.is_empty() {
+        return .Ok(.None)
+    }
+    match types.ProviderKind.parse(name) {
+        .Some(k) => .Ok(.Some(k)),
+        .None => .Err("unknown provider: ${name}"),
+    }
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn const_eq(a: str, b: str) -> bool {
+    let n = std.num.max(a.len(), b.len())
+    let diff: u8 = 0
+    for i in 0..n {
+        let ca: u8 = if i < a.len() { a.byte(i) } else { 0 }
+        let cb: u8 = if i < b.len() { b.byte(i) } else { 0 }
+        diff |= ca ^ cb
+    }
+    let ld: u8 = if a.len() == b.len() { 0 } else { 1 }
+    diff == 0 && ld == 0
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_nonempty(a: str, b: str) -> str {
+    let ta = a.trim()
+    if !ta.is_empty() {
+        return ta.clone()
+    }
+    b.trim().clone()
+}
+
+priv fn first_nonempty3(a: str, b: str, c: str) -> str {
+    let first = first_nonempty(a, b)
+    if !first.is_empty() {
+        return first
+    }
+    c.trim().clone()
+}
+
+priv fn join_str(items: [str], sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(sep)
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Record separator-free query helper for `?mode=`.
+priv fn parse_mode(raw: str) -> Option<types.MobileMode> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "off" => .Some(.Off),
+        "tailscale" => .Some(.Tailscale),
+        "lan" => .Some(.Lan),
+        _ => .None,
+    }
+}
+
+priv fn peer_is_loopback_hostname(host: str) -> bool {
+    let lower = std.text.ascii_lower_str(host)
+    if lower == "localhost" {
+        return true
+    }
+    let v4 = try { std.sys.Ipv4Addr.parse(host)? } catch { std.Malformed { .. } => return false }
+    if (v4.bits() >> 24) == 127u32 {
+        return true
+    }
+    let v6 = try { std.sys.Ipv6Addr.parse(host)? } catch { std.Malformed { .. } => return false }
+    eq_ci(v6.text(), "::1")
+}
+
+/// Strips a port and IPv6 brackets/zone from a Host/Origin authority value.
+priv fn host_without_port(authority: str) -> str {
+    let a = authority.trim()
+    if a.is_empty() {
+        return ""
+    }
+    let host = if a.starts_with("[") {
+        try { a[1..a.find("]")?].clone() } catch { std.NotFound { .. } => a.clone() }
+    } else {
+        let first = try { a.find(":")? } catch { std.NotFound { .. } => a.len() }
+        let rest = if first < a.len() { a[first + 1..a.len()].clone() } else { "" }
+        if first < a.len() && !rest.contains(":") {
+            a[0..first].clone()
+        } else {
+            a.clone()
+        }
+    }
+    let no_zone = try { host[0..host.find("%")?].clone() } catch { std.NotFound { .. } => host.clone() }
+    let trimmed = trim_trailing_dot(no_zone)
+    trimmed
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    let v4 = try { std.sys.Ipv4Addr.parse(host)? } catch { std.Malformed { .. } => return false }
+    let _ = v4
+    true
+}
+
+priv fn url_host(url: str) -> str {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let rest = try { trimmed[trimmed.find("://")? + 3..trimmed.len()].clone() } catch { std.NotFound { .. } => trimmed.clone() }
+    let end = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    host_without_port(rest[0..end].clone())
+}
+
+/// Extracts the authority/port of an Origin header, or empty on malformed
+/// values (`null`, missing scheme, etc.).
+priv fn origin_authority(origin: str) -> str {
+    let o = origin.trim()
+    if o.is_empty() || eq_ci(o, "null") {
+        return ""
+    }
+    let lower = std.text.ascii_lower_str(o)
+    let after = if lower.starts_with("http://") {
+        o[7..o.len()].clone()
+    } else if lower.starts_with("https://") {
+        o[8..o.len()].clone()
+    } else {
+        return ""
+    }
+    let end = try { after.find("/")? } catch { std.NotFound { .. } => after.len() }
+    let auth = after[0..end].trim()
+    if auth.is_empty() {
+        return ""
+    }
+    // Reject credentials or query fragments in an origin authority.
+    if auth.contains("@") || auth.contains("?") || auth.contains("#") {
+        return ""
+    }
+    auth.clone()
+}
+
+priv fn trim_trailing_dot(s: str) -> str {
+    let out = s.trim().clone()
+    while out.ends_with(".") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+priv fn active_mobile_mode(server: Server) -> str needs { std.sys.Clock, sql.Db } {
+    engine.Engine.saved_mobile_mode(server.eng)
+}
+
+priv fn mobile_enabled(server: Server) -> bool needs { std.sys.Clock, sql.Db } {
+    let mode = active_mobile_mode(server)
+    mode == "tailscale" || mode == "lan"
+}
+
+priv fn active_tailscale_host(server: Server) -> str
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+        std.sys.Net, std.sys.Poll, sql.Db,
+    } {
+    if server.config.tailscale_host.len > 0 {
+        return server.config.tailscale_host.trim().clone()
+    }
+    if active_mobile_mode(server) != "tailscale" {
+        return ""
+    }
+    let status = engine.Engine.get_mobile_status(server.eng)
+    trim_trailing_dot(status.tailscale.dns_name)
+}
+
+priv fn host_allowed(server: Server, req: http.Request) -> bool
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+        std.sys.Net, std.sys.Poll, sql.Db,
+    } {
+    let host_header = req.header("host") ?? ""
+    let host = host_without_port(host_header)
+    if host.is_empty() || eq_ci(host, "localhost") {
+        return true
+    }
+    if is_ip_literal(host) {
+        return true
+    }
+    let base = url_host(server.config.base_url)
+    if !base.is_empty() && eq_ci(host, base) {
+        return true
+    }
+    let ts = active_tailscale_host(server)
+    !ts.is_empty() && eq_ci(host, ts)
+}
+
+priv fn same_site_request(server: Server, req: http.Request) -> bool needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db,
+    } {
+    let method = req.method()
+    let write = method == http.Method.Post || method == http.Method.Put
+        || method == http.Method.Patch || method == http.Method.Delete
+    if !write {
+        return true
+    }
+    if req.header("origin") is .Some(origin_raw) {
+        let origin = origin_raw.trim().clone()
+        if !origin.is_empty() {
+            let oa = origin_authority(origin)
+            if oa.is_empty() {
+                return false
+            }
+            let host = req.header("host") ?? ""
+            if !eq_ci(oa, host.trim()) {
+                // `tailscale serve` rewrites Host to loopback; accept the
+                // active Tailscale DNS origin only from a loopback host.
+                let tailscale_ok = mobile_enabled(server)
+                    && peer_is_loopback_hostname(host_without_port(host.trim().clone()))
+                    && !active_tailscale_host(server).is_empty()
+                    && eq_ci(host_without_port(oa), active_tailscale_host(server))
+                if !tailscale_ok {
+                    return false
+                }
+            }
+        }
+    }
+    if req.header("sec-fetch-site") is .Some(site_raw) {
+        let site = site_raw.trim()
+        if !site.is_empty() && !eq_ci(site, "same-origin") && !eq_ci(site, "none") {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the direct loopback check from Host + forwarding headers. pkg/http's
+/// Exchange does not expose the peer address; a LAN listener passes
+/// `lan_listener: true` so loopback Host cannot be trusted there.
+priv fn direct_loopback_request(server: Server, req: http.Request) -> bool {
+    if server.config.lan_listener {
+        return false
+    }
+    let host = host_without_port(req.header("host") ?? "")
+    if !peer_is_loopback_hostname(host) {
+        return false
+    }
+    for name in ["x-forwarded-for", "x-forwarded-host", "tailscale-user-login"] {
+        if req.header(name) is .Some(v) {
+            if !v.trim().is_empty() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn query_token_allowed(req: http.Request) -> bool {
+    if req.method() != http.Method.Get {
+        return false
+    }
+    let path = path_text(req)
+    if path == "/api/image" {
+        return true
+    }
+    let rest = try { std.text.strip_prefix(path, "/api/threads/")? } catch { std.NotFound { .. } => return false }
+    let parts = rest.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." {
+            return false
+        }
+    }
+    if parts.len() == 2 && parts[1] == "events" {
+        return true
+    }
+    if parts.len() == 3 && parts[1] == "attachments" {
+        return true
+    }
+    false
+}
+
+priv fn presented_token(req: http.Request) -> str {
+    if req.header("authorization") is .Some(header_raw) {
+        let header = header_raw.trim().clone()
+        if !header.is_empty() {
+            if header.len() > 7 && eq_ci(header[0..7].clone(), "bearer ") {
+                return header[7..header.len()].trim().clone()
+            }
+            return ""
+        }
+    }
+    if query_token_allowed(req) {
+        if qparam(req, "token") is .Some(t) {
+            return t.trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn tailscale_user_authorized(server: Server, req: http.Request) -> bool
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+        std.sys.Net, std.sys.Poll, sql.Db,
+    } {
+    if !mobile_enabled(server) {
+        return false
+    }
+    let ts_host = active_tailscale_host(server)
+    if ts_host.is_empty() {
+        return false
+    }
+    let host = host_without_port(req.header("host") ?? "")
+    if !peer_is_loopback_hostname(host) {
+        return false
+    }
+    let login = req.header("tailscale-user-login") ?? ""
+    if login.trim().is_empty() {
+        return false
+    }
+    let status = engine.Engine.get_mobile_status(server.eng)
+    let owner = status.tailscale.owner_login.trim()
+    !owner.is_empty() && eq_ci(login.trim().clone(), owner)
+}
+
+/// Returns `None` when authorized, or `Some(401)` when a bearer token is
+/// required/mismatched. `/mcp` authenticates its own per-thread key and the
+/// pairing exchange endpoint is intentionally public.
+priv fn auth_check(server: Server, req: http.Request) -> Option<u16>
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process,
+        std.sys.Net, std.sys.Poll, sql.Db,
+    } {
+    let path = path_text(req)
+    if !path.starts_with("/api/") {
+        return .None
+    }
+    if path == "/api/mobile/pair/exchange" && req.method() == http.Method.Post {
+        return .None
+    }
+    let fixed = server.config.token.trim().clone()
+    if !fixed.is_empty() {
+        let token = presented_token(req)
+        if !token.is_empty() && const_eq(token, fixed) {
+            return .None
+        }
+        return .Some(401u16)
+    }
+    if !mobile_enabled(server) {
+        return .None
+    }
+    if direct_loopback_request(server, req) || tailscale_user_authorized(server, req) {
+        return .None
+    }
+    let expected = engine.Engine.effective_mobile_token(server.eng)
+    let token = presented_token(req)
+    if !expected.is_empty() && !token.is_empty() && const_eq(token, expected) {
+        return .None
+    }
+    .Some(401u16)
+}

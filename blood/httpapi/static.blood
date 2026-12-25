@@ -1,0 +1,184 @@
+namespace httpapi
+
+priv fn safe_path_element(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0 {
+            return false
+        }
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    true
+}
+
+/// Same strict static allowlist as Go's embedded web server.
+priv fn static_asset_name(path: str) -> Option<str> {
+    if path == "/" || path == "/index.html" {
+        return .Some("index.html")
+    }
+    if path == "/style.css" {
+        return .Some("style.css")
+    }
+    if path == "/manifest.webmanifest" {
+        return .Some("manifest.webmanifest")
+    }
+    if path == "/sw.js" {
+        return .Some("sw.js")
+    }
+    if path == "/icon.svg" {
+        return .Some("icon.svg")
+    }
+    if path == "/icon-192.png" {
+        return .Some("icon-192.png")
+    }
+    if path == "/icon-512.png" {
+        return .Some("icon-512.png")
+    }
+    if path.starts_with("/js/") {
+        let name = path[4..path.len()].clone()
+        if safe_path_element(name) && name.ends_with(".js") && name.len() > 3 {
+            return .Some("js/$name")
+        }
+        return .None
+    }
+    if path.starts_with("/fonts/") {
+        let name = path[7..path.len()].clone()
+        if name == "geist.woff2" || name == "jetbrains-mono.woff2"
+            || name == "geist-LICENSE.txt" || name == "jetbrains-mono-LICENSE.txt" {
+            return .Some("fonts/$name")
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn static_content_type(name: str) -> str {
+    if name.ends_with(".html") {
+        return "text/html; charset=utf-8"
+    }
+    if name.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if name.ends_with(".js") {
+        return "text/javascript; charset=utf-8"
+    }
+    if name.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if name.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if name.ends_with(".png") {
+        return "image/png"
+    }
+    if name.ends_with(".webmanifest") {
+        return "application/manifest+json; charset=utf-8"
+    }
+    "text/plain; charset=utf-8"
+}
+
+priv fn static_cache_control(name: str) -> str {
+    if name.ends_with(".woff2") || name.starts_with("icon-") {
+        return "public, max-age=31536000, immutable"
+    }
+    "no-cache"
+}
+
+/// Serves one web/ asset from the configured `web_root`, confined by canonical
+/// root + path containment and regular-file checks.
+pub fn serve_static(server: Server, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = path_text(req)
+    if path == "/favicon.ico" {
+        return http.Response.empty(204)
+    }
+    let name = match static_asset_name(path) {
+        .Some(n) => n,
+        .None => return http.Response.text(404, "not found"),
+    }
+    let configured = server.config.web_root.trim().clone()
+    if configured.is_empty() {
+        return http.Response.text(404, "not found")
+    }
+    let root = match workspace_ops.canonical_existing(configured) {
+        .Some(r) => r,
+        .None => return http.Response.text(404, "not found"),
+    }
+    let full = std.path.join(root, name)
+    if !workspace_ops.path_within(root, full) {
+        return http.Response.text(404, "not found")
+    }
+    let info = match (try { std.sys.Fs.lstat(full)? }) {
+        .Ok(st) => st,
+        .Err(_) => return http.Response.text(404, "not found"),
+    }
+    if info.kind != .File {
+        return http.Response.text(404, "not found")
+    }
+    let bytes = match (try { std.sys.Fs.read_regular_bounded(full, 8_388_608u64)? }) {
+        .Ok(b) => b,
+        .Err(_) => return http.Response.text(500, "asset unavailable"),
+    }
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes))
+        .with_content_type(static_content_type(name))
+        .with_header("Cache-Control", static_cache_control(name))
+}
+
+priv fn ext_content_type(ext: str) -> str {
+    match ext {
+        ".png" => "image/png",
+        ".jpg" => "image/jpeg",
+        ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves persisted attachment bytes for `GET /api/threads/{id}/attachments/{aid}`.
+/// Attachment bytes live under `<attachments_dir>/<thread_id>/<attachment_id><ext>`.
+pub fn serve_attachment(server: Server, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let thread_id = path_param(req, 0)
+    let att_id = path_param(req, 1)
+    if !safe_path_element(thread_id) || !safe_path_element(att_id) {
+        return error_response(404, "attachment not found")
+    }
+    let dir_root = server.config.attachments_dir.trim().clone()
+    if dir_root.is_empty() {
+        return error_response(404, "attachment not found")
+    }
+    let root = match workspace_ops.canonical_existing(dir_root) {
+        .Some(r) => r,
+        .None => return error_response(404, "attachment not found"),
+    }
+    let exts: Vec<str> = [".png", ".jpg", ".webp", ".gif"]
+    for ext in exts {
+        let fname = att_id.clone()
+        fname.push(ext)
+        let rel = std.path.join(thread_id, fname)
+        let full = std.path.join(root, rel)
+        if !workspace_ops.path_within(root, full) {
+            continue
+        }
+        let info = match (try { std.sys.Fs.lstat(full)? }) {
+            .Ok(st) => st,
+            .Err(_) => continue,
+        }
+        if info.kind != .File {
+            continue
+        }
+        let bytes = match (try { std.sys.Fs.read_regular_bounded(full, 20_971_520u64)? }) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        return http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes))
+            .with_content_type(ext_content_type(ext))
+            .with_header("Cache-Control", "private, max-age=3600")
+            .with_header("X-Content-Type-Options", "nosniff")
+    }
+    error_response(404, "attachment not found")
+}

@@ -1,0 +1,99 @@
+namespace app
+
+// All visual tokens for the native app live in this file. Reskinning the app
+// should only require editing this palette and the measurement constants below.
+
+pub struct Palette {
+    pub bg: ui.Color
+    pub canvas: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub surface2: ui.Color
+    pub code_bg: ui.Color
+    pub text: ui.Color
+    pub dim: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub accent_ink: ui.Color
+    pub chili: ui.Color
+    pub send: ui.Color
+    pub send_ink: ui.Color
+    pub sage: ui.Color
+    pub warn: ui.Color
+    pub danger: ui.Color
+    pub line: ui.Color
+    pub line_strong: ui.Color
+}
+
+pub const SIDEBAR_W: f32 = 260.0
+pub const DRAWER_W: f32 = 420.0
+pub const READING_MAX_W: f32 = 778.0
+pub const PAD_X: f32 = 18.0
+pub const PAD_Y: f32 = 12.0
+pub const RADIUS_CTRL: f32 = 8.0
+pub const RADIUS_CARD: f32 = 12.0
+pub const RADIUS_BUBBLE: f32 = 18.0
+pub const RADIUS_POPOVER: f32 = 16.0
+
+priv fn th_rgb(r: u8, g: u8, b: u8) -> ui.Color {
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+/// Warm dark palette from DESIGN.md §1.
+pub fn palette_dark() -> Palette {
+    Palette {
+        bg: th_rgb(22u8, 19u8, 15u8),
+        canvas: th_rgb(22u8, 19u8, 15u8),
+        sidebar: th_rgb(17u8, 15u8, 12u8),
+        surface: th_rgb(32u8, 28u8, 23u8),
+        surface2: th_rgb(39u8, 34u8, 28u8),
+        code_bg: th_rgb(15u8, 13u8, 10u8),
+        text: th_rgb(243u8, 235u8, 221u8),
+        dim: th_rgb(181u8, 171u8, 155u8),
+        faint: th_rgb(162u8, 152u8, 138u8),
+        accent: th_rgb(243u8, 235u8, 221u8),
+        accent_ink: th_rgb(22u8, 19u8, 15u8),
+        chili: th_rgb(226u8, 80u8, 47u8),
+        send: th_rgb(212u8, 69u8, 42u8),
+        send_ink: th_rgb(255u8, 245u8, 234u8),
+        sage: th_rgb(124u8, 199u8, 154u8),
+        warn: th_rgb(217u8, 169u8, 89u8),
+        danger: th_rgb(232u8, 106u8, 138u8),
+        line: ui.Color.srgb(255u8, 240u8, 220u8, 0.07),
+        line_strong: ui.Color.srgb(255u8, 240u8, 220u8, 0.13),
+    }
+}
+
+pub fn th_font(size: f32, weight: u8) -> ui.Font {
+    ui.Font { size_pt: size, face: weight, explicit_face: true }
+}
+
+pub fn th_mono(size: f32) -> ui.Font {
+    ui.Font { size_pt: size, face: ui.FACE_MONO, explicit_face: true }
+}
+
+/// Resolve a syntax highlight tone to the palette's semantic colors.
+pub fn th_tone_color(p: Palette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => ui.Color.srgb(228u8, 170u8, 120u8, 1.0),
+        .StringLit => p.sage,
+        .Comment => p.faint,
+        .Number | .Constant => ui.Color.srgb(224u8, 195u8, 130u8, 1.0),
+        .Type => ui.Color.srgb(180u8, 205u8, 220u8, 1.0),
+        .Function => p.accent,
+        .Property | .Parameter | .Variable => p.dim,
+        .Operator | .Punctuation => p.dim,
+        .Addition => p.sage,
+        .Deletion => p.danger,
+        .Info => ui.Color.srgb(170u8, 190u8, 230u8, 1.0),
+        .Plain | .Space => p.text,
+    }
+}
+
+pub fn th_dot_color(p: Palette, running: bool, waiting: bool, failed: bool, resolved: bool) -> ui.Color {
+    if failed { return p.danger }
+    if waiting { return p.warn }
+    if running { return p.sage }
+    if resolved { return p.faint }
+    p.faint
+}

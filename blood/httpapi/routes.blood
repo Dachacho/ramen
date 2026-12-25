@@ -1,0 +1,715 @@
+namespace httpapi
+
+priv fn first_opt(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => Option<str>.Some(v.clone()),
+        .None => match b {
+            .Some(v) => Option<str>.Some(v.clone()),
+            .None => Option<str>.None,
+        },
+    }
+}
+
+priv fn first_opt3(a: Option<str>, b: Option<str>, c: Option<str>) -> Option<str> {
+    match first_opt(a, b) {
+        .Some(v) => .Some(v),
+        .None => c,
+    }
+}
+
+priv fn parse_model_opt(raw: str) -> Option<str> {
+    let t = raw.trim().clone()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+// --- thread routes -------------------------------------------------------
+
+pub fn handle_list_threads(server: Server, _req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } {
+    match (try { engine.Engine.list_threads(server.eng)? }) {
+        .Ok(threads) => http.Response.json(200, ThreadsResponse { threads }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_create_thread(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, sql.Db,
+    } {
+    let parsed = decode_json<CreateThreadReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let provider_raw = first_nonempty3(body.provider, body.active_provider_camel, body.active_provider_snake)
+    let provider_opt = match parse_provider_opt(provider_raw) {
+        .Ok(p) => p,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let model = first_nonempty3(body.model, body.active_model_camel, body.active_model_snake)
+    let parent = first_nonempty(body.parent_camel, body.parent_snake)
+    let create_worktree = body.create_worktree_camel || body.create_worktree_snake
+    let input = engine.CreateThreadInput {
+        title: body.title,
+        cwd: body.cwd,
+        provider: provider_opt,
+        model,
+        create_worktree,
+        branch: body.branch,
+        parent_thread_id: parent,
+    }
+    match (try { engine.Engine.create_thread(server.eng, input)? }) {
+        .Ok(result) => http.Response.json(201, CreateThreadResponse { thread: result.thread }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_get_thread(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    let before_opt = qparam(req, "before")
+    if before_opt is .Some(raw) {
+        let before = match parse_i64_text(raw) {
+            .Some(v) if v >= 1 => v,
+            _ => return error_response(400, "before must be a positive sequence number"),
+        }
+        return match (try { engine.Engine.message_page(server.eng, id, before)? }) {
+            .Ok(pair) => http.Response.json(200, MessagePageResponse {
+                messages: pair.0,
+                has_more: pair.1,
+            }),
+            .Err(err) => engine_error_response(err),
+        }
+    }
+    match (try { engine.Engine.thread_detail(server.eng, id)? }) {
+        .Ok(d) => {
+            let queue: Vec<types.QueueItem> = []
+            let mut_paused: Option<bool> = .None
+            if d.queue.len() > 0 {
+                queue = d.queue.clone()
+                mut_paused = .Some(d.queue_paused)
+            }
+            let mut_missing: Option<bool> = .None
+            if d.worktree_missing {
+                mut_missing = .Some(true)
+            }
+            http.Response.json(200, ThreadDetailResponse {
+                thread: d.thread,
+                messages: d.messages,
+                has_more: d.has_more,
+                children: d.children,
+                active_turn: d.active_turn,
+                checkpoint: d.checkpoint,
+                pending_question: d.pending_question,
+                queue,
+                queue_paused: mut_paused,
+                usage: d.usage,
+                worktree_missing: mut_missing,
+            })
+        }
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_patch_thread(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let parsed = decode_json<PatchThreadReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    let provider_name = match first_opt(body.active_provider_snake, body.active_provider_camel) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let provider_opt = match parse_provider_opt(provider_name) {
+        .Ok(p) => p,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let model_opt: Option<str> = match first_opt(body.active_model_snake, body.active_model_camel) {
+        .Some(v) => Option<str>.Some(v),
+        .None => Option<str>.None,
+    }
+    let patch = engine.UpdateThreadInput {
+        title: body.title,
+        provider: provider_opt,
+        model: model_opt,
+        resolved: body.resolved,
+        status: body.status,
+    }
+    match (try { engine.Engine.update_thread(server.eng, id, patch)? }) {
+        .Ok(result) => {
+            let mut_removed: Option<bool> = .None
+            let mut_kept: Option<bool> = .None
+            if result.thread.resolved && result.thread.worktree_branch is .Some(_) {
+                mut_removed = .Some(result.worktree_removed)
+                mut_kept = .Some(result.worktree_kept)
+            }
+            http.Response.json(200, PatchThreadResponse {
+                thread: result.thread,
+                worktree_removed: mut_removed,
+                worktree_kept: mut_kept,
+            })
+        }
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_delete_thread(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.delete_thread(server.eng, id)? }) {
+        .Ok(kept) => {
+            if kept.len() > 0 {
+                http.Response.json(200, KeptWorktreesResponse { kept_worktrees: kept })
+            } else {
+                http.Response.empty(204)
+            }
+        }
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_send_message(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let parsed = decode_json<SendReq>(req, MAX_UPLOAD_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    let provider_name = first_nonempty3(body.provider, body.active_provider_camel, body.active_provider_snake)
+    let provider_opt = match parse_provider_opt(provider_name) {
+        .Ok(p) => p,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let model = first_nonempty3(body.model, body.active_model_camel, body.active_model_snake)
+    let mentions = if body.model_mentions.len() > 0 { body.model_mentions } else { body.model_mentions_snake }
+    let redirect = first_nonempty(body.redirect_turn_id_camel, body.redirect_turn_id_snake)
+    let input = engine.SendMessageInput {
+        thread_id: id,
+        content: body.content,
+        provider: provider_opt,
+        model: parse_model_opt(model),
+        mentions,
+        attachments: body.attachments,
+        redirect_turn_id: redirect,
+    }
+    match (try { engine.Engine.send_message(server.eng, input)? }) {
+        .Ok(outcome) => match outcome {
+            .Started { message, title } => http.Response.json(202, SendStartedResponse {
+                message,
+                status: "running",
+                title,
+            }),
+            .Queued { item, queue: state } => http.Response.json(202, QueuedResponse {
+                queued: true,
+                item,
+                queue: state.items,
+                queue_paused: state.paused,
+            }),
+            .Redirected { item } => http.Response.json(202, RedirectedResponse {
+                redirected: true,
+                item,
+            }),
+        },
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_edit_message(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let parsed = decode_json<EditReq>(req, MAX_UPLOAD_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    let mid = path_param(req, 1)
+    let provider_name = first_nonempty3(body.provider, body.active_provider_camel, body.active_provider_snake)
+    let provider_opt = match parse_provider_opt(provider_name) {
+        .Ok(p) => p,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let model = first_nonempty3(body.model, body.active_model_camel, body.active_model_snake)
+    let mentions = if body.model_mentions.len() > 0 { body.model_mentions } else { body.model_mentions_snake }
+    let checkpoint_id = first_nonempty(body.checkpoint_id_camel, body.checkpoint_id_snake)
+    let input = engine.EditMessageInput {
+        thread_id: id,
+        message_id: mid,
+        content: body.content,
+        provider: provider_opt,
+        model: parse_model_opt(model),
+        mentions,
+        attachments: body.attachments,
+        revert: body.revert,
+        checkpoint_id,
+    }
+    match (try { engine.Engine.edit_message(server.eng, input)? }) {
+        .Ok(outcome) => match outcome {
+            .Started { message, title } => http.Response.json(202, SendStartedResponse {
+                message,
+                status: "running",
+                title,
+            }),
+            .Queued { .. } => error_response(409, "a turn is already running in this thread"),
+            .Redirected { .. } => error_response(409, "unexpected redirect outcome"),
+        },
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+// --- cancel, queue, questions -------------------------------------------
+
+pub fn handle_cancel_turn(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.cancel_turn(server.eng, id)? }) {
+        .Ok(_) => http.Response.json(202, OkResponse { ok: true }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_get_queue(server: Server, req: http.Request) -> http.Response needs { sql.Db } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.get_queue(server.eng, id)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+priv fn queue_has_item(server: Server, thread_id: str, qid: str) -> Result<bool, engine.EngineError>
+    needs { sql.Db } {
+    let state = try { engine.Engine.get_queue(server.eng, thread_id)? } catch { err => return .Err(err) }
+    for item in state.items {
+        if item.id == qid {
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+pub fn handle_patch_queue_item(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db,
+    } {
+    let parsed = decode_json<QueuePatchReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    let qid = path_param(req, 1)
+    let content = body.content.trim().clone()
+    if content.is_empty() {
+        return error_response(400, "content is required")
+    }
+    let provider_raw = body.provider.trim().clone()
+    let provider_opt = if provider_raw.is_empty() {
+        Option<types.ProviderKind>.None
+    } else {
+        match types.ProviderKind.parse(provider_raw) {
+            .Some(k) => Option<types.ProviderKind>.Some(k),
+            .None => Option<types.ProviderKind>.None,
+        }
+    }
+    if !provider_raw.is_empty() && provider_opt is .None {
+        return error_response(400, "unknown provider: $provider_raw")
+    }
+    match queue_has_item(server, id, qid) {
+        .Ok(exists) => if !exists { return error_response(404, "queued prompt not found") },
+        .Err(err) => return engine_error_response(err),
+    }
+    let model_opt = parse_model_opt(body.model)
+    match (try { engine.Engine.edit_queue_item(server.eng, id, qid, content, provider_opt, model_opt)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_delete_queue_item(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    let qid = path_param(req, 1)
+    match queue_has_item(server, id, qid) {
+        .Ok(exists) => if !exists { return error_response(404, "queued prompt not found") },
+        .Err(err) => return engine_error_response(err),
+    }
+    match (try { engine.Engine.delete_queue_item(server.eng, id, qid)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_clear_queue(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.clear_queue(server.eng, id)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_reorder_queue(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, sql.Db,
+    } {
+    let parsed = decode_json<QueueReorderReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    match (try { engine.Engine.reorder_queue(server.eng, id, body.before, body.ids)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_resume_queue(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.resume_queue(server.eng, id)? }) {
+        .Ok(state) => http.Response.json(200, state),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_send_now(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    let qid = path_param(req, 1)
+    match queue_has_item(server, id, qid) {
+        .Ok(exists) => if !exists { return error_response(404, "queued prompt not found") },
+        .Err(err) => return engine_error_response(err),
+    }
+    match (try { engine.Engine.send_queue_item_now(server.eng, id, qid)? }) {
+        .Ok(result) => http.Response.json(202, SendNowResponse {
+            ok: true,
+            dispatched: result.dispatched,
+        }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_answer_question(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let parsed = decode_json<types.QuestionReply>(req, MAX_BODY_BYTES)
+    let reply = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let id = path_param(req, 0)
+    let qid = path_param(req, 1)
+    match (try { engine.Engine.answer_question(server.eng, id, qid, reply)? }) {
+        .Ok(_) => http.Response.json(200, OkResponse { ok: true }),
+        .Err(err) => match err {
+            .Invalid { message } => {
+                if message == "question not found" {
+                    error_response(404, message)
+                } else {
+                    error_response(400, message)
+                }
+            }
+            _ => engine_error_response(err),
+        },
+    }
+}
+
+// --- handoff, checkpoints, diff, git ------------------------------------
+
+pub fn handle_handoff(server: Server, req: http.Request) -> http.Response needs { sql.Db } {
+    let id = path_param(req, 0)
+    let provider_opt: Option<types.ProviderKind> = match qparam(req, "provider") {
+        .Some(raw) => {
+            match parse_provider_opt(raw) {
+                .Ok(p) => p,
+                .Err(msg) => return error_response(400, msg),
+            }
+        }
+        .None => .None,
+    }
+    match (try { engine.Engine.get_handoff_preview(server.eng, id, provider_opt)? }) {
+        .Ok(preview) => http.Response.json(200, preview),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_checkpoint(server: Server, req: http.Request) -> http.Response needs { sql.Db } {
+    let id = path_param(req, 0)
+    let cp = engine.Engine.get_checkpoint(server.eng, id)
+    http.Response.json(200, CheckpointResponse { checkpoint: cp })
+}
+
+pub fn handle_revert(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let parsed = decode_json<RevertReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return error_response(400, "checkpoint id required"),
+    }
+    let cid = body.id.trim().clone()
+    if cid.is_empty() {
+        return error_response(400, "checkpoint id required")
+    }
+    let id = path_param(req, 0)
+    match (try { engine.Engine.revert_checkpoint(server.eng, id, cid)? }) {
+        .Ok(_) => http.Response.json(200, OkResponse { ok: true }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_diff(server: Server, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } {
+    let id = path_param(req, 0)
+    let view = qparam(req, "view") ?? ""
+    if view == "summary" {
+        match (try { engine.Engine.diff_summary(server.eng, id)? }) {
+            .Ok(summary) => return http.Response.json(200, summary),
+            .Err(err) => return engine_error_response(err),
+        }
+    }
+    if view == "files" {
+        match (try { engine.Engine.diff_files(server.eng, id)? }) {
+            .Ok(response) => return http.Response.json(200, response),
+            .Err(err) => return engine_error_response(err),
+        }
+    }
+    error_response(400, "view must be summary or files")
+}
+
+priv fn git_ready(server: Server, thread_id: str) -> Option<http.Response>
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let detail = match (try { engine.Engine.thread_detail(server.eng, thread_id)? }) {
+        .Ok(d) => d,
+        .Err(err) => return .Some(engine_error_response(err)),
+    }
+    if engine.Engine.turn_active(server.eng, thread_id) {
+        return .Some(error_response(409, "Wait for the current turn to finish before running git actions"))
+    }
+    let info = match (try { std.sys.Fs.stat(detail.thread.cwd.clone())? }) {
+        .Ok(st) => st,
+        .Err(_) => return .Some(error_response(409, "Thread working directory is missing")),
+    }
+    if info.kind != .Dir {
+        return .Some(error_response(409, "Thread working directory is missing"))
+    }
+    .None
+}
+
+pub fn handle_git_status(server: Server, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, sql.Db } {
+    let id = path_param(req, 0)
+    match (try { engine.Engine.git_status(server.eng, id)? }) {
+        .Ok(status) => http.Response.json(200, status),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_git_suggest(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match git_ready(server, id) {
+        .Some(resp) => return resp,
+        .None => (),
+    }
+    let body = if req.body_bytes().len > 0 {
+        match decode_json<GitSuggestReq>(req, MAX_BODY_BYTES) {
+            .Ok(v) => v,
+            .Err(msg) => return error_response(400, msg),
+        }
+    } else {
+        GitSuggestReq {}
+    }
+    let kind = body.kind.trim().clone()
+    match (try { engine.Engine.suggest_git(server.eng, id, kind, body.base)? }) {
+        .Ok(result) => {
+            if result.action == "suggest_pr" {
+                http.Response.json(200, GitSuggestPrResponse {
+                    title: result.title,
+                    body: result.body,
+                    source: "deterministic",
+                })
+            } else {
+                http.Response.json(200, GitSuggestCommitResponse {
+                    message: result.message,
+                    source: "deterministic",
+                })
+            }
+        }
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_git_commit(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match git_ready(server, id) {
+        .Some(resp) => return resp,
+        .None => (),
+    }
+    let parsed = decode_json<GitCommitReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    match (try { engine.Engine.commit_git(server.eng, id, body.message, body.push)? }) {
+        .Ok(result) => http.Response.json(200, GitCommitResponse {
+            ok: true,
+            commit: result.commit,
+            message: result.message,
+            pushed: result.pushed,
+        }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_git_push(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match git_ready(server, id) {
+        .Some(resp) => return resp,
+        .None => (),
+    }
+    match (try { engine.Engine.push_git(server.eng, id)? }) {
+        .Ok(result) => http.Response.json(200, GitPushResponse {
+            ok: true,
+            branch: result.branch,
+        }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_git_pr(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match git_ready(server, id) {
+        .Some(resp) => return resp,
+        .None => (),
+    }
+    let parsed = decode_json<GitPrReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    match (try { engine.Engine.create_git_pr(server.eng, id, body.title, body.body, body.base)? }) {
+        .Ok(result) => http.Response.json(200, GitPrResponse {
+            ok: true,
+            url: result.url,
+            title: result.title,
+            body: result.body,
+        }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+pub fn handle_git_merge(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, sql.Db,
+    } {
+    let id = path_param(req, 0)
+    match git_ready(server, id) {
+        .Some(resp) => return resp,
+        .None => (),
+    }
+    let parsed = decode_json<GitMergeReq>(req, MAX_BODY_BYTES)
+    let body = match parsed {
+        .Ok(v) => v,
+        .Err(msg) => return error_response(400, msg),
+    }
+    let commit_first = body.commit_first_camel || body.commit_first_snake
+    match (try { engine.Engine.merge_git(server.eng, id, body.squash, commit_first, body.message)? }) {
+        .Ok(result) => http.Response.json(200, GitMergeResponse {
+            ok: true,
+            target_branch: result.target_branch,
+            merged_branch: result.merged_branch,
+        }),
+        .Err(err) => engine_error_response(err),
+    }
+}
+
+// --- MCP -----------------------------------------------------------------
+
+priv fn method_wire(req: http.Request) -> str {
+    match req.method() {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        _ => "POST",
+    }
+}
+
+pub fn handle_mcp(server: Server, req: http.Request) -> http.Response
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    let mreq = engine.McpRequest {
+        method: method_wire(req),
+        thread_id_query: qparam(req, "thread_id") ?? "",
+        key_query: qparam(req, "key") ?? "",
+        thread_id_header: req.header("x-thread-id") ?? "",
+        key_header: req.header("x-mcp-key") ?? "",
+        body,
+    }
+    let resp = engine.Engine.handle_mcp(server.eng, mreq)
+    let mut_out = http.Response.text(resp.status, resp.body)
+    if !resp.content_type.is_empty() {
+        mut_out = mut_out.with_content_type(resp.content_type)
+    }
+    for pair in resp.headers {
+        mut_out = mut_out.with_added_header(pair.0, pair.1)
+    }
+    mut_out
+}

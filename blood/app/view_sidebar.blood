@@ -1,0 +1,229 @@
+namespace app
+
+// Sidebar view: project-grouped threads, search, new-thread entry, status dots,
+// resolved toggle and the live RSS / quota footer.
+
+priv fn sb_text(mut v: ui.View<Msg>, p: Palette, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn sb_mono(mut v: ui.View<Msg>, p: Palette, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn sb_thread_row(mut v: ui.View<Msg>, p: Palette, s: State, th: types.ThreadSummary) {
+    let id = th.thread.id.clone()
+    let selected = s.selected_thread_id == id
+    let running = thread_is_running(s, id.clone())
+    let waiting = thread_has_question(s, id.clone())
+    let failed = thread_failed(s, id.clone())
+    let dot = th_dot_color(p, running, waiting, failed, th.thread.resolved)
+    let row_bg = if selected { p.surface2 } else { p.sidebar }
+    let row_hover = if selected { p.surface2 } else { p.surface }
+    let row_style = v.style(ui.Style {
+        bg: .Some(row_bg),
+        hover_bg: .Some(row_hover),
+        radius: 8.0,
+        animate: true,
+        pressed_opacity: .Some(0.75),
+    })
+    let title_color = if th.thread.resolved { p.faint } else if selected { p.text } else { p.dim }
+    let title_style = sb_text(mut v, p, 12.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, title_color)
+    let time_style = sb_text(mut v, p, 10.5, ui.FACE_REGULAR, p.faint)
+    let branch = opt_str(th.thread.worktree_branch.clone())
+    let badge_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 5.0,
+        pad: ui.Insets.xy(5.0, 1.0),
+        font: th_mono(9.5),
+        color: .Some(p.dim),
+    })
+    let dot_style = v.style(ui.Style { bg: .Some(dot), radius: 4.0 })
+    v.row("thread-${id}", ui.Box {
+        w: .Fill,
+        h: .Fixed(38.0),
+        gap: 8.0,
+        align: .Center,
+        pad: ui.Insets.xy(8.0, 4.0),
+        style: row_style,
+    }) { mut v =>
+        v.on_click(.SelectThread(id.clone()))
+        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_style })
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let title = if th.thread.title.trim().is_empty() { "Untitled thread" } else { th.thread.title.clone() }
+            v.text("title", title, title_style)
+        }
+        if th.thread.resolved {
+            v.text("resolved", "done", sb_text(mut v, p, 9.5, ui.FACE_MEDIUM, p.faint))
+        } else {
+            v.text("time", format_relative(s.now_ms, th.thread.updated_at), time_style)
+        }
+        if !branch.trim().is_empty() {
+            v.row("branch", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: badge_style }) { mut v =>
+                v.text("b", "⎇ ${branch.trim()}", sb_mono(mut v, p, 9.5, p.dim))
+            }
+        }
+    }
+}
+
+priv fn sb_group(mut v: ui.View<Msg>, p: Palette, s: State, group: SidebarGroup) {
+    let head = sb_text(mut v, p, 10.0, ui.FACE_SEMIBOLD, p.faint)
+    v.col("group-${group.path}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box {
+            w: .Fill,
+            h: .Fixed(24.0),
+            gap: 6.0,
+            align: .Center,
+            pad: ui.Insets.xy(8.0, 0.0),
+        }) { mut v =>
+            v.text("name", group.name.clone(), head)
+            v.spacer("flex", .Fill, .Hug)
+            v.text("git", "git", head)
+        }
+        for i in 0..group.threads.len() {
+            sb_thread_row(mut v, p, s, group.threads[i].clone())
+        }
+    }
+}
+
+pub fn sidebar_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let style_bg = v.style(ui.Style { bg: .Some(p.sidebar) })
+    if s.sidebar_collapsed {
+        v.col("sidebar-collapsed", ui.Box {
+            w: .Fixed(44.0),
+            h: .Fill,
+            style: style_bg,
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets.xy(6.0, 12.0),
+        }) { mut v =>
+            v.button("expand", "›", .ToggleSidebar)
+            v.button("new", "+", .NewThread)
+        }
+        return
+    }
+    let new_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.surface2),
+        radius: 8.0,
+        animate: true,
+    })
+    let search_style = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+        color: .Some(p.text),
+        pad: ui.Insets.xy(8.0, 5.0),
+    })
+    let footer_style = v.style(ui.Style { bg: .Some(p.sidebar) })
+    v.col("sidebar", ui.Box {
+        w: .Fixed(SIDEBAR_W),
+        h: .Fill,
+        gap: 8.0,
+        style: style_bg,
+        pad: ui.Insets.xy(10.0, 12.0),
+    }) { mut v =>
+        // Brand header
+        v.row("brand", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+            let bowl_style = v.style(ui.Style { bg: .Some(p.chili), radius: 7.0 })
+            v.rect("bowl", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: bowl_style })
+            v.text("name", "ramen", sb_text(mut v, p, 15.0, ui.FACE_SEMIBOLD, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.button("collapse", "‹", .ToggleSidebar)
+        }
+        // New thread row
+        v.row("new-row", ui.Box {
+            w: .Fill,
+            h: .Fixed(36.0),
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets.xy(10.0, 0.0),
+            style: new_style,
+        }) { mut v =>
+            v.on_click(.NewThread)
+            v.text("plus", "+", sb_text(mut v, p, 15.0, ui.FACE_MEDIUM, p.text))
+            v.text("label", "New thread", sb_text(mut v, p, 12.5, ui.FACE_MEDIUM, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.text("hint", "⌘N", sb_text(mut v, p, 10.0, ui.FACE_REGULAR, p.faint))
+        }
+        // Search
+        let search_spec = ui.FieldSpec {
+            w: .Fill,
+            h: .Fixed(32.0),
+            font: .Some(th_font(12.0, ui.FACE_REGULAR)),
+            style: search_style,
+        }
+        v.field("search", "Search threads", s.search_query.clone(), search_spec, { move text => .SearchChanged(move text) })
+        // Thread list
+        v.scroll("threads", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            let groups = sidebar_groups(s)
+            if groups.len() == 0 {
+                let msg = if s.search_query.trim().is_empty() {
+                    "No threads yet."
+                } else {
+                    "No matching threads."
+                }
+                v.col("empty", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 16.0) }) { mut v =>
+                    v.text("empty-text", msg, sb_text(mut v, p, 12.0, ui.FACE_REGULAR, p.faint))
+                }
+            }
+            for i in 0..groups.len() {
+                sb_group(mut v, p, s, groups[i].clone())
+            }
+            let resolved = resolved_count(s)
+            if resolved > 0 {
+                let label = if s.show_resolved {
+                    "Hide resolved (${resolved})"
+                } else {
+                    "Resolved threads (${resolved})"
+                }
+                v.row("resolved-toggle", ui.Box {
+                    w: .Fill,
+                    h: .Fixed(30.0),
+                    gap: 6.0,
+                    align: .Center,
+                    pad: ui.Insets.xy(8.0, 0.0),
+                    style: v.style(ui.Style { hover_bg: .Some(p.surface), radius: 7.0 }),
+                }) { mut v =>
+                    v.on_click(.ToggleShowResolved)
+                    v.text("label", label, sb_text(mut v, p, 11.0, ui.FACE_MEDIUM, p.faint))
+                }
+            }
+        }
+        // Footer: quota line + RSS
+        v.col("footer", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 3.0,
+            pad: ui.Insets { top: 8.0, left: 2.0, right: 2.0, bottom: 0.0 },
+        }) { mut v =>
+            let quota = quota_summary(s)
+            if !quota.is_empty() {
+                v.row("quota", ui.Box {
+                    w: .Fill,
+                    h: .Fixed(24.0),
+                    align: .Center,
+                    pad: ui.Insets.xy(4.0, 0.0),
+                    style: v.style(ui.Style { hover_bg: .Some(p.surface), radius: 6.0 }),
+                }) { mut v =>
+                    v.on_click(.OpenDrawer(.Usage))
+                    v.text("quota-text", quota, sb_text(mut v, p, 10.5, ui.FACE_REGULAR, p.dim))
+                }
+            }
+            v.row("rss-row", ui.Box {
+                w: .Fill,
+                h: .Fixed(24.0),
+                gap: 6.0,
+                align: .Center,
+                pad: ui.Insets.xy(4.0, 0.0),
+                style: footer_style,
+            }) { mut v =>
+                v.on_click(.OpenDrawer(.Usage))
+                v.text("rss", "RSS ${format_bytes(s.rss_bytes)}", sb_text(mut v, p, 10.5, ui.FACE_REGULAR, p.faint))
+                v.spacer("flex", .Fill, .Hug)
+                v.text("mobile", "Mobile", sb_text(mut v, p, 10.5, ui.FACE_MEDIUM, p.dim))
+            }
+        }
+    }
+}

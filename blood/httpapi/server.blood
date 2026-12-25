@@ -1,0 +1,177 @@
+namespace httpapi
+
+priv fn add_json(b: http.RoutePolicy, limit: u64) -> http.RoutePolicy {
+    let p = b
+    p.max_body = .Some(limit)
+    p
+}
+
+pub layer ApiExchange(server: Server): http.Exchange needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, http.SseHub,
+        sql.Db,
+    } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1u32)?
+        b.add(.Get, "/index.html", 2u32)?
+        b.add(.Get, "/style.css", 3u32)?
+        b.add(.Get, "/manifest.webmanifest", 4u32)?
+        b.add(.Get, "/sw.js", 5u32)?
+        b.add(.Get, "/icon.svg", 6u32)?
+        b.add(.Get, "/icon-192.png", 7u32)?
+        b.add(.Get, "/icon-512.png", 8u32)?
+        b.add(.Get, "/favicon.ico", 9u32)?
+        b.add(.Get, "/js/{name}", 10u32)?
+        b.add(.Get, "/fonts/{name}", 11u32)?
+
+        b.add(.Get, "/api/health", 20u32)?
+        b.add(.Get, "/api/prefs", 21u32)?
+        b.add(.Patch, "/api/prefs", 22u32, add_json(http.RoutePolicy {}, 32_768u64))?
+        b.add(.Get, "/api/models", 23u32)?
+        b.add(.Get, "/api/projects", 24u32)?
+        b.add(.Post, "/api/pick-folder", 25u32)?
+        b.add(.Get, "/api/file", 26u32)?
+        b.add(.Get, "/api/image", 27u32)?
+        b.add(.Post, "/api/open", 28u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+
+        b.add(.Get, "/api/threads", 30u32)?
+        b.add(.Post, "/api/threads", 31u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Get, "/api/threads/{id}", 32u32)?
+        b.add(.Patch, "/api/threads/{id}", 33u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Delete, "/api/threads/{id}", 34u32)?
+        b.add(.Post, "/api/threads/{id}/messages", 35u32, add_json(http.RoutePolicy {}, MAX_UPLOAD_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/messages/{mid}/edit", 36u32, add_json(http.RoutePolicy {}, MAX_UPLOAD_BODY_BYTES))?
+        b.add(.Get, "/api/threads/{id}/attachments/{aid}", 37u32)?
+        b.add(.Post, "/api/threads/{id}/cancel", 38u32)?
+        b.add(.Get, "/api/threads/{id}/queue", 39u32)?
+        b.add(.Patch, "/api/threads/{id}/queue/{qid}", 40u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Delete, "/api/threads/{id}/queue/{qid}", 41u32)?
+        b.add(.Delete, "/api/threads/{id}/queue", 42u32)?
+        b.add(.Post, "/api/threads/{id}/queue/reorder", 43u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/queue/resume", 44u32)?
+        b.add(.Post, "/api/threads/{id}/queue/{qid}/send-now", 45u32)?
+        b.add(.Get, "/api/threads/{id}/events", 46u32)?
+        b.add(.Get, "/api/threads/{id}/handoff", 47u32)?
+        b.add(.Get, "/api/threads/{id}/checkpoint", 48u32)?
+        b.add(.Post, "/api/threads/{id}/revert", 49u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Get, "/api/threads/{id}/diff", 50u32)?
+        b.add(.Get, "/api/threads/{id}/git/status", 51u32)?
+        b.add(.Post, "/api/threads/{id}/git/suggest", 52u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/git/commit", 53u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/git/push", 54u32)?
+        b.add(.Post, "/api/threads/{id}/git/pr", 55u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/git/merge", 56u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/threads/{id}/questions/{qid}", 57u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Get, "/api/commands", 60u32)?
+        b.add(.Get, "/api/usage", 61u32)?
+        b.add(.Get, "/api/mobile/status", 62u32)?
+        b.add(.Post, "/api/mobile/enable", 63u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/mobile/disable", 64u32)?
+        b.add(.Post, "/api/mobile/pair", 65u32)?
+        b.add(.Post, "/api/mobile/pair/exchange", 66u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
+        b.add(.Post, "/api/mobile/token/rotate", 67u32)?
+        b.add(.Post, "/mcp", 70u32, add_json(http.RoutePolicy {}, 1_048_576u64))?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(resp) {
+            return .Reply(resp)
+        }
+        if !host_allowed(server, req) {
+            return .Reply(error_response(421, "host not allowed"))
+        }
+        if !same_site_request(server, req) {
+            return .Reply(error_response(403, "cross-site request rejected"))
+        }
+        if auth_check(server, req) is .Some(401) {
+            return .Reply(error_response(401, "unauthorized").with_header("WWW-Authenticate", "Bearer realm=\"ramen\""))
+        }
+        let rid = req.route_id()
+        match rid {
+            1u32 | 2u32 | 3u32 | 4u32 | 5u32 | 6u32 | 7u32 | 8u32 | 9u32 | 10u32 | 11u32 => {
+                return .Reply(serve_static(server, req))
+            }
+            20u32 => return .Reply(handle_health(server, req)),
+            21u32 | 22u32 => return .Reply(handle_prefs(server, req)),
+            23u32 => return .Reply(handle_models(server, req)),
+            24u32 => return .Reply(handle_projects(server, req)),
+            25u32 => return .Reply(handle_pick_folder(server, req)),
+            26u32 => return .Reply(handle_read_file(server, req)),
+            27u32 => return .Reply(handle_image(server, req)),
+            28u32 => return .Reply(handle_open(server, req)),
+            30u32 => return .Reply(handle_list_threads(server, req)),
+            31u32 => return .Reply(handle_create_thread(server, req)),
+            32u32 => return .Reply(handle_get_thread(server, req)),
+            33u32 => return .Reply(handle_patch_thread(server, req)),
+            34u32 => return .Reply(handle_delete_thread(server, req)),
+            35u32 => return .Reply(handle_send_message(server, req)),
+            36u32 => return .Reply(handle_edit_message(server, req)),
+            37u32 => return .Reply(serve_attachment(server, req)),
+            38u32 => return .Reply(handle_cancel_turn(server, req)),
+            39u32 => return .Reply(handle_get_queue(server, req)),
+            40u32 => return .Reply(handle_patch_queue_item(server, req)),
+            41u32 => return .Reply(handle_delete_queue_item(server, req)),
+            42u32 => return .Reply(handle_clear_queue(server, req)),
+            43u32 => return .Reply(handle_reorder_queue(server, req)),
+            44u32 => return .Reply(handle_resume_queue(server, req)),
+            45u32 => return .Reply(handle_send_now(server, req)),
+            46u32 => return handle_events(server, meta, req),
+            47u32 => return .Reply(handle_handoff(server, req)),
+            48u32 => return .Reply(handle_checkpoint(server, req)),
+            49u32 => return .Reply(handle_revert(server, req)),
+            50u32 => return .Reply(handle_diff(server, req)),
+            51u32 => return .Reply(handle_git_status(server, req)),
+            52u32 => return .Reply(handle_git_suggest(server, req)),
+            53u32 => return .Reply(handle_git_commit(server, req)),
+            54u32 => return .Reply(handle_git_push(server, req)),
+            55u32 => return .Reply(handle_git_pr(server, req)),
+            56u32 => return .Reply(handle_git_merge(server, req)),
+            57u32 => return .Reply(handle_answer_question(server, req)),
+            60u32 => return .Reply(handle_commands(server, req)),
+            61u32 => return .Reply(handle_usage(server, req)),
+            62u32 => return .Reply(handle_mobile_status(server, req)),
+            63u32 => return .Reply(handle_mobile_enable(server, req)),
+            64u32 => return .Reply(handle_mobile_disable(server, req)),
+            65u32 => return .Reply(handle_mobile_pair(server, req)),
+            66u32 => return .Reply(handle_mobile_pair_exchange(server, req)),
+            67u32 => return .Reply(handle_mobile_token_rotate(server, req)),
+            70u32 => return .Reply(handle_mcp(server, req)),
+            _ => return .Reply(error_response(404, "not found")),
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = head.headers.set("X-Frame-Options", "DENY") ?? ()
+        let _ = head.headers.set("Content-Security-Policy", "frame-ancestors 'none'") ?? ()
+        let _ = head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let _ = reason
+        handle_sse_close(server, meta.conn_id)
+    }
+}
+
+/// Convenience binder/server loop. cmd provides `ApiExchange(server)` plus
+/// `Ticker.None`, `SseHub.Memory`, `WorkerLane.None`, `PipeLane.None`.
+pub fn serve(
+    _server: Server,
+    addr: u32,
+    port: u16,
+    drain_ms: u64,
+    max_conns: u64,
+) needs {
+        http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane,
+        std.sys.Net, std.sys.Poll, std.sys.Clock,
+    } fails { std.sys.IoError, http.RouteConflict } {
+    let pair = http.BoundServer.bind(http.ServerConfig {
+        addr,
+        port,
+        drain_ms,
+        max_conns,
+    })?
+    let srv = pair.0
+    let handle = pair.1
+    defer handle.release()
+    srv.run()?
+}

@@ -1,0 +1,132 @@
+namespace app
+
+test "preview sheet is deterministic and covers every feature area" {
+    let a = preview_sheet_text()
+    let b = preview_sheet_text()
+    assert a == b
+    assert a.contains("=== ramen native preview: main ===")
+    assert a.contains("=== ramen native preview: mobile ===")
+    assert a.contains("sidebar:")
+    assert a.contains("topbar:")
+    assert a.contains("timeline:")
+    assert a.contains("composer:")
+    assert a.contains("overlays:")
+    assert a.contains("diff: files=")
+    assert a.contains("mobile: code=ABCD-EFGH")
+    assert a.contains("question=2")
+    assert a.len() > 1000
+}
+
+test "all preview scenarios render headlessly without live services" {
+    let names = preview_scenarios()
+    assert names.len() == 8
+    for i in 0..names.len() {
+        let state = preview_state(names[i].clone())
+        let sh = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+        scene.prefer(.Instant)
+        let kind = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+        assert !(kind is .Idle)
+    }
+}
+
+test "preview scenario state matches its intended overlay" {
+    let main = preview_state("main")
+    assert main.selected_thread_id == "th_main"
+    assert active_running(main)
+    assert main.messages.len() == 3
+    assert current_live_turn(main) is .Some(_)
+    assert queue_for(main, "th_main").items.len() == 2
+    assert main.checkpoint is .Some(_)
+    assert main.handoff is .Some(_)
+
+    let q = preview_state("question")
+    assert current_question(q) is .Some(pq) && pq.questions.len() == 2
+    assert q.question_answers.len() == 2
+
+    let diff = preview_state("diff")
+    assert diff.drawer_open && diff.drawer_kind == DrawerKind.Diff
+    assert diff.diff_files.len() == 2
+
+    let usage = preview_state("usage")
+    assert usage.drawer_open && usage.drawer_kind == DrawerKind.Usage
+    assert usage.usage.len() == 3
+
+    let mobile = preview_state("mobile")
+    assert mobile.modal == ModalKind.MobilePairing
+    assert mobile.mobile.enabled && mobile.mobile.pairing is .Some(_)
+
+    let empty = preview_state("empty")
+    assert empty.threads.len() == 0 && empty.selected_thread_id.is_empty()
+}
+
+test "sidebar New row click starts a draft through the real view" {
+    let state = preview_state("main")
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    let new_row = ui.key("root").child("frame").child("workspace").child("sidebar").child("new-row")
+    scene.input_with(mut state, .Activate { id: new_row }, app_draw, app_on)
+    assert state.drafting
+    assert state.selected_thread_id.is_empty()
+    assert state.focus_key.is_empty()
+}
+
+test "composer model pill opens the unified picker through the real view" {
+    let state = preview_state("main")
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    let pill = ui.key("root").child("frame").child("workspace").child("main").child("body").child("center").child("composer").child("composer-inner").child("composer-card").child("actions").child("model-pill")
+    scene.input_with(mut state, .Activate { id: pill }, app_draw, app_on)
+    assert state.model_picker_open
+}
+
+test "composer Enter queues and Cmd+Enter steers through focused line field" {
+    let state = preview_state("main")
+    state.composer_text = "follow up"
+    state.outbox.clear()
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    let line0 = ui.key("root").child("frame").child("workspace").child("main").child("body").child("center").child("composer").child("composer-inner").child("composer-card").child("input-lines").child("line0")
+    scene.input_with(mut state, .Focus { id: line0 }, app_draw, app_on)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    scene.input_with(mut state, .Key { key: .Enter, mods: ui.Mods {} }, app_draw, app_on)
+    assert state.composer_text.is_empty()
+    assert state.outbox.len() == 1
+    match state.outbox[0] {
+        .SendMessage { content, redirect_turn_id, .. } => {
+            assert content == "follow up" && redirect_turn_id.is_empty()
+        }
+        _ => assert false,
+    }
+    state.outbox.clear()
+    state.composer_text = "steer please"
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    scene.input_with(mut state, .Focus { id: line0 }, app_draw, app_on)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    scene.input_with(mut state, .Key { key: .Enter, mods: ui.Mods { cmd: true } }, app_draw, app_on)
+    assert state.outbox.len() == 1
+    match state.outbox[0] {
+        .SendMessage { content, redirect_turn_id, .. } => {
+            assert content == "steer please" && redirect_turn_id == "turn_1"
+        }
+        _ => assert false,
+    }
+}
+
+test "question modal renders and Cancel button closes through the view" {
+    let state = preview_state("question")
+    let sh = ui.FakeShell {}
+    let scene = ui.Scene.open<Msg>(4096, 1200.0, 800.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(state, mut sh, ui.OutlineText {}, app_draw)
+    let cancel = ui.key("root").child("modal-layer").child("question-card").child("qhead").child("cancel")
+    scene.input_with(mut state, .Activate { id: cancel }, app_draw, app_on)
+    assert current_question(state) is .None
+    assert state.outbox.len() >= 1
+}
