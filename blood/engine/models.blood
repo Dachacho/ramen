@@ -19,6 +19,37 @@ priv fn fallback_models(kind: types.ProviderKind) -> Vec<types.ModelInfo> {
 }
 
 pub fn Engine.refresh_models(e: Engine, cwd: str) -> (Vec<types.ModelInfo>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup } {
+    let scripted = Shared.with_mutex(e.state, { mut st => st.scripted_enabled })
+    if scripted {
+        let extra = Shared.with_mutex(e.state, { mut st => st.scripted_extra_provider.clone() })
+        let mut_models: Vec<types.ModelInfo> = [types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "mock-model",
+            label: "Mock Model",
+        }]
+        if !extra.trim().is_empty() {
+            match provider_kind_alias(extra.clone()) {
+                .Some(kind) => {
+                    if kind != types.ProviderKind.Opencode {
+                        let label = "Mock "
+                        label.push(kind.wire())
+                        mut_models.push(types.ModelInfo {
+                            provider: kind,
+                            id: "mock-model",
+                            label: label.clone(),
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+        Shared.with_mutex(e.state, { mut st => {
+            st.model_catalog = mut_models.clone()
+            st.model_fallbacks = []
+            st.model_catalog_loaded = true
+        } })
+        return (mut_models, [])
+    }
     let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
     let raw_models: Vec<types.ModelInfo> = []
     let fallbacks: Vec<str> = []

@@ -71,6 +71,9 @@ pub layer ApiExchange(server: Server): http.Exchange needs {
         b.add(.Post, "/api/mobile/pair/exchange", 66u32, add_json(http.RoutePolicy {}, MAX_BODY_BYTES))?
         b.add(.Post, "/api/mobile/token/rotate", 67u32)?
         b.add(.Post, "/mcp", 70u32, add_json(http.RoutePolicy {}, 1_048_576u64))?
+        if server.config.scripted_e2e {
+            b.add(.Post, "/e2e/release", 71u32)?
+        }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -136,6 +139,7 @@ pub layer ApiExchange(server: Server): http.Exchange needs {
             66u32 => return .Reply(handle_mobile_pair_exchange(server, req)),
             67u32 => return .Reply(handle_mobile_token_rotate(server, req)),
             70u32 => return .Reply(handle_mcp(server, req)),
+            71u32 => return .Reply(handle_e2e_release(server, req)),
             _ => return .Reply(error_response(404, "not found")),
         }
     }

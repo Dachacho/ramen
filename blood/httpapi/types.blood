@@ -17,6 +17,8 @@ pub struct ServerConfig {
     pub lan_listener: bool = false
     /// Server-wide concurrent SSE subscriber cap (Go: 64).
     pub sse_max_clients: u64 = 64
+    /// Dev-only: mount POST /e2e/release for the scripted E2E provider.
+    pub scripted_e2e: bool = false
 }
 
 /// One SSE subscriber registered by `GET /api/threads/{id}/events`.

@@ -35,6 +35,10 @@ pub struct EngineOptions {
     pub fixed_token: str = ""
     pub mock_enabled: bool = false
     pub mock_models: Vec<types.ModelInfo> = []
+    /// Dev-only deterministic provider used by the E2E harness. Never enabled
+    /// unless the caller passes an explicit option (the `--e2e-scripted` flag).
+    pub scripted_enabled: bool = false
+    pub scripted_extra_provider: str = ""
     pub task_wait_limit_ms: i64 = DEFAULT_TASK_WAIT_LIMIT_MS
     pub cancel_wait_ms: i64 = DEFAULT_CANCEL_WAIT_MS
     pub question_wait_limit_ms: i64 = DEFAULT_QUESTION_WAIT_LIMIT_MS
@@ -302,6 +306,9 @@ pub struct EngineState {
     pub mobile_token: str = ""
     pub mock_enabled: bool = false
     pub mock: MockState
+    pub scripted_enabled: bool = false
+    pub scripted_extra_provider: str = ""
+    pub scripted_released: Vec<str> = []
     pub task_wait_limit_ms: i64 = DEFAULT_TASK_WAIT_LIMIT_MS
     pub cancel_wait_ms: i64 = DEFAULT_CANCEL_WAIT_MS
     pub question_wait_limit_ms: i64 = DEFAULT_QUESTION_WAIT_LIMIT_MS
@@ -389,6 +396,9 @@ pub fn Engine.new(
         mobile: mobile.Manager.new(options.listen_addr.trim().clone()),
         mock_enabled: options.mock_enabled,
         mock,
+        scripted_enabled: options.scripted_enabled,
+        scripted_extra_provider: options.scripted_extra_provider.trim().clone(),
+        scripted_released: [],
         task_wait_limit_ms: options.task_wait_limit_ms,
         cancel_wait_ms: options.cancel_wait_ms,
         question_wait_limit_ms: options.question_wait_limit_ms,
@@ -537,6 +547,21 @@ pub fn Engine.mock_cancels(e: Engine) -> Vec<str> {
 
 pub fn Engine.mock_answered(e: Engine) -> Vec<str> {
     Shared.with_mutex(e.state, { mut st => st.mock.answered.clone() })
+}
+
+pub fn Engine.scripted_enabled(e: Engine) -> bool {
+    Shared.with_mutex(e.state, { mut st => st.scripted_enabled })
+}
+
+/// Dev-only hold release used by the scripted E2E provider.
+pub fn Engine.scripted_release(e: Engine, key: str) {
+    let trimmed = key.trim().clone()
+    Shared.with_mutex(e.state, { mut st => {
+        if !contains_str(st.scripted_released.clone(), trimmed.clone()) {
+            st.scripted_released.push(trimmed.clone())
+        }
+    } })
+    Engine.notify_wake(e)
 }
 
 pub fn Engine.next_id(e: Engine, prefix: str) -> str {

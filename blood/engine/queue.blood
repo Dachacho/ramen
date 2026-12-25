@@ -90,6 +90,7 @@ priv fn queue_publish_state(e: Engine, thread_id: str, state: types.QueueState) 
         let _ = ev_hub_publish_locked(mut st, thread_id.clone(), ev)
         ev_push_app_locked(mut st, types.EngineEvent.Queue { thread_id: thread_id.clone(), state: state.clone() })
     } })
+    Engine.notify_wake(e)
 }
 
 priv fn queue_require_thread(s: store.Store, thread_id: str) needs { sql.Db } fails { EngineError } {

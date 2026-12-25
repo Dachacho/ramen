@@ -30,6 +30,18 @@ pub fn Server.engine(server: Server) -> engine.Engine {
     engine.Engine.share(server.eng)
 }
 
+/// A second Server handle sharing state/engine that serves as the LAN
+/// listener (loopback Host trust disabled). Release with Server.release.
+pub fn Server.as_lan_listener(server: Server) -> Server {
+    let mut_cfg = server.config.clone()
+    mut_cfg.lan_listener = true
+    Server {
+        state: std.sync.Shared.share(server.state),
+        eng: engine.Engine.share(server.eng),
+        config: mut_cfg,
+    }
+}
+
 pub fn Server.is_closed(server: Server) -> bool {
     std.sync.Shared.with_mutex(server.state, { mut st => st.closed })
 }
@@ -694,6 +706,17 @@ pub fn handle_mobile_pair_exchange(server: Server, req: http.Request) -> http.Re
         return no_store(error_response(401, "invalid or expired pairing code"))
     }
     no_store(http.Response.json(200, TokenResponse { token: engine.Engine.effective_mobile_token(server.eng) }))
+}
+
+/// Dev-only hold release for the scripted E2E provider (only reachable when
+/// ServerConfig.scripted_e2e mounted the route).
+pub fn handle_e2e_release(server: Server, req: http.Request) -> http.Response {
+    if !server.config.scripted_e2e {
+        return error_response(404, "not found")
+    }
+    let key = (qparam(req, "key") ?? "").trim().clone()
+    engine.Engine.scripted_release(server.eng, key)
+    http.Response.json(200, OkResponse { ok: true })
 }
 
 pub fn handle_mobile_token_rotate(server: Server, req: http.Request) -> http.Response

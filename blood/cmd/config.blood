@@ -39,6 +39,8 @@ Flags:
   --preview                  render deterministic native UI preview sheets and exit
   --smoke                    run the native UI smoke render and exit
   --capture PREFIX           capture prefix for --preview
+  --e2e-scripted             dev-only: use the deterministic scripted E2E provider
+  --extra-provider NAME      dev-only: register a second scripted provider (-e2e-scripted)
   --version                  print version and exit
   --help                     print this help and exit
 
@@ -66,6 +68,8 @@ pub struct Config {
     pub preview: bool = false
     pub smoke: bool = false
     pub capture_prefix: str = ""
+    pub e2e_scripted: bool = false
+    pub extra_provider: str = ""
     pub show_version: bool = false
     pub show_help: bool = false
     pub secret_flags: Vec<str> = [],
@@ -254,6 +258,8 @@ pub fn parse_config_from(
         preview: false,
         smoke: false,
         capture_prefix: "",
+        e2e_scripted: false,
+        extra_provider: "",
         show_version: false,
         show_help: false,
         secret_flags: [],
@@ -317,6 +323,7 @@ pub fn parse_config_from(
             || name == "project-root"
             || name == "static-root"
             || name == "capture"
+            || name == "extra-provider"
         if is_string_flag {
             let value = match inline {
                 .Some(v) => v,
@@ -360,6 +367,8 @@ pub fn parse_config_from(
                 cfg.static_root = value
             } else if name == "capture" {
                 cfg.capture_prefix = value
+            } else if name == "extra-provider" {
+                cfg.extra_provider = value
             }
             i += 1
             continue
@@ -372,6 +381,7 @@ pub fn parse_config_from(
             || name == "headless"
             || name == "preview"
             || name == "smoke"
+            || name == "e2e-scripted"
         if is_bool_flag {
             let flag_value = match inline {
                 .Some(v) => match parse_bool_value(v) {
@@ -394,6 +404,8 @@ pub fn parse_config_from(
                 cfg.preview = flag_value
             } else if name == "smoke" {
                 cfg.smoke = flag_value
+            } else if name == "e2e-scripted" {
+                cfg.e2e_scripted = flag_value
             }
             i += 1
             continue
@@ -411,6 +423,7 @@ pub fn parse_config_from(
     cfg.claude_bin = cfg.claude_bin.trim().clone()
     cfg.codex_bin = cfg.codex_bin.trim().clone()
     cfg.static_root = expand_home(cfg.static_root.trim().clone(), home)
+    cfg.extra_provider = std.text.ascii_lower_str(cfg.extra_provider.trim())
     cfg.mobile = std.text.ascii_lower_str(cfg.mobile.trim())
     if cfg.mobile.is_empty() {
         cfg.mobile = "off"

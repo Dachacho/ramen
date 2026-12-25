@@ -360,7 +360,7 @@ pub fn Engine.attachment_path(e: Engine, att: store.StoredAttachment) -> Option<
 }
 
 pub fn Engine.provider_known(e: Engine, kind: types.ProviderKind) -> bool {
-    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled || st.scripted_enabled })
     if mock {
         return true
     }
@@ -374,7 +374,7 @@ pub fn Engine.provider_known(e: Engine, kind: types.ProviderKind) -> bool {
 }
 
 pub fn Engine.provider_available(e: Engine, kind: types.ProviderKind) -> bool {
-    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled || st.scripted_enabled })
     ProviderSet.has(e.providers, kind, mock)
 }
 

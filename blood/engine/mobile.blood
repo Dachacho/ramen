@@ -1,5 +1,31 @@
 namespace engine
 
+@derive(Eq, Show)
+pub struct MobileLanTarget {
+    pub ip: str = ""
+    pub port: u16 = 0
+}
+
+/// The active LAN secondary-listener bind target when LAN mode is enabled and
+/// the primary listener is not already a wildcard bind.
+pub fn Engine.mobile_lan_target(e: Engine) -> Option<MobileLanTarget> {
+    Shared.with_mutex(e.state, { mut st => {
+        match mobile.Manager.lan_plan(st.mobile) {
+            .Some(plan) => {
+                if plan.reuse_primary {
+                    .None
+                } else {
+                    .Some(MobileLanTarget {
+                        ip: plan.ip.clone(),
+                        port: plan.requested_port,
+                    })
+                }
+            }
+            .None => .None,
+        }
+    } })
+}
+
 pub fn Engine.get_mobile_status(e: Engine) -> types.MobileStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
     let status = Shared.with_mutex(e.state, { mut st => {
         let stt = mobile.Manager.status(mut st.mobile, true)

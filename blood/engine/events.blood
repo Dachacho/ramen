@@ -79,10 +79,13 @@ pub fn Engine.publish_snapshot_required(e: Engine, thread_id: str, summary: str)
     Shared.with_mutex(e.state, { mut st => {
         let _ = ev_hub_publish_locked(mut st, thread_id.clone(), ev.clone())
     } })
+    Engine.notify_wake(e)
 }
 
 pub fn Engine.publish_plain(e: Engine, thread_id: str, event: types.StreamEvent) -> types.StreamEvent needs { std.sys.Clock } {
-    Shared.with_mutex(e.state, { mut st => ev_hub_publish_locked(mut st, thread_id, event.clone()) })
+    let out = Shared.with_mutex(e.state, { mut st => ev_hub_publish_locked(mut st, thread_id, event.clone()) })
+    Engine.notify_wake(e)
+    out
 }
 
 priv fn ev_utf16_units(text: str) -> i64 {
@@ -293,7 +296,7 @@ pub fn Engine.publish_turn_event(
     turn_id: str,
     event_in: types.StreamEvent,
 ) -> types.StreamEvent needs { std.sys.Clock } {
-    Shared.with_mutex(e.state, { mut st => {
+    let out = Shared.with_mutex(e.state, { mut st => {
         if st.closed || st.deleted.contains_str(thread_id) {
             return event_in.clone()
         }
@@ -318,10 +321,21 @@ pub fn Engine.publish_turn_event(
             .None => ev_hub_publish_locked(mut st, thread_id, mut_ev.clone()),
         }
     } })
+    Engine.notify_wake(e)
+    out
 }
 
 pub fn Engine.poll_events(e: Engine, thread_id: str, after_seq: i64, limit: u64) -> EventBatch needs { std.sys.Clock } {
     Shared.with_mutex(e.state, { mut st => {
+        if st.deleted.contains_str(thread_id.clone()) {
+            // A deleted thread has no hub; do not synthesize snapshot_required
+            // for stale subscribers (it would trigger a 404 detail refetch).
+            return EventBatch {
+                thread_id: thread_id.clone(),
+                latest_seq: after_seq,
+                next_cursor: after_seq,
+            }
+        }
         let hub = ev_take_hub(mut st, thread_id)
         let batch = EventBatch {
             thread_id: thread_id.clone(),

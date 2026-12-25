@@ -24,6 +24,11 @@ export class Daemon {
     this.extraArgs = extraArgs;
     this.dir = mkdtempSync(join(tmpdir(), 'acp-e2e-blood-'));
     this.db = join(this.dir, 'state.db');
+    // Isolated HOME outside tmpdir: image preview roots reject a root that is
+    // an ancestor of HOME, matching the Go fixture (which uses the real HOME).
+    const homeBase = join(REPO_ROOT, '.tmp', 'blood', 'e2e-homes');
+    mkdirSync(homeBase, { recursive: true });
+    this.home = mkdtempSync(join(homeBase, 'home-'));
     this.workspace = join(this.dir, 'workspace');
     mkdirSync(this.workspace, { recursive: true });
     writeFileSync(join(this.workspace, 'README.md'), '# e2e workspace\n');
@@ -56,13 +61,13 @@ export class Daemon {
   #spawnOnce() {
     const addr = `127.0.0.1:${this.port}`;
     const proc = spawn(SERVER_BIN, [
-      '--headless', '--no-auth', '--auto-opencode=false',
+      '--headless', '--no-auth', '--auto-opencode=false', '--e2e-scripted',
       '--static-root', STATIC_ROOT,
       '-db', this.db, '-addr', addr, '-project-root', this.workspace,
       ...this.extraArgs,
     ], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, HOME: this.dir },
+      env: { ...process.env, HOME: this.home },
     });
     this.proc = proc;
     this.exited = new Promise((resolve) => proc.once('exit', (code, signal) => resolve({ code, signal })));
@@ -113,6 +118,16 @@ export class Daemon {
   }
 }
 
+async function waitAppReady(page) {
+  await expect(page.locator('#sidebar')).toBeVisible();
+  await expect(page.locator('#newThreadBtn')).toBeVisible();
+  // The Blood static shell can finish loading before the async boot requests
+  // (health/models/prefs/threads/projects) settle; wait for them so tests do
+  // not click New thread while boot is still about to clear the draft.
+  await expect(page.locator('#settingsBtn')).toHaveClass(/is-live/);
+  await page.waitForLoadState('networkidle');
+}
+
 export const test = base.extend({
   daemonArgs: [[], { option: true }],
   daemon: async ({ daemonArgs }, use, testInfo) => {
@@ -126,6 +141,7 @@ export const test = base.extend({
         await testInfo.attach('ramen-blood.log', { body: daemon.logs.join('\n'), contentType: 'text/plain' });
       }
       rmSync(daemon.dir, { recursive: true, force: true });
+      rmSync(daemon.home, { recursive: true, force: true });
     }
   },
   errors: async ({ page }, use) => {
@@ -156,11 +172,16 @@ export const test = base.extend({
     await page.addInitScript((cwd) => {
       try { localStorage.setItem('ramen.cwd', cwd); } catch { /* ignore */ }
     }, daemon.workspace);
+    const originalReload = page.reload.bind(page);
+    page.reload = async (...args) => {
+      const result = await originalReload(...args);
+      await waitAppReady(page);
+      return result;
+    };
     const app = {
       async open() {
         await page.goto(daemon.url + '/');
-        await expect(page.locator('#sidebar')).toBeVisible();
-        await expect(page.locator('#newThreadBtn')).toBeVisible();
+        await waitAppReady(page);
         errors.expectNone();
       },
       async newThread(prompt) {

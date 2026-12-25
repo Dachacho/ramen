@@ -214,6 +214,11 @@ priv fn turn_cancel_provider_for(e: Engine, thread_id: str, kind: types.Provider
         } })
         return
     }
+    let scripted = Shared.with_mutex(e.state, { mut st => st.scripted_enabled })
+    if scripted {
+        // Scripted turns poll the shared cancelled flag themselves.
+        return
+    }
     match kind {
         .Opencode => match e.providers.opencode {
             .Some(op) => {
@@ -450,7 +455,10 @@ priv fn turn_send(
 ) -> types.SendResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
     fails { types.ProviderError } {
     let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
-    if mock {
+    let scripted = Shared.with_mutex(e.state, { mut st => st.scripted_enabled })
+    if scripted {
+        scripted_send(e, kind, params, emit)?
+    } else if mock {
         mock_send(e, kind, params, recover_context, emit)?
     } else {
         provider_send_real(e, kind, params, recover_context, busy, emit)?
@@ -542,6 +550,9 @@ priv fn turn_finish_terminal(
         }
         true
     } })
+    if published_ok {
+        Engine.notify_wake(e)
+    }
     published_ok
 }
 
@@ -806,6 +817,7 @@ pub fn emit_live_event(
             }
         }
     } })
+    Engine.notify_wake(e)
 }
 
 pub fn turn_drain_side_effects(
