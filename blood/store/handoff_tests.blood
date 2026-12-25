@@ -1,0 +1,361 @@
+namespace store
+
+priv fn repeat_text(part: str, count: u64) -> str {
+    let out = "";
+    let i = 0u64;
+    while i < count {
+        out.push(part);
+        i += 1u64
+    }
+    out
+}
+
+test "handoff fresh and delta modes, reports, and cursor isolation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("handoff-modes")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/work")?;
+
+            let empty = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert empty.mode == "fresh";
+            assert empty.total == 0i64;
+            assert empty.included == 0i64;
+            assert empty.dropped == 0i64;
+            assert !empty.anchor_pinned;
+            assert empty.chars == 0i64;
+            assert empty.approx_tokens == 0i64;
+            assert empty.text == "";
+            assert s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)? == "";
+
+            match (try s.preview_delta_handoff("thr_missing", types.ProviderKind.Opencode, 0i64)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.preview_delta_handoff("  ", types.ProviderKind.Opencode, 0i64)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Invalid { .. },
+            }
+
+            let _ = append_user(s, th.id, "first question")?;
+            let _ = append_assistant(s, th.id, "first answer")?;
+            let _ = append_user(s, th.id, "second question")?;
+
+            let fresh = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert fresh.mode == "fresh";
+            assert fresh.total == 3i64;
+            assert fresh.included == 3i64;
+            assert fresh.dropped == 0i64;
+            assert !fresh.anchor_pinned;
+            assert fresh.text.contains("<context_handoff>");
+            assert fresh.text.contains("</context_handoff>");
+            assert fresh.text.contains("[user] first question");
+            assert fresh.text.contains("[assistant] first answer");
+            assert fresh.text.contains("[user] second question");
+            assert !fresh.text.contains("earlier context truncated");
+            let fresh_chars = std.text.char_count(fresh.text).to_i64();
+            assert fresh.chars == fresh_chars;
+            assert fresh.chars <= DEFAULT_HANDOFF_CHARS;
+            assert fresh.approx_tokens == (fresh.chars + 3i64) / 4i64;
+            assert s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)? == fresh.text;
+
+            // Delta only includes messages after the provider's synced cursor.
+            s.set_provider_session(th.id, types.ProviderKind.Opencode, "ses_1")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Opencode, 2i64)?;
+            let delta = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert delta.mode == "delta";
+            assert delta.total == 1i64;
+            assert delta.included == 1i64;
+            assert delta.text.contains("second question");
+            assert !delta.text.contains("first question");
+            assert !delta.text.contains("first answer");
+            assert s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)? == delta.text;
+            // Preview has no side effects on the cursor.
+            assert s.get_provider_session(th.id, types.ProviderKind.Opencode)?.1 == 2i64;
+
+            s.set_synced_seq(th.id, types.ProviderKind.Opencode, 3i64)?;
+            let caught_up = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert caught_up.mode == "delta";
+            assert caught_up.total == 0i64;
+            assert caught_up.text == "";
+            assert s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)? == "";
+
+            // Another provider has no cursor/session: fresh full transcript.
+            let other_provider = s.preview_delta_handoff(th.id, types.ProviderKind.Acp, 0i64)?;
+            assert other_provider.mode == "fresh";
+            assert other_provider.total == 3i64;
+            assert other_provider.text.contains("first question");
+            assert other_provider.text.contains("second question");
+
+            // Clearing the cached session forces a fresh full handoff even with cursor kept.
+            s.clear_provider_sessions(types.ProviderKind.Opencode)?;
+            let after_clear = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert after_clear.mode == "fresh";
+            assert after_clear.total == 3i64;
+            assert after_clear.text.contains("first question");
+            // Empty session id explicitly set also forces fresh while preserving cursor.
+            s.set_synced_seq(th.id, types.ProviderKind.Opencode, 2i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Opencode, "   ")?;
+            let blank_session = s.preview_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert blank_session.mode == "fresh";
+            assert blank_session.total == 3i64;
+        }
+    }
+}
+
+test "handoff budgets, anchor pinning, tiny caps, and unicode" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("handoff-budget")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let long_oldest = repeat_text("old-context ", 20);
+
+            // Truncates oldest to fit budget (anchor skipped when below its minimum).
+            let t1 = new_thread(s, "/t1")?;
+            let _ = append_user(s, t1.id, long_oldest)?;
+            let _ = append_assistant(s, t1.id, "brand new answer")?;
+            let r1 = s.preview_delta_handoff(t1.id, types.ProviderKind.Opencode, 120i64)?;
+            assert r1.text.contains("brand new answer");
+            assert r1.text.contains("[...earlier context truncated]");
+            assert r1.text.contains("<context_handoff>");
+            assert r1.text.contains("</context_handoff>");
+            assert !r1.text.contains("old-context");
+            assert r1.chars <= 120i64;
+            assert r1.chars == std.text.char_count(r1.text).to_i64();
+            assert r1.total == 2i64;
+            assert r1.dropped > 0i64;
+            assert r1.included + r1.dropped == r1.total;
+            assert !r1.anchor_pinned;
+            assert s.build_delta_handoff(t1.id, types.ProviderKind.Opencode, 120i64)? == r1.text;
+
+            // Keeps several newest messages when the oldest are dropped.
+            let t2 = new_thread(s, "/t2")?;
+            let _ = append_user(s, t2.id, long_oldest)?;
+            let _ = append_user(s, t2.id, "older-message-0001")?;
+            let _ = append_user(s, t2.id, "middle-message-001")?;
+            let _ = append_user(s, t2.id, "newest-message-001")?;
+            let r2 = s.preview_delta_handoff(t2.id, types.ProviderKind.Opencode, 121i64)?;
+            assert r2.text.contains("middle-message-001");
+            assert r2.text.contains("newest-message-001");
+            assert r2.text.contains("[...earlier context truncated]");
+            assert !r2.text.contains("old-context");
+            assert !r2.text.contains("older-message-0001");
+            assert r2.chars <= 121i64;
+            assert r2.included + r2.dropped == r2.total;
+
+            // Tiny budget stays within the cap and drops the marker if it cannot fit.
+            let t3 = new_thread(s, "/t3")?;
+            let _ = append_user(s, t3.id, repeat_text("héllo ", 100))?;
+            let r3 = s.preview_delta_handoff(t3.id, types.ProviderKind.Opencode, 40i64)?;
+            assert r3.chars <= 40i64;
+            assert r3.chars == std.text.char_count(r3.text).to_i64();
+            assert std.bytes.is_valid_utf8(std.bytes.of_str(r3.text));
+            assert !r3.text.contains("[...earlier context truncated]");
+
+            // A single oversized message is clipped on a rune boundary with marker.
+            let t4 = new_thread(s, "/t4")?;
+            let _ = append_user(s, t4.id, repeat_text("héllo ", 100))?;
+            let r4 = s.preview_delta_handoff(t4.id, types.ProviderKind.Opencode, 90i64)?;
+            assert r4.text.contains("[...earlier context truncated]");
+            assert r4.text.contains("héllo");
+            assert r4.chars <= 90i64;
+            assert std.bytes.is_valid_utf8(std.bytes.of_str(r4.text));
+
+            // Default budget keeps a short transcript and adds no marker.
+            let t5 = new_thread(s, "/t5")?;
+            let _ = append_user(s, t5.id, "a short question")?;
+            let _ = append_assistant(s, t5.id, "a short answer")?;
+            let r5 = s.preview_delta_handoff(t5.id, types.ProviderKind.Opencode, 0i64)?;
+            assert r5.text.contains("a short question");
+            assert r5.text.contains("a short answer");
+            assert !r5.text.contains("earlier context truncated");
+            assert r5.chars <= 16000i64;
+            assert r5.total == 2i64;
+            assert r5.included == 2i64;
+            assert r5.dropped == 0i64;
+
+            // Anchor pinning: first unseen user message stays above the marker.
+            let filler = repeat_text("x", 300);
+            let t6 = new_thread(s, "/t6")?;
+            let _ = append_user(s, t6.id, "ORIGINAL TASK: fix the login bug")?;
+            let f = 0u64;
+            while f < 10u64 {
+                let _ = append_assistant(s, t6.id, filler)?;
+                f += 1u64
+            }
+            let _ = append_assistant(s, t6.id, "newest-answer")?;
+            let pinned = s.preview_delta_handoff(t6.id, types.ProviderKind.Opencode, 1200i64)?;
+            assert pinned.text.contains("ORIGINAL TASK");
+            assert pinned.text.contains("[...earlier context truncated]");
+            assert pinned.text.contains("newest-answer");
+            assert pinned.anchor_pinned;
+            assert pinned.chars <= 1200i64;
+            let task_at = pinned.text.find("TASK") ?? 0u64;
+            let marker_at = pinned.text.find("[...earlier context truncated]") ?? 0u64;
+            assert task_at < marker_at;
+            assert pinned.total == 12i64;
+            assert pinned.included + pinned.dropped == pinned.total;
+            assert pinned.dropped > 0i64;
+
+            // Oversized task is clipped to a quarter of the budget with an ellipsis.
+            let t7 = new_thread(s, "/t7")?;
+            let _ = append_user(s, t7.id, "BIG TASK ${repeat_text("y", 2000)}")?;
+            let f7 = 0u64;
+            while f7 < 10u64 {
+                let _ = append_assistant(s, t7.id, filler)?;
+                f7 += 1u64
+            }
+            let _ = append_assistant(s, t7.id, "newest-answer")?;
+            let big = s.preview_delta_handoff(t7.id, types.ProviderKind.Opencode, 1200i64)?;
+            assert big.text.contains("BIG TASK");
+            assert big.text.contains("…");
+            assert big.text.contains("newest-answer");
+            assert big.anchor_pinned;
+            assert big.chars <= 1200i64;
+
+            // Too-small anchor window skips pinning even when truncated.
+            let t8 = new_thread(s, "/t8")?;
+            let _ = append_user(s, t8.id, "PINNED? task text")?;
+            let f8 = 0u64;
+            while f8 < 20u64 {
+                let _ = append_assistant(s, t8.id, repeat_text("z", 100))?;
+                f8 += 1u64
+            }
+            let _ = append_assistant(s, t8.id, "newest-answer")?;
+            let small = s.preview_delta_handoff(t8.id, types.ProviderKind.Opencode, 100i64)?;
+            assert !small.anchor_pinned;
+            assert !small.text.contains("PINNED?");
+            assert small.text.contains("[...earlier context truncated]");
+            assert small.text.contains("newest-answer");
+            assert small.chars <= 100i64;
+        }
+    }
+}
+
+test "history recovery prefix, non-overlap with delta, and shared budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("handoff-history")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/history")?;
+            let _ = append_user(s, th.id, "turn one question")?;
+            let answer = append_assistant(s, th.id, "turn one answer")?;
+            let _ = append_user(s, th.id, "turn two question")?;
+            let _ = append_assistant(s, th.id, "turn two answer")?;
+            let _ = append_user(s, th.id, "turn three question")?;
+
+            // up_to_seq zero returns empty, missing thread is NotFound.
+            assert s.build_history_handoff(th.id, 0i64, 0i64)? == "";
+            match (try s.build_history_handoff("thr_missing", 2i64, 0i64)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Error.NotFound,
+            }
+            match (try s.build_history_handoff("   ", 2i64, 0i64)) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e is Error.Invalid { .. },
+            }
+
+            let history = s.build_history_handoff(th.id, answer.seq, 0i64)?;
+            assert history.contains("turn one question");
+            assert history.contains("turn one answer");
+            assert !history.contains("turn two question");
+            assert std.text.char_count(history).to_i64() <= 16000i64;
+
+            // Codex and Claude missing-session recovery prefix never overlaps delta.
+            s.set_provider_session(th.id, types.ProviderKind.Codex, "cx_1")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Codex, 2i64)?;
+            s.set_provider_session(th.id, types.ProviderKind.Claude, "cl_1")?;
+            s.set_synced_seq(th.id, types.ProviderKind.Claude, 2i64)?;
+            for provider in [types.ProviderKind.Codex, types.ProviderKind.Claude] {
+                let delta = s.build_delta_handoff(th.id, provider, 0i64)?;
+                assert delta.contains("turn two question");
+                assert delta.contains("turn two answer");
+                assert delta.contains("turn three question");
+                assert !delta.contains("turn one question");
+                assert !delta.contains("turn one answer");
+                let prefix = s.build_history_handoff(th.id, 2i64, 0i64)?;
+                assert prefix.contains("turn one question");
+                assert prefix.contains("turn one answer");
+                assert !prefix.contains("turn two question");
+                assert !prefix.contains("turn two answer");
+                assert !prefix.contains("turn three question");
+            }
+
+            // Shared 16,000-char budget: recovery gets only what delta did not use.
+            let big = new_thread(s, "/big-recovery")?;
+            let _ = append_user(s, big.id, repeat_text("old-context ", 1000))?;
+            let _ = append_assistant(s, big.id, repeat_text("old-answer ", 400))?;
+            let _ = append_user(s, big.id, "latest question")?;
+            s.set_provider_session(big.id, types.ProviderKind.Codex, "cx_big")?;
+            s.set_synced_seq(big.id, types.ProviderKind.Codex, 2i64)?;
+            let delta_big = s.build_delta_handoff(big.id, types.ProviderKind.Codex, 0i64)?;
+            let delta_chars = std.text.char_count(delta_big).to_i64();
+            let recovery_budget = DEFAULT_HANDOFF_CHARS - delta_chars;
+            assert recovery_budget > 0i64;
+            let recovery = s.build_history_handoff(big.id, 2i64, recovery_budget)?;
+            let recovery_chars = std.text.char_count(recovery).to_i64();
+            assert recovery_chars <= recovery_budget;
+            assert delta_chars + recovery_chars <= DEFAULT_HANDOFF_CHARS;
+            assert recovery.contains("[...earlier context truncated]");
+            assert recovery.contains("old-answer");
+            assert recovery.contains("…");
+            assert !recovery.contains("latest question");
+            assert !delta_big.contains("old-answer");
+
+            // Bounds prefix to newest messages.
+            let bounded = new_thread(s, "/bounded-history")?;
+            let _ = append_user(s, bounded.id, repeat_text("old ", 80))?;
+            let last = append_assistant(s, bounded.id, "newest answer")?;
+            let bounded_prefix = s.build_history_handoff(bounded.id, last.seq, 120i64)?;
+            assert bounded_prefix.contains("newest answer");
+            assert bounded_prefix.contains("[...earlier context truncated]");
+            assert std.text.char_count(bounded_prefix).to_i64() <= 120i64;
+        }
+    }
+}
+
+test "subagent cards render as compact lines in handoff" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("handoff-cards")?;
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.r#test.TempDir.path(dir), "state.db");
+        provide { sql.sqlite.Open(path, .{}) } {
+            let s = open(path)?;
+            let th = new_thread(s, "/cards")?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.System,
+                content: r#"{"kind":"subagent","taskId":"task_1","title":"Audit","status":"running","summary":"partial"}"#,
+            })?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.System,
+                content: r#"{"kind":"subagent","taskId":"task_1","title":"Audit","status":"done","summary":" all good "}"#,
+            })?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.System,
+                content: "plain note",
+            })?;
+            let _ = s.append_message(AppendMessageParams {
+                thread_id: th.id.clone(),
+                role: types.MessageRole.System,
+                content: r#"{"kind":"subagent",broken"#,
+            })?;
+            let _ = append_assistant(s, th.id, "final answer")?;
+            let text = s.build_delta_handoff(th.id, types.ProviderKind.Opencode, 0i64)?;
+            assert text.contains("[subagent] Audit (task_1): running");
+            assert !text.contains("partial");
+            assert text.contains("[subagent] Audit (task_1): done\nall good");
+            assert text.contains("[system] plain note");
+            assert text.contains("[system] {\"kind\":\"subagent\",broken");
+            assert text.contains("[assistant] final answer");
+        }
+    }
+}

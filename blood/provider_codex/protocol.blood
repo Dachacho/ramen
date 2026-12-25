@@ -1,0 +1,814 @@
+namespace provider_codex
+
+// Pure Codex protocol normalization helpers. Everything in this file is
+// deterministic and capability-free so it can be unit tested without spawning
+// a process.
+
+pub struct ModelSelection {
+    pub model: str = ""
+    pub effort: str = ""
+}
+
+@derive(Copy)
+pub struct RateWindow {
+    pub used_percent: f64 = 0.0
+    pub window_duration_mins: i64 = 0
+    pub resets_at: i64 = 0
+}
+
+pub struct RateLimits {
+    pub plan_type: str = ""
+    pub primary: Option<RateWindow> = .None
+    pub secondary: Option<RateWindow> = .None
+}
+
+@derive(Copy)
+pub struct TokenUsage {
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cached_input_tokens: i64 = 0
+    pub cache_write_input_tokens: i64 = 0
+    pub reasoning_output_tokens: i64 = 0
+    pub total_tokens: i64 = 0
+}
+
+pub struct UsageParse {
+    pub last: TokenUsage = TokenUsage {}
+    pub total: TokenUsage = TokenUsage {}
+    pub context_window: i64 = 0
+}
+
+pub struct IncomingFrame {
+    pub has_id: bool = false
+    pub id_number: Option<u64> = .None
+    pub id_raw: str = ""
+    pub method: str = ""
+    pub is_server_request: bool = false
+    pub has_result: bool = false
+    pub result: str = ""
+    pub is_error: bool = false
+    pub error_message: str = ""
+    pub error_code: i64 = 0
+}
+
+pub struct ModelPage {
+    pub models: Vec<types.ModelInfo> = []
+    pub next_cursor: str = ""
+}
+
+/// Split a picker selection of the form `<model>#effort=<level>`.
+pub fn parse_model_selection(selection: str) -> ModelSelection {
+    let idx: u64 = try {
+        std.text.find(selection, "#effort=")?
+    } catch {
+        std.NotFound { .. } => return ModelSelection { model: selection.clone(), effort: "" }
+    }
+    let model_view: view str = selection[0..idx]
+    let effort_view: view str = selection[idx + 8..]
+    let model: str = model_view.to_owned()
+    let effort: str = effort_view.to_owned()
+    ModelSelection { model: model, effort: effort }
+}
+
+/// Parse the version line printed by `codex --version` (`codex-cli 0.164.0`).
+pub fn parse_codex_version(text: str) -> Vec<u64> {
+    let trimmed = std.text.trim(text)
+    let prefix = "codex-cli "
+    if !trimmed.starts_with(prefix) { return [] }
+    let rest_view: view str = trimmed[prefix.len()..]
+    let rest: str = rest_view.to_owned()
+    let parts = rest.split(" ")
+    if parts.is_empty() { return [] }
+    let token: str = parts[0]
+    let version_parts = token.split(".")
+    let out: Vec<u64> = []
+    for part in version_parts {
+        if part.is_empty() { return [] }
+        let n = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed { .. } => return [],
+            std.Overflow { .. } => return [],
+        }
+        out.push(n)
+    }
+    out
+}
+
+pub fn version_newer(a: Vec<u64>, b: Vec<u64>) -> bool {
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let av = if i < a.len() { a[i] } else { 0u64 }
+        let bv = if i < b.len() { b[i] } else { 0u64 }
+        if av > bv { return true }
+        if av < bv { return false }
+    }
+    false
+}
+
+/// Pick the Codex binary from the override, PATH candidate and macOS app
+/// bundle candidate. The override always wins when present; otherwise the
+/// newer semantic version wins and ties keep the PATH copy.
+pub fn choose_codex_binary(
+    override_bin: str,
+    path_bin: str,
+    bundle_bin: str,
+    path_version: Vec<u64>,
+    bundle_version: Vec<u64>,
+) -> str {
+    let o = std.text.trim(override_bin)
+    if !o.is_empty() { return o.clone() }
+    if path_bin.is_empty() { return bundle_bin.clone() }
+    if bundle_bin.is_empty() || path_bin == bundle_bin { return path_bin.clone() }
+    if version_newer(bundle_version, path_version) { bundle_bin.clone() } else { path_bin.clone() }
+}
+
+/// The only resume failure safe to recover from: CLI 0.164 reports
+/// `no rollout found for thread id <id>` for a deleted/archived/never-saved
+/// thread. Broader "not found" phrases must surface instead of silently
+/// starting a new thread.
+pub fn is_missing_session_message(message: str) -> bool {
+    ascii_lower(message).contains("no rollout found for thread id")
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut out, s)
+    out.into_str() ?? ""
+}
+
+fn first_nonempty(a: str, b: str) -> str {
+    if !std.text.trim(a).is_empty() { return a.clone() }
+    if !std.text.trim(b).is_empty() { return b.clone() }
+    ""
+}
+
+fn first_nonempty3(a: str, b: str, c: str) -> str {
+    let ab = first_nonempty(a, b)
+    if !ab.is_empty() { return ab }
+    if !std.text.trim(c).is_empty() { return c.clone() }
+    ""
+}
+
+// ── DocNode convenience ─────────────────────────────────────────────────────
+
+pub fn node_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn node_bool(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+pub fn node_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    match node.get(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+pub fn node_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    match node.get(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn node_f64(node: std.json.DocNode, key: str) -> Option<f64> {
+    match node.get(key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+// ── Frame parsing ───────────────────────────────────────────────────────────
+
+pub fn parse_incoming_frame(line: str) -> IncomingFrame fails { types.ProviderError } {
+    let doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => fail types.ProviderError.new(.Protocol, "Codex response is not valid JSON")
+    }
+    let root = doc.root()
+    let frame = IncomingFrame {}
+    let id_node = root.get("id")
+    if id_node is .Some(idn) {
+        frame.has_id = true
+        frame.id_raw = std.text.from_utf8_lossy(idn.raw_bytes())
+        frame.id_number = idn.as_u64()
+    }
+    frame.method = node_str(root, "method")
+    frame.is_server_request = frame.has_id && !frame.method.is_empty()
+    let result_node = root.get("result")
+    if result_node is .Some(res) {
+        frame.has_result = true
+        frame.result = std.text.from_utf8_lossy(res.raw_bytes())
+    }
+    let err_node = root.get("error")
+    if err_node is .Some(err) {
+        frame.is_error = true
+        frame.error_code = node_i64(err, "code").unwrap_or(0)
+        let msg = node_str(err, "message")
+        if msg.is_empty() {
+            frame.error_message = err.as_str().unwrap_or("Codex request failed")
+        } else {
+            frame.error_message = msg
+        }
+    }
+    frame
+}
+
+pub fn delta_method(method: str) -> bool {
+    match method {
+        "item/agentMessage/delta" => true,
+        "item/reasoning/summaryTextDelta" => true,
+        "item/reasoning/textDelta" => true,
+        _ => false,
+    }
+}
+
+pub fn critical_notification(method: str) -> bool {
+    match method {
+        "item/agentMessage/delta" => true,
+        "item/reasoning/summaryTextDelta" => true,
+        "item/reasoning/textDelta" => true,
+        "item/started" => true,
+        "item/completed" => true,
+        "thread/tokenUsage/updated" => true,
+        "thread/status/changed" => true,
+        "error" => true,
+        "turn/completed" => true,
+        _ => false,
+    }
+}
+
+pub fn pre_turn_terminal(method: str) -> bool {
+    match method {
+        "error" => true,
+        "thread/status/changed" => true,
+        "turn/completed" => true,
+        _ => false,
+    }
+}
+
+pub fn frame_method(line: str) -> str {
+    let doc = std.json.Doc.parse(line) ?? return ""
+    return node_str(doc.root(), "method")
+}
+
+pub fn frame_turn_id(line: str) -> str {
+    let doc = std.json.Doc.parse(line) ?? return ""
+    let root = doc.root()
+    let params = match root.get("params") {
+        .Some(p) => p,
+        .None => return "",
+    }
+    let direct = node_str(params, "turnId")
+    if !direct.is_empty() { return direct }
+    match params.get("turn") {
+        .Some(turn) => node_str(turn, "id"),
+        .None => "",
+    }
+}
+
+struct DeltaPayload {
+    thread_id: str = ""
+    turn_id: str = ""
+    item_id: str = ""
+    delta: str = ""
+    content_index: Option<u64> = .None
+    summary_index: Option<u64> = .None
+}
+
+fn parse_delta_payload(line: str) -> Option<DeltaPayload> {
+    let doc = std.json.Doc.parse(line) ?? return .None
+    let root = doc.root()
+    let params = root.get("params") ?? return .None
+    return .Some(DeltaPayload {
+        thread_id: node_str(params, "threadId"),
+        turn_id: node_str(params, "turnId"),
+        item_id: node_str(params, "itemId"),
+        delta: node_str(params, "delta"),
+        content_index: node_u64(params, "contentIndex"),
+        summary_index: node_u64(params, "summaryIndex"),
+    })
+}
+
+/// Coalesce two adjacent streaming deltas for the same item, preserving the
+/// exact wire payload fields Codex uses. Returns `.None` when the frames are
+/// not mergeable.
+pub fn merge_delta_raw(prev_raw: str, next_raw: str, method: str) -> Option<str> {
+    let prev = parse_delta_payload(prev_raw) ?? return .None
+    let next = parse_delta_payload(next_raw) ?? return .None
+    if prev.thread_id != next.thread_id || prev.turn_id != next.turn_id || prev.item_id != next.item_id {
+        return .None
+    }
+    let delta = prev.delta.clone()
+    delta.push(next.delta)
+    let out = "{\"method\":"; out.push(json_quote(method))
+    out.push(",\"params\":{\"threadId\":"); out.push(json_quote(prev.thread_id))
+    out.push(",\"turnId\":"); out.push(json_quote(prev.turn_id))
+    out.push(",\"itemId\":"); out.push(json_quote(prev.item_id))
+    out.push(",\"delta\":"); out.push(json_quote(delta))
+    if prev.content_index is .Some(ci) {
+        out.push(",\"contentIndex\":"); out.push_u64(ci)
+    }
+    if prev.summary_index is .Some(si) {
+        out.push(",\"summaryIndex\":"); out.push_u64(si)
+    }
+    out.push("}}")
+    .Some(out)
+}
+
+// ── Auth, threads, models ───────────────────────────────────────────────────
+
+pub fn parse_account_type(result_json: str) -> str {
+    let doc = std.json.Doc.parse(result_json) ?? return ""
+    let root = doc.root()
+    match root.get("account") {
+        .Some(account) => node_str(account, "type"),
+        .None => "",
+    }
+}
+
+pub fn parse_thread_id(result_json: str) -> str {
+    let doc = std.json.Doc.parse(result_json) ?? return ""
+    let root = doc.root()
+    match root.get("thread") {
+        .Some(thread) => node_str(thread, "id"),
+        .None => "",
+    }
+}
+
+pub fn parse_turn_id(result_json: str) -> str {
+    let doc = std.json.Doc.parse(result_json) ?? return ""
+    let root = doc.root()
+    match root.get("turn") {
+        .Some(turn) => node_str(turn, "id"),
+        .None => "",
+    }
+}
+
+pub fn parse_model_page(result_json: str) -> ModelPage fails { types.ProviderError } {
+    let doc = try {
+        std.json.Doc.parse(result_json)?
+    } catch {
+        std.json.Bad { .. } => fail types.ProviderError.new(.Protocol, "Codex model/list result is not valid JSON")
+    }
+    let root = doc.root()
+    let page = ModelPage { next_cursor: node_str(root, "nextCursor") }
+    let data_node = match root.get("data") {
+        .Some(d) => d,
+        .None => return page,
+    }
+    let it = data_node.elems()
+    while it.next(data_node) is .Some(entry) {
+        let hidden = node_bool(entry, "hidden")
+        let model = node_str(entry, "model")
+        if hidden || model.is_empty() { continue }
+        let info = types.ModelInfo {
+            provider: types.ProviderKind.Codex,
+            id: model,
+            label: node_str(entry, "displayName"),
+            default_effort: node_str(entry, "defaultReasoningEffort"),
+        }
+        if info.label.is_empty() { info.label = info.id.clone() }
+        match entry.get("supportedReasoningEfforts") {
+            .Some(efforts) => {
+                let eit = efforts.elems()
+                while eit.next(efforts) is .Some(option) {
+                    let effort = node_str(option, "reasoningEffort")
+                    if !effort.is_empty() { info.reasoning_efforts.push(effort) }
+                }
+            }
+            .None => {}
+        }
+        page.models.push(info)
+    }
+    page
+}
+
+// ── Usage / quota ───────────────────────────────────────────────────────────
+
+fn parse_breakdown(node: std.json.DocNode) -> TokenUsage {
+    TokenUsage {
+        input_tokens: node_i64(node, "inputTokens").unwrap_or(0),
+        output_tokens: node_i64(node, "outputTokens").unwrap_or(0),
+        cached_input_tokens: node_i64(node, "cachedInputTokens").unwrap_or(0),
+        cache_write_input_tokens: node_i64(node, "cacheWriteInputTokens").unwrap_or(0),
+        reasoning_output_tokens: node_i64(node, "reasoningOutputTokens").unwrap_or(0),
+        total_tokens: node_i64(node, "totalTokens").unwrap_or(0),
+    }
+}
+
+pub fn parse_usage_update(params: std.json.DocNode) -> UsageParse {
+    let token_usage = params.get("tokenUsage") ?? return UsageParse {}
+    let last = match token_usage.get("last") {
+        .Some(n) => parse_breakdown(n),
+        .None => TokenUsage {},
+    }
+    let total = match token_usage.get("total") {
+        .Some(n) => parse_breakdown(n),
+        .None => TokenUsage {},
+    }
+    return UsageParse {
+        last: last,
+        total: total,
+        context_window: node_i64(token_usage, "modelContextWindow").unwrap_or(0),
+    }
+}
+
+pub fn parse_rate_limits(node: std.json.DocNode) -> RateLimits {
+    return RateLimits {
+        plan_type: node_str(node, "planType"),
+        primary: parse_rate_window(node.get("primary")),
+        secondary: parse_rate_window(node.get("secondary")),
+    }
+}
+
+fn parse_rate_window(opt: Option<std.json.DocNode>) -> Option<RateWindow> {
+    let n = match opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n.is_null() { return .None }
+    return .Some(RateWindow {
+        used_percent: node_f64(n, "usedPercent").unwrap_or(0.0),
+        window_duration_mins: node_i64(n, "windowDurationMins").unwrap_or(0),
+        resets_at: node_i64(n, "resetsAt").unwrap_or(0),
+    })
+}
+
+pub fn parse_rate_limits_notification(params: std.json.DocNode, fetched_at: i64) -> Option<types.QuotaSnapshot> {
+    let node = match params.get("rateLimits") {
+        .Some(n) => n,
+        .None => params,
+    }
+    let limits = parse_rate_limits(node)
+    return quota_from_rate_limits(limits, fetched_at)
+}
+
+pub fn parse_rate_limits_read(result_json: str, fetched_at: i64) -> Option<types.QuotaSnapshot> {
+    let doc = std.json.Doc.parse(result_json) ?? return .None
+    let root = doc.root()
+    if root.get("rateLimits") is .Some(limits_node) {
+        let limits = parse_rate_limits(limits_node)
+        if limits.primary is .Some(_) || limits.secondary is .Some(_) {
+            return quota_from_rate_limits(limits, fetched_at)
+        }
+    }
+    let by_id = match root.get("rateLimitsByLimitId") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if by_id.get("codex") is .Some(codex_node) {
+        let limits = parse_rate_limits(codex_node)
+        if limits.primary is .Some(_) || limits.secondary is .Some(_) {
+            return quota_from_rate_limits(limits, fetched_at)
+        }
+    }
+    let keys: Vec<str> = []
+    let it = by_id.fields()
+    while it.next(by_id) is .Some(field) {
+        keys.push(field.key_str())
+    }
+    keys.sort()
+    for key in keys {
+        if key == "codex" { continue }
+        if by_id.get(key) is .Some(entry) {
+            let limits = parse_rate_limits(entry)
+            if limits.primary is .Some(_) || limits.secondary is .Some(_) {
+                return quota_from_rate_limits(limits, fetched_at)
+            }
+        }
+    }
+    .None
+}
+
+pub fn quota_from_rate_limits(limits: RateLimits, fetched_at: i64) -> Option<types.QuotaSnapshot> {
+    if limits.primary is .None && limits.secondary is .None { return .None }
+    let windows: Vec<types.QuotaWindow> = []
+    if limits.primary is .Some(primary) {
+        windows.push(quota_window(primary))
+    }
+    if limits.secondary is .Some(secondary) {
+        windows.push(quota_window(secondary))
+    }
+    return .Some(types.QuotaSnapshot {
+        provider: types.ProviderKind.Codex,
+        plan: limits.plan_type.clone(),
+        source: "live",
+        usage_url: "",
+        windows: windows,
+        budgets: [],
+        fetched_at: fetched_at,
+    })
+}
+
+pub fn quota_window(win: RateWindow) -> types.QuotaWindow {
+    let raw = win.used_percent
+    let used = if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }
+    let resets_ms: i64 = if win.resets_at > 0 && win.resets_at < 9_223_372_036_854_775 {
+        win.resets_at * 1000
+    } else {
+        0
+    }
+    return types.QuotaWindow {
+        label: window_label(win.window_duration_mins),
+        used_percent: used,
+        remaining_percent: 100.0 - used,
+        limited: used >= 100.0,
+        resets_at: resets_ms,
+    }
+}
+
+pub fn window_label(minutes: i64) -> str {
+    if minutes <= 0 { return "Rolling" }
+    let out = ""
+    if minutes % 1440 == 0 {
+        out.push_i64(minutes / 1440)
+        out.push("d")
+    } else if minutes % 60 == 0 {
+        out.push_i64(minutes / 60)
+        out.push("h")
+    } else {
+        out.push_i64(minutes)
+        out.push("m")
+    }
+    out
+}
+
+// ── Tools / subagents / reasoning ───────────────────────────────────────────
+
+pub fn unwrap_shell_command(command: str) -> str {
+    let trimmed = std.text.trim(command)
+    for prefix in ["/bin/zsh -lc ", "/bin/sh -c "] {
+        if !trimmed.starts_with(prefix) { continue }
+        let tail: view str = trimmed[prefix.len()..]
+        let inner = std.text.trim(tail)
+        if inner.len() >= 2 && inner.byte(0) == '\'' && inner.byte(inner.len() - 1) == '\'' {
+            let body_view: view str = inner[1..inner.len() - 1]
+            let body: str = body_view.to_owned()
+            inner = body.replace(r"'\''", "'")
+        }
+        inner = std.text.trim(inner)
+        if !inner.is_empty() { return inner }
+    }
+    command.clone()
+}
+
+pub fn tool_display(item: std.json.DocNode) -> (str, str) {
+    let item_type = node_str(item, "type")
+    match item_type {
+        "commandExecution" => {
+            let raw_command = node_str(item, "command")
+            let command = unwrap_shell_command(raw_command)
+            if command.is_empty() {
+                if item.get("commandActions") is .Some(actions) {
+                    let it = actions.elems()
+                    while it.next(actions) is .Some(action) {
+                        let c = first_nonempty3(
+                            node_str(action, "command"),
+                            node_str(action, "path"),
+                            node_str(action, "query"),
+                        )
+                        if !c.is_empty() {
+                            command = c
+                            break
+                        }
+                    }
+                }
+            }
+            return ("run_command", command)
+        }
+        "fileChange" => {
+            let paths: Vec<str> = []
+            if item.get("changes") is .Some(changes) {
+                let it = changes.elems()
+                while it.next(changes) is .Some(change) {
+                    let path = std.text.trim(node_str(change, "path"))
+                    if path.is_empty() || paths.contains(path) { continue }
+                    paths.push(path)
+                }
+            }
+            if paths.is_empty() { return ("edit_file", "Edit files") }
+            return ("edit_file", std.text.join(paths, ", "))
+        }
+        "mcpToolCall" => {
+            let server = node_str(item, "server")
+            let tool = node_str(item, "tool")
+            if !server.is_empty() && !tool.is_empty() {
+                let out = server
+                out.push("/")
+                out.push(tool)
+                return ("call_mcp_tool", out)
+            }
+            return ("call_mcp_tool", first_nonempty(tool, server))
+        }
+        "webSearch" => {
+            let query = node_str(item, "query")
+            if item.get("action") is .Some(action) {
+                query = first_nonempty3(query, node_str(action, "query"), node_str(action, "url"))
+            }
+            return ("web_search", if query.is_empty() { "Web search" } else { query })
+        }
+        _ => {
+            let summary = first_nonempty3(
+                node_str(item, "command"),
+                node_str(item, "tool"),
+                item_type,
+            )
+            return (item_type, summary)
+        }
+    }
+}
+
+pub fn item_strings(item: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr = match item.get(key) {
+        .Some(n) => n,
+        .None => return out,
+    }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    while it.next(arr) is .Some(elem) {
+        match elem.as_str() {
+            .Some(s) => out.push(s),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn join_strings(parts: Vec<str>) -> str {
+    std.text.join(parts, "\n\n")
+}
+
+pub fn collab_status(status: str) -> str {
+    match status {
+        "completed" => "done",
+        "failed" | "errored" | "notFound" => "error",
+        "interrupted" | "shutdown" => "cancelled",
+        _ => "running",
+    }
+}
+
+pub fn activity_status(kind: str) -> str {
+    match kind {
+        "completed" => "done",
+        "interrupted" => "cancelled",
+        _ => "running",
+    }
+}
+
+// ── Text helpers ────────────────────────────────────────────────────────────
+
+fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+pub fn one_line(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pending_space = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_ascii_space(c) {
+            if out.len() > 0 { pending_space = true }
+            continue
+        }
+        if pending_space {
+            out.push_byte(' ')
+            pending_space = false
+        }
+        out.push_byte(c)
+    }
+    out.into_str() ?? ""
+}
+
+pub fn utf8_prefix_bytes(s: str, max_chars: u64) -> (u64, u64) {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < s.len() && count < max_chars {
+        let b = s.byte(i)
+        let step: u64 = if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 194 { 2 } else { 1 }
+        i += step
+        count += 1
+    }
+    (std.num.min(i, s.len()), count)
+}
+
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let (at, count) = utf8_prefix_bytes(s, max_chars)
+    let total = utf8_prefix_bytes(s, std.u64.MAX)
+    if at >= s.len() && total.1 <= max_chars { return s.clone() }
+    let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
+    let (cut, _) = utf8_prefix_bytes(s, keep)
+    let cut_view: view str = s[0..cut]
+    let out: str = cut_view.to_owned()
+    if max_chars > 3 { out.push("...") }
+    out
+}
+
+pub fn truncate_line(s: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let clean = one_line(s)
+    truncate_chars(clean, max_chars)
+}
+
+// ── Request JSON builders ───────────────────────────────────────────────────
+
+pub fn initialize_params() -> str {
+    "{\"clientInfo\":{\"name\":\"ramen\",\"version\":\"1\"}}"
+}
+
+pub fn thread_params_json(
+    cwd: str,
+    selection: ModelSelection,
+    mcp_url: str,
+    session_id: str,
+    resume: bool,
+) -> str {
+    let model = selection.model
+    let out = "{\"cwd\":"; out.push(json_quote(cwd))
+    out.push(",\"sandbox\":\"workspace-write\",\"approvalPolicy\":\"never\",\"modelProvider\":\"openai\"")
+    if !model.is_empty() && model != "default" {
+        out.push(",\"model\":"); out.push(json_quote(model))
+    }
+    let mcp = std.text.trim(mcp_url)
+    if !mcp.is_empty() {
+        out.push(",\"config\":{\"mcp_servers\":{\"ramen\":{\"url\":")
+        out.push(json_quote(mcp))
+        out.push("}}}")
+    }
+    if resume && !session_id.is_empty() {
+        out.push(",\"threadId\":"); out.push(json_quote(session_id))
+        out.push(",\"excludeTurns\":true")
+    }
+    out.push("}")
+    out
+}
+
+pub fn turn_params_json(
+    thread_id: str,
+    prompt: str,
+    selection: ModelSelection,
+    attachments: [types.ImageAttachment],
+) -> str {
+    let model = selection.model
+    let effort = selection.effort
+    let out = "{\"threadId\":"; out.push(json_quote(thread_id))
+    out.push(",\"input\":[{\"type\":\"text\",\"text\":"); out.push(json_quote(prompt))
+    out.push("}")
+    for attachment in attachments {
+        out.push(",{\"type\":\"localImage\",\"path\":")
+        out.push(json_quote(attachment.path))
+        out.push("}")
+    }
+    out.push("]")
+    if !effort.is_empty() {
+        out.push(",\"effort\":"); out.push(json_quote(effort))
+    }
+    if !model.is_empty() && model != "default" {
+        out.push(",\"model\":"); out.push(json_quote(model))
+    }
+    out.push("}")
+    out
+}
+
+pub fn model_list_params_json(cursor: str) -> str {
+    if cursor.is_empty() { return "{}" }
+    let out = "{\"cursor\":"; out.push(json_quote(cursor)); out.push("}")
+    out
+}
+
+pub fn interrupt_params_json(thread_id: str, turn_id: str) -> str {
+    let out = "{\"method\":\"turn/interrupt\",\"params\":{\"threadId\":"
+    out.push(json_quote(thread_id))
+    out.push(",\"turnId\":")
+    out.push(json_quote(turn_id))
+    out.push("}}")
+    out
+}

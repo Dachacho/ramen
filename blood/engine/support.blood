@@ -1,0 +1,376 @@
+namespace engine
+
+/// Public failure type returned by engine operations. `status` maps directly
+/// onto the HTTP status codes the REST/SSE layer uses.
+@derive(Eq, Show)
+pub enum EngineError {
+    NotFound
+    Invalid { message: str }
+    Conflict { message: str }
+    TurnRunning
+    QueueFull
+    QueueConflict { message: str }
+    Closed
+    Forbidden { message: str }
+    Unavailable { message: str }
+    Provider { message: str }
+    Store { message: str }
+    Internal { message: str }
+}
+
+pub fn EngineError.message(e: EngineError) -> str {
+    match e {
+        .NotFound => "not found"
+        .Invalid { message } => message.clone()
+        .Conflict { message } => message.clone()
+        .TurnRunning => "a turn is already running in this thread"
+        .QueueFull => "queue is full (max 20 prompts)"
+        .QueueConflict { message } => message.clone()
+        .Closed => "server is shutting down"
+        .Forbidden { message } => message.clone()
+        .Unavailable { message } => message.clone()
+        .Provider { message } => message.clone()
+        .Store { message } => message.clone()
+        .Internal { message } => message.clone()
+    }
+}
+
+pub fn EngineError.status(e: EngineError) -> u16 {
+    match e {
+        .NotFound => 404u16
+        .Invalid { .. } => 400u16
+        .Conflict { .. } => 409u16
+        .TurnRunning => 409u16
+        .QueueFull => 400u16
+        .QueueConflict { .. } => 409u16
+        .Closed => 503u16
+        .Forbidden { .. } => 403u16
+        .Unavailable { .. } => 503u16
+        .Provider { .. } => 502u16
+        .Store { .. } => 500u16
+        .Internal { .. } => 500u16
+    }
+}
+
+pub fn EngineError.invalid(message: str) -> EngineError {
+    EngineError.Invalid { message: message.clone() }
+}
+
+pub fn EngineError.conflict(message: str) -> EngineError {
+    EngineError.Conflict { message: message.clone() }
+}
+
+pub fn EngineError.internal(message: str) -> EngineError {
+    EngineError.Internal { message: message.clone() }
+}
+
+pub fn EngineError.queue_conflict(message: str) -> EngineError {
+    EngineError.QueueConflict { message: message.clone() }
+}
+
+pub fn map_store_error(e: store.Error) -> EngineError {
+    match e {
+        .NotFound => EngineError.NotFound
+        .NotUserMessage => EngineError.Invalid { message: "only user messages can be edited" }
+        .NotLatestUser => EngineError.Conflict { message: "only the latest user message can be edited" }
+        .Conflict { message } => EngineError.Conflict { message: message.clone() }
+        .Invalid { message } => EngineError.Invalid { message: message.clone() }
+        .Busy => EngineError.Unavailable { message: "database is busy" }
+        .Locked => EngineError.Unavailable { message: "database is locked by another daemon" }
+        .Io { message } => EngineError.Store { message: message.clone() }
+        .Sql { message } => EngineError.Store { message: message.clone() }
+        .Decode { message } => EngineError.Store { message: message.clone() }
+    }
+}
+
+pub fn map_workspace_error(e: workspace_ops.Error) -> EngineError {
+    match e.kind {
+        .Invalid => EngineError.Invalid { message: e.message.clone() }
+        .NotFound => EngineError.NotFound
+        .Conflict => EngineError.Conflict { message: e.message.clone() }
+        .Forbidden => EngineError.Conflict { message: e.message.clone() }
+        .Other => EngineError.Internal { message: e.message.clone() }
+    }
+}
+
+pub fn map_provider_error(e: types.ProviderError) -> EngineError {
+    match e.kind {
+        .Unsupported => EngineError.Unavailable { message: e.message.clone() }
+        .Cancelled => EngineError.Provider { message: "cancelled" }
+        _ => EngineError.Provider { message: e.message.clone() }
+    }
+}
+
+pub fn map_mobile_error(e: mobile.MobileError) -> EngineError {
+    EngineError.Unavailable { message: mobile.MobileError.message(e.clone()).clone() }
+}
+
+pub fn error_from_io(e: std.sys.IoError) -> EngineError {
+    let detail = "io: "
+    detail.push(e.kind.message())
+    EngineError.Store { message: detail }
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+pub fn first_nonempty(a: str, b: str) -> str {
+    let ta = a.trim()
+    if !ta.is_empty() {
+        return ta.clone()
+    }
+    b.trim().clone()
+}
+
+pub fn first_nonempty3(a: str, b: str, c: str) -> str {
+    let first = first_nonempty(a, b)
+    if !first.is_empty() {
+        return first
+    }
+    c.trim().clone()
+}
+
+pub fn truncate_text(text: str, limit: u64) -> str {
+    if limit == 0 {
+        return ""
+    }
+    if std.text.char_count(text) <= limit {
+        return text.clone()
+    }
+    if limit <= 3 {
+        let at: u64 = 0
+        let seen: u64 = 0
+        while at < text.len() && seen < limit {
+            let d = std.text.decode_char(text, at)
+            at += d.len
+            seen += 1
+        }
+        return text[0..at].clone()
+    }
+    let keep = limit - 3
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < keep {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        seen += 1
+    }
+    let out = text[0..at].clone()
+    out.push("...")
+    out
+}
+
+pub fn truncate_tail(text: str, limit: u64) -> str {
+    if limit == 0 {
+        return ""
+    }
+    if std.text.char_count(text) <= limit {
+        return text.clone()
+    }
+    let total = std.text.char_count(text)
+    let skip = total - limit
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < skip {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        seen += 1
+    }
+    text[at..text.len()].clone()
+}
+
+pub fn first_line(text: str) -> str {
+    let t = text.trim()
+    match (try { t.find("\n")? }) {
+        .Ok(idx) => t[0..idx].trim().clone(),
+        .Err(_) => t.clone(),
+    }
+}
+
+pub fn utf16_len(text: str) -> i64 {
+    let units: i64 = 0
+    for c in text.chars() {
+        if c > 0xFFFFu32 {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+pub fn is_placeholder_title(title: str) -> bool {
+    let lowered = std.text.ascii_lower_str(title.trim())
+    lowered.is_empty() || lowered == "new thread" || lowered == "untitled"
+}
+
+pub fn char_prefix(text: str, n: u64) -> str {
+    if n == 0 {
+        return ""
+    }
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < text.len() && seen < n {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        seen += 1
+    }
+    text[0..at].clone()
+}
+
+pub fn derive_title(message: str) -> str {
+    let leading = " \t\r\n#*`>_~-.,;:!?\"'"
+    let title = ""
+    for raw_line in message.lines() {
+        let line = raw_line.trim().clone()
+        while !line.is_empty() {
+            let first = char_prefix(line, 1)
+            if leading.contains(first) {
+                line = line[first.len()..line.len()].trim().clone()
+            } else {
+                break
+            }
+        }
+        line = line.replace("**", "").replace("`", "")
+        let compact = ""
+        let first_word = true
+        for word in line.split_whitespace() {
+            if !first_word {
+                compact.push(" ")
+            }
+            compact.push(word)
+            first_word = false
+        }
+        title = compact
+        if !title.is_empty() {
+            break
+        }
+    }
+    if title.is_empty() {
+        return ""
+    }
+    if std.text.char_count(title) <= 48 {
+        return title
+    }
+    let last_space: u64 = 0
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < title.len() && seen < 48 {
+        let d = std.text.decode_char(title, at)
+        if d.c == ' ' {
+            last_space = at
+        }
+        at += d.len
+        seen += 1
+    }
+    if last_space > 0 {
+        let prefix = title[0..last_space].trim().clone()
+        if !prefix.is_empty() {
+            let out = prefix
+            out.push("\u{2026}")
+            return out
+        }
+    }
+    let out = char_prefix(title, 48)
+    out.push("\u{2026}")
+    out
+}
+
+pub fn push_rune_u64(mut out: str, value: u64) {
+    std.text.push_u64(mut out, value)
+}
+
+pub fn is_safe_path_element(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    !name.contains("/") && !name.contains("\\")
+}
+
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn json_opt_str(s: str) -> str {
+    if s.is_empty() {
+        "null"
+    } else {
+        json_str(s)
+    }
+}
+
+pub fn str_vec_join(items: Vec<str>, sep: str) -> str {
+    let out = ""
+    let first = true
+    for item in items {
+        if !first {
+            out.push(sep)
+        }
+        out.push(item)
+        first = false
+    }
+    out
+}
+
+pub fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn remove_first_str(mut items: Vec<str>, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let removed = false
+    for item in items {
+        if !removed && item == needle {
+            removed = true
+            continue
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn truncate_line(text: str, limit: u64) -> str {
+    let one = text.replace("\n", " ").replace("\r", " ").trim().clone()
+    truncate_text(one, limit)
+}
+
+pub fn parse_provider_alias(name: str) -> str {
+    let lowered = std.text.ascii_lower_str(name.trim())
+    if lowered == "antigravity" || lowered == "agy" {
+        "acp"
+    } else if lowered == "oc" {
+        "opencode"
+    } else if lowered == "cc" {
+        "claude"
+    } else {
+        lowered
+    }
+}
+
+pub fn provider_kind_alias(name: str) -> Option<types.ProviderKind> {
+    types.ProviderKind.parse(parse_provider_alias(name))
+}
+
+pub fn is_known_provider(name: str) -> bool {
+    types.ProviderKind.parse(name) is .Some(_)
+}
+
+pub fn parse_bool_text(raw: str) -> bool {
+    let lowered = std.text.ascii_lower_str(raw.trim())
+    !(lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off" || lowered.is_empty())
+}
+
+pub fn hex_of_32(bytes: [u8; 32]) -> str {
+    std.enc.hex_32(bytes)
+}
+
+priv fn acp_release(move p: provider_acp.AcpProvider) {
+    let provider_acp.AcpProvider { state } = move p
+    std.sync.Shared.release_mutex(move state)
+}

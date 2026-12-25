@@ -1,0 +1,236 @@
+namespace mobile
+
+/// Owns the lifecycle of the active mobile access mode. Non-linear: the
+/// running Tailscale serve child is tracked by PID and stopped with SIGINT.
+pub struct Manager {
+    pub listen_addr: str = "127.0.0.1:7337"
+    priv enabled_flag: bool = false
+    priv mode_value: types.MobileMode = types.MobileMode.Off
+    priv url_value: str = ""
+    priv error_value: str = ""
+    priv tailscale_host: str = ""
+    priv tailscale_owner: str = ""
+    priv last_tailscale: types.TailscaleInfo = types.TailscaleInfo {}
+    priv last_lan: types.LanInfo = types.LanInfo {}
+    priv serve_pid: u32 = 0
+    priv lan_plan_value: Option<LanBindPlan> = .None
+}
+
+/// Creates a disabled manager that will serve the loopback listen address.
+pub fn Manager.new(listen_addr: str) -> Manager {
+    Manager { listen_addr: listen_addr.clone(), ..Manager {} }
+}
+
+pub fn Manager.enabled(m: Manager) -> bool {
+    m.enabled_flag
+}
+
+pub fn Manager.mode(m: Manager) -> types.MobileMode {
+    if !m.enabled_flag {
+        return types.MobileMode.Off
+    }
+    m.mode_value
+}
+
+/// Tailscale DNS name while Tailscale mode is active, else `""`.
+pub fn Manager.active_tailscale_host(m: Manager) -> str {
+    if !m.enabled_flag || m.mode_value != types.MobileMode.Tailscale {
+        return ""
+    }
+    m.tailscale_host.clone()
+}
+
+/// Tailnet owner login while Tailscale mode is active, else `""`.
+pub fn Manager.active_tailscale_owner(m: Manager) -> str {
+    if !m.enabled_flag || m.mode_value != types.MobileMode.Tailscale {
+        return ""
+    }
+    m.tailscale_owner.clone()
+}
+
+/// The active LAN listener plan, when LAN mode is enabled.
+pub fn Manager.lan_plan(m: Manager) -> Option<LanBindPlan> {
+    if !m.enabled_flag || m.mode_value != types.MobileMode.Lan {
+        return .None
+    }
+    m.lan_plan_value.clone()
+}
+
+/// The running Tailscale serve PID while Tailscale mode is active, else `0`.
+pub fn Manager.serve_pid(m: Manager) -> u32 {
+    if !m.enabled_flag || m.mode_value != types.MobileMode.Tailscale {
+        return 0
+    }
+    m.serve_pid
+}
+
+pub fn Manager.current_status(m: Manager) -> types.MobileStatus {
+    let mode = if !m.enabled_flag { types.MobileMode.Off } else { m.mode_value }
+    types.MobileStatus {
+        enabled: m.enabled_flag,
+        mode: mode,
+        url: m.url_value.clone(),
+        error: m.error_value.clone(),
+        tailscale: m.last_tailscale.clone(),
+        lan: m.last_lan.clone(),
+        pairing: .None,
+    }
+}
+
+priv fn record_enable_error(mut m: Manager, detail: str) {
+    m.enabled_flag = false
+    m.mode_value = types.MobileMode.Off
+    m.url_value = ""
+    m.tailscale_host = ""
+    m.tailscale_owner = ""
+    m.lan_plan_value = .None
+    m.error_value = detail.clone()
+}
+
+priv fn stop_active(mut m: Manager) needs { std.sys.Process } {
+    if m.serve_pid != 0 {
+        stop_tailscale_serve_pid(m.serve_pid)
+        m.serve_pid = 0
+    }
+    m.enabled_flag = false
+    m.mode_value = types.MobileMode.Off
+    m.url_value = ""
+    m.tailscale_host = ""
+    m.tailscale_owner = ""
+    m.lan_plan_value = .None
+}
+
+/// Probes Tailscale (when `probe` is true) and LAN state and returns the
+/// current status.
+pub fn Manager.status(mut m: Manager, probe: bool) -> types.MobileStatus needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    if probe {
+        let info = probe_tailscale()
+        m.last_tailscale = info
+    }
+    let ip = detect_lan_ip()
+    let available = !ip.is_empty()
+    let lan = types.LanInfo { available: available, ip: ip }
+    m.last_lan = lan.clone()
+    let mode = if !m.enabled_flag { types.MobileMode.Off } else { m.mode_value }
+    types.MobileStatus {
+        enabled: m.enabled_flag,
+        mode: mode,
+        url: m.url_value.clone(),
+        error: m.error_value.clone(),
+        tailscale: m.last_tailscale.clone(),
+        lan: lan,
+        pairing: .None,
+    }
+}
+
+/// Switches modes, stopping any previously active mode first. On failure the
+/// manager is left disabled, the error is stored on its status, and the
+/// failure is returned.
+pub fn Manager.enable(mut m: Manager, target: types.MobileMode) -> types.MobileStatus needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { MobileError } {
+    stop_active(mut m)
+    m.error_value = ""
+    try {
+        match target {
+            .Off => {}
+            .Tailscale => { let _ = enable_tailscale(mut m)? }
+            .Lan => { let _ = enable_lan(mut m)? }
+        }
+    } catch {
+        MobileError.InvalidListenAddr { detail } => {
+            record_enable_error(mut m, detail.clone())
+            fail MobileError.InvalidListenAddr { detail: detail }
+        }
+        MobileError.NoLanIp => {
+            record_enable_error(mut m, "no private LAN IP available")
+            fail MobileError.NoLanIp
+        }
+        MobileError.Tailscale { detail } => {
+            record_enable_error(mut m, detail.clone())
+            fail MobileError.Tailscale { detail: detail }
+        }
+        MobileError.Qr { detail } => {
+            record_enable_error(mut m, detail.clone())
+            fail MobileError.Qr { detail: detail }
+        }
+        MobileError.Io { detail } => {
+            record_enable_error(mut m, detail.clone())
+            fail MobileError.Io { detail: detail }
+        }
+        MobileError.Random { code } => {
+            let detail = "random source unavailable: "
+            detail.push_i64(code.to_i64())
+            record_enable_error(mut m, detail)
+            fail MobileError.Random { code: code }
+        }
+    }
+    m.current_status()
+}
+
+priv fn enable_tailscale(mut m: Manager) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { MobileError } {
+    let info = probe_tailscale()
+    let installed = info.installed
+    let running = info.running
+    let dns = info.dns_name.clone()
+    let owner = info.owner_login.clone()
+    let info_error = info.error.clone()
+    m.last_tailscale = info
+    if !installed {
+        fail MobileError.Tailscale { detail: "tailscale is not installed" }
+    }
+    if !info_error.is_empty() {
+        let detail = "tailscale status failed: "
+        detail.push(info_error)
+        fail MobileError.Tailscale { detail: detail }
+    }
+    if !running {
+        fail MobileError.Tailscale { detail: "tailscale is not running" }
+    }
+    if dns.is_empty() {
+        fail MobileError.Tailscale { detail: "tailscale DNS name is unavailable" }
+    }
+    let addr = parse_listen_addr(m.listen_addr)?
+    let pid = start_tailscale_serve_pid(addr.port, dns)?
+    m.serve_pid = pid
+    m.enabled_flag = true
+    m.mode_value = types.MobileMode.Tailscale
+    m.url_value = tailscale_https_url(dns)
+    m.tailscale_host = dns
+    m.tailscale_owner = owner
+    m.lan_plan_value = .None
+    m.error_value = ""
+}
+
+priv fn enable_lan(mut m: Manager) needs { std.sys.Net } fails { MobileError } {
+    let ip = detect_lan_ip()
+    let available = !ip.is_empty()
+    let lan = types.LanInfo { available: available, ip: ip }
+    m.last_lan = lan
+    if !available {
+        fail MobileError.NoLanIp
+    }
+    let plan = plan_lan(m.listen_addr, m.last_lan.ip)?
+    let url = plan.primary_url()
+    m.lan_plan_value = Option.Some(plan)
+    m.enabled_flag = true
+    m.mode_value = types.MobileMode.Lan
+    m.url_value = url
+    m.tailscale_host = ""
+    m.tailscale_owner = ""
+    m.error_value = ""
+}
+
+/// Stops any active mobile mode and returns the disabled status.
+pub fn Manager.disable(mut m: Manager) -> types.MobileStatus needs { std.sys.Process, std.sys.Net } {
+    stop_active(mut m)
+    m.error_value = ""
+    let ip = detect_lan_ip()
+    let available = !ip.is_empty()
+    let lan = types.LanInfo { available: available, ip: ip }
+    m.last_lan = lan
+    m.current_status()
+}
+
+/// Stops any active listener/process.
+pub fn Manager.close(mut m: Manager) needs { std.sys.Process } {
+    stop_active(mut m)
+}

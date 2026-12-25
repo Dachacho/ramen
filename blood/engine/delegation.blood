@@ -1,0 +1,1514 @@
+namespace engine
+
+pub const WAKE_PREFIX: str = "[subagent results]"
+pub const WAKE_NEXT: str = "Completion wakes this thread: the result arrives as a new message. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+pub const WAKE_SUMMARY_LIMIT: i64 = 4000
+pub const SUBAGENT_THROTTLE_MS: i64 = 200
+
+@derive(Eq, Show)
+pub struct DelegateRequest {
+    pub parent_thread_id: str = ""
+    pub title: str = ""
+    pub task: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub cwd: str = ""
+    pub wait: bool = false
+}
+
+@derive(Eq, Show)
+pub struct DelegateStatus {
+    pub task_id: str = ""
+    pub child_thread_id: str = ""
+    pub status: str = ""
+    pub summary: str = ""
+    pub error: str = ""
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: str = ""
+    pub wait_timed_out: bool = false
+    pub next: str = ""
+}
+
+pub struct MirrorInfo {
+    pub child_id: str = ""
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SubagentCard {
+    kind: str = "subagent"
+    task_id: str = ""
+    @std.Json(omit_empty)
+    child_thread_id: str = ""
+    title: str = ""
+    status: str = ""
+    @std.Json(omit_empty)
+    summary: str = ""
+    @std.Json(omit_empty)
+    provider: str = ""
+    @std.Json(omit_empty)
+    model: str = ""
+    started_at: i64 = 0
+    finished_at: i64 = 0
+}
+
+priv fn delegation_active(e: Engine, task_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(t) => t.status == "running",
+            .None => false,
+        }
+    } })
+}
+
+pub fn Engine.has_active_delegations(e: Engine, thread_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => {
+        let tasks: Vec<DelegateTask> = []
+        for k in st.tasks.keys_view() {
+            match st.tasks.get_cloned_str(k.clone()) {
+                .Some(t) => tasks.push(t),
+                .None => ()
+            }
+        }
+        for task in tasks {
+            if task.status != "running" {
+                continue
+            }
+            let cur = task.parent_id.clone()
+            let depth: u64 = 0
+            let mut_cur = cur
+            while !mut_cur.is_empty() && depth <= tasks.len() + 1 {
+                if mut_cur == thread_id {
+                    return true
+                }
+                let next = ""
+                for t in tasks {
+                    if !t.child_thread_id.is_empty() && t.child_thread_id == mut_cur {
+                        next = t.parent_id.clone()
+                        break
+                    }
+                }
+                if next.is_empty() {
+                    break
+                }
+                mut_cur = next
+                depth += 1
+            }
+        }
+        false
+    } })
+}
+
+pub fn delegation_release_task(e: Engine, task_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        let _ = st.tasks.remove(task_id.clone())
+    } })
+}
+
+pub fn delegation_task_finish(e: Engine, task_id: str, status: str, summary: str, error_text: str) -> bool needs { std.sys.Clock } {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                if task.status != "running" {
+                    return false
+                }
+                let mut_task = task.clone()
+                mut_task.status = status.clone()
+                mut_task.finished_at = now_ms()
+                if !summary.is_empty() {
+                    mut_task.summary = summary.clone()
+                }
+                if !error_text.is_empty() {
+                    mut_task.error = error_text.clone()
+                }
+                st.tasks.insert(task_id.clone(), move mut_task)
+                true
+            }
+            .None => false,
+        }
+    } })
+}
+
+priv fn delegation_status_from_task(e: Engine, task: DelegateTask, timed_out: bool) -> DelegateStatus {
+    let mut_status = DelegateStatus {
+        task_id: task.id.clone(),
+        child_thread_id: task.child_thread_id.clone(),
+        status: task.status.clone(),
+        summary: task.summary.clone(),
+        error: task.error.clone(),
+        provider: .Some(task.provider),
+        model: task.model.clone(),
+        wait_timed_out: false,
+        next: "",
+    }
+    if task.status == "running" {
+        mut_status.wait_timed_out = timed_out
+        mut_status.next = WAKE_NEXT.clone()
+    }
+    mut_status
+}
+
+priv fn delegation_get_owned(e: Engine, caller_thread: str, task_id: str) -> Option<DelegateTask> {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                if !caller_thread.is_empty() && caller_thread != task.parent_id {
+                    .None
+                } else {
+                    .Some(task)
+                }
+            }
+            .None => .None,
+        }
+    } })
+}
+
+pub fn delegation_mark_delivered(e: Engine, task_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                if task.status != "running" {
+                    let mut_task = task.clone()
+                    mut_task.delivered = true
+                    st.tasks.insert(task_id.clone(), move mut_task)
+                }
+            }
+            .None => ()
+        }
+    } })
+}
+
+pub fn Engine.task_result(e: Engine, caller_thread: str, task_id: str) -> DelegateStatus needs { std.sys.Clock } fails { EngineError } {
+    let task = match delegation_get_owned(e, caller_thread.clone(), task_id.clone()) {
+        .Some(t) => t,
+        .None => fail EngineError.invalid("unknown task: $task_id"),
+    }
+    delegation_mark_delivered(e, task_id.clone())
+    delegation_status_from_task(e, task.clone(), false)
+}
+
+pub fn Engine.wait_task(e: Engine, caller_thread: str, task_id: str) -> DelegateStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    let ids: Vec<str> = [task_id.clone()]
+    let results = Engine.wait_tasks(e, caller_thread.clone(), ids)?
+    if results.len() == 0 {
+        fail EngineError.invalid("unknown task: $task_id")
+    }
+    try {
+        results.get(0)?
+    } catch {
+        std.NotFound { .. } => fail EngineError.invalid("unknown task: $task_id"),
+    }
+}
+
+pub fn Engine.wait_tasks(
+    e: Engine,
+    caller_thread: str,
+    task_ids: Vec<str>,
+) -> Vec<DelegateStatus>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let count = task_ids.len()
+    if count == 0 {
+        return []
+    }
+    let begun: bool = Shared.with_mutex(e.state, { mut st => {
+        for id in task_ids {
+            let task = match st.tasks.get_cloned_str(id.clone()) {
+                .Some(t) => t,
+                .None => return false,
+            }
+            if !caller_thread.is_empty() && caller_thread != task.parent_id {
+                return false
+            }
+        }
+        for id in task_ids {
+            match st.tasks.get_cloned_str(id.clone()) {
+                .Some(t) => {
+                    let mut_t = t.clone()
+                    mut_t.waiters += 1
+                    st.tasks.insert(id.clone(), move mut_t)
+                }
+                .None => ()
+            }
+        }
+        true
+    } })
+    if !begun {
+        for id in task_ids {
+            match delegation_get_owned(e, caller_thread, id) {
+                .Some(_) => (),
+                .None => fail EngineError.invalid("unknown task: $id"),
+            }
+        }
+    }
+    let limit = Shared.with_mutex(e.state, { mut st => st.task_wait_limit_ms })
+    let poll_ms = Shared.with_mutex(e.state, { mut st => st.wait_poll_ms })
+    let deadline = now_ms() + limit
+    let mut_timed_out = false
+    let mut_cancelled = false
+    loop {
+        let all_done = Shared.with_mutex(e.state, { mut st => {
+            for id in task_ids {
+                match st.tasks.get_cloned_str(id.clone()) {
+                    .Some(t) => {
+                        if t.status == "running" {
+                            return false
+                        }
+                    }
+                    .None => return true,
+                }
+            }
+            true
+        } })
+        if all_done {
+            break
+        }
+        if Engine.is_closed(e) {
+            mut_cancelled = true
+            break
+        }
+        if limit <= 0 || now_ms() >= deadline {
+            mut_timed_out = true
+            break
+        }
+        if poll_ms <= 0 {
+            break
+        }
+        let _ = try { std.tasks.sleep(std.time.millis(poll_ms))? } catch { std.tasks.Cancelled { .. } => { mut_cancelled = true; break } }
+    }
+    let results: Vec<DelegateStatus> = []
+    let wake_ids: Vec<str> = []
+    for id in task_ids {
+        let task_opt: Option<DelegateStatus> = Shared.with_mutex(e.state, { mut st => {
+            match st.tasks.get_cloned_str(id.clone()) {
+                .Some(task) => {
+                    let mut_t = task.clone()
+                    if mut_t.waiters > 0 {
+                        mut_t.waiters -= 1
+                    }
+                    let terminal = task.status != "running"
+                    if !mut_cancelled && terminal {
+                        mut_t.delivered = true
+                    }
+                    let status = delegation_status_from_task(e, task.clone(), mut_timed_out)
+                    st.tasks.insert(id.clone(), move mut_t)
+                    .Some(status)
+                }
+                .None => .None,
+            }
+        } })
+        match task_opt {
+            .Some(status) => {
+                let delivered = !mut_cancelled && status.status != "running"
+                if !delivered {
+                    wake_ids.push(id.clone())
+                }
+                results.push(status)
+            }
+            .None => {
+                wake_ids.push(id.clone())
+            }
+        }
+    }
+    if mut_cancelled {
+        fail EngineError.Closed
+    }
+    for id in wake_ids {
+        delegation_maybe_wake(e, id)
+    }
+    results
+}
+
+pub fn Engine.cancel_task(
+    e: Engine,
+    caller_thread: str,
+    task_id: str,
+) -> DelegateStatus
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let claimed: Option<(bool, DelegateTask)> = Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                if !caller_thread.is_empty() && caller_thread != task.parent_id {
+                    return .None
+                }
+                let mut_task = task.clone()
+                if mut_task.status != "running" {
+                    mut_task.delivered = true
+                    st.tasks.insert(task_id.clone(), move mut_task)
+                    return .Some((false, task.clone()))
+                }
+                mut_task.status = "cancelled"
+                mut_task.finished_at = now_ms()
+                mut_task.delivered = true
+                st.tasks.insert(task_id.clone(), move mut_task)
+                .Some((true, task.clone()))
+            }
+            .None => .None,
+        }
+    } })
+    let pair = match claimed {
+        .Some(p) => p,
+        .None => fail EngineError.invalid("unknown task: $task_id"),
+    }
+    let changed = pair.0
+    let task = pair.1
+    if !changed {
+        return delegation_status_from_task(e, task.clone(), false)
+    }
+    let summary = "cancelled"
+    delegation_update_subagent_card(e, task_id.clone(), "cancelled", summary.clone())
+    delegation_publish_subagent(e, task_id.clone(), "cancelled", summary.clone())
+    if !task.child_thread_id.is_empty() {
+        let turn_info: Option<(str, types.ProviderKind)> = Shared.with_mutex(e.state, { mut st => {
+            match st.turns.get_cloned_str(task.child_thread_id.clone()) {
+                .Some(turn) => {
+                    let mut_t = turn.clone()
+                    mut_t.cancelled = true
+                    st.turns.insert(task.child_thread_id.clone(), move mut_t)
+                    .Some((turn.turn_id.clone(), turn.provider))
+                }
+                .None => .None,
+            }
+        } })
+        match turn_info {
+            .Some(info) => {
+                turn_cancel_provider_for(e, task.child_thread_id.clone(), info.1, info.0)
+            }
+            .None => ()
+        }
+    }
+    let updated = match delegation_get_owned(e, caller_thread.clone(), task_id.clone()) {
+        .Some(t) => t,
+        .None => task,
+    }
+    delegation_status_from_task(e, updated.clone(), false)
+}
+
+priv fn delegation_depth(e: Engine, parent_id: str) -> u64 needs { std.sys.Random, sql.Db } {
+    let s = Engine.store_handle(e)
+    let depth: u64 = 0
+    let cur = parent_id.trim().clone()
+    let seen: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let mut_cur = cur
+    while !mut_cur.is_empty() && depth <= MAX_DELEGATION_DEPTH {
+        if seen.contains_str(mut_cur.clone()) {
+            break
+        }
+        seen.insert(mut_cur.clone(), true)
+        let thread = s.get_thread(mut_cur.clone()) ?? types.Thread {}
+        if thread.id.is_empty() {
+            break
+        }
+        match thread.parent_thread_id {
+            .Some(parent) => {
+                if parent.trim().is_empty() {
+                    break
+                }
+                depth += 1
+                mut_cur = parent.trim().clone()
+            }
+            .None => break,
+        }
+    }
+    depth
+}
+
+priv fn delegation_reserve(
+    e: Engine,
+    parent_id: str,
+    provider: types.ProviderKind,
+    model: str,
+    title: str,
+) -> DelegateTask needs { std.sys.Clock } fails { EngineError } {
+    Shared.with_mutex(e.state, { mut st => {
+        if st.deleted.contains_str(parent_id.clone()) {
+            fail EngineError.conflict("thread was deleted")
+        }
+        if st.closed {
+            fail EngineError.Closed
+        }
+        let mut_global: u64 = 0
+        let mut_per_parent: u64 = 0
+        for k in st.tasks.keys_view() {
+            match st.tasks.get_cloned_str(k.clone()) {
+                .Some(t) => {
+                    if t.status == "running" {
+                        mut_global += 1
+                        if t.parent_id == parent_id {
+                            mut_per_parent += 1
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        if mut_global >= MAX_DELEGATIONS_GLOBAL {
+            fail EngineError.invalid("delegation limit reached: 8 tasks already running")
+        }
+        if mut_per_parent >= MAX_DELEGATIONS_PER_PARENT {
+            fail EngineError.invalid("delegation limit reached: 4 tasks already running for this thread")
+        }
+        st.next_id += 1
+        let task_id = "task_"
+        std.text.push_u64(mut task_id, st.next_id)
+        let task = DelegateTask {
+            id: task_id.clone(),
+            parent_id: parent_id.clone(),
+            provider,
+            model: model.clone(),
+            title: title.clone(),
+            created_at: now_ms(),
+            status: "running",
+        }
+        st.tasks.insert(task_id.clone(), task.clone())
+        task
+    } })
+}
+
+pub fn Engine.delegate_task(
+    e: Engine,
+    req: DelegateRequest,
+) -> DelegateStatus
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let task_text = req.task.trim().clone()
+    if task_text.is_empty() {
+        fail EngineError.invalid("task is required")
+    }
+    let s = Engine.store_handle(e)
+    let parent_id = req.parent_thread_id.trim().clone()
+    let cwd0 = req.cwd.trim().clone()
+    let mut_cwd = cwd0
+    if mut_cwd.is_empty() && !parent_id.is_empty() {
+        match (try { s.get_thread(parent_id.clone())? }) {
+            .Ok(parent) => mut_cwd = parent.cwd.clone(),
+            .Err(_) => ()
+        }
+    }
+    if mut_cwd.is_empty() {
+        mut_cwd = std.sys.Env.var("PWD") ?? ""
+    }
+    if mut_cwd.is_empty() {
+        fail EngineError.invalid("cwd is required")
+    }
+    if !std.path.is_abs(mut_cwd.clone()) {
+        let base = std.sys.Env.var("PWD") ?? ""
+        mut_cwd = std.path.join(base, mut_cwd)
+    }
+    mut_cwd = std.path.normalize(mut_cwd)
+    match workspace_ops.unsafe_cwd(mut_cwd.clone()) {
+        .Some(msg) => fail EngineError.invalid(msg),
+        .None => ()
+    }
+    if !parent_id.is_empty() && delegation_depth(e, parent_id.clone()) >= MAX_DELEGATION_DEPTH {
+        fail EngineError.invalid("delegation depth limit reached (max 2)")
+    }
+    let prefs = try { s.get_prefs()? } catch { err => fail map_store_error(err) }
+    let mut_target = types.ProviderKind.Opencode
+    let worker_provider = parse_provider_alias(prefs.default_delegate_provider.clone())
+    match provider_kind_alias(worker_provider.clone()) {
+        .Some(k) => mut_target = k,
+        .None => mut_target = types.ProviderKind.Opencode,
+    }
+    let mut_model = if prefs.default_delegate_model.trim().is_empty() {
+        store.default_model(mut_target)
+    } else {
+        prefs.default_delegate_model.trim().clone()
+    }
+    if !req.provider.trim().is_empty() || !req.model.trim().is_empty() {
+        let choice = Engine.resolve_model_choice(e, mut_cwd.clone(), req.provider.trim().clone(), req.model.trim().clone(), prefs.pinned_models.clone())?
+        mut_target = choice.0
+        mut_model = choice.1
+    }
+    if !Engine.provider_available(e, mut_target) {
+        fail EngineError.invalid("provider \"${mut_target.wire()}\" unavailable")
+    }
+    let mut_title = req.title.trim().clone()
+    if mut_title.is_empty() {
+        mut_title = truncate_text(first_line(task_text.clone()), 60)
+    }
+    let task = delegation_reserve(e, parent_id.clone(), mut_target, mut_model.clone(), mut_title.clone())?
+    let child = try {
+        s.create_thread(store.CreateThreadParams {
+            title: mut_title.clone(),
+            cwd: mut_cwd.clone(),
+            parent_thread_id: parent_id.clone(),
+            active_provider: mut_target,
+            active_model: mut_model.clone(),
+            status: store.STATUS_RUNNING.clone(),
+            ..store.CreateThreadParams {}
+        })?
+    } catch {
+        err => {
+            delegation_release_task(e, task.id.clone())
+            fail map_store_error(err)
+        }
+    }
+    let turn_id_res: Result<str, EngineError> = try {
+        Result.Ok(turn_reserve_slot(e, child.id.clone(), mut_target, mut_model.clone(), false, TurnKind.Delegated)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let turn_id = match turn_id_res {
+        .Ok(t) => t,
+        .Err(err) => {
+            delegation_release_task(e, task.id.clone())
+            let _ = s.delete_thread_tree(child.id.clone()) ?? []
+            fail err
+        }
+    }
+    let parent_gone = Shared.with_mutex(e.state, { mut st => st.deleted.contains_str(parent_id.clone()) })
+    if parent_gone {
+        turn_abort_reserved(e, child.id.clone(), turn_id.clone())
+        delegation_release_task(e, task.id.clone())
+        let _ = s.delete_thread_tree(child.id.clone()) ?? []
+        fail EngineError.conflict("thread was deleted")
+    }
+    let user_msg = try {
+        s.append_message(store.AppendMessageParams {
+            thread_id: child.id.clone(),
+            role: types.MessageRole.User,
+            provider: .Some(mut_target),
+            model: mut_model.clone(),
+            content: task_text.clone(),
+            ..store.AppendMessageParams {}
+        })?
+    } catch {
+        err => {
+            turn_abort_reserved(e, child.id.clone(), turn_id.clone())
+            delegation_release_task(e, task.id.clone())
+            let _ = s.delete_thread_tree(child.id.clone()) ?? []
+            fail map_store_error(err)
+        }
+    }
+    let cancel_pending = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(child.id.clone()) {
+            .Some(t) => {
+                let mut_t = t.clone()
+                mut_t.prompt = task_text.clone()
+                mut_t.user_seq = user_msg.seq
+                mut_t.task_id = task.id.clone()
+                if mut_t.cancelled {
+                    // cancelled flag stays; caller cancels pending cancellation below.
+                }
+                st.turns.insert(child.id.clone(), move mut_t)
+            }
+            .None => ()
+        }
+        match st.tasks.get_cloned_str(task.id.clone()) {
+            .Some(t) => {
+                let mut_task = t.clone()
+                mut_task.child_thread_id = child.id.clone()
+                let cp = mut_task.cancel_pending
+                st.tasks.insert(task.id.clone(), move mut_task)
+                cp
+            }
+            .None => false,
+        }
+    } })
+    if cancel_pending {
+        Shared.with_mutex(e.state, { mut st => {
+            match st.turns.get_cloned_str(child.id.clone()) {
+                .Some(t) => {
+                    let mut_t = t.clone()
+                    mut_t.cancelled = true
+                    st.turns.insert(child.id.clone(), move mut_t)
+                }
+                .None => ()
+            }
+        } })
+    }
+    let enqueued = Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            return false
+        }
+        st.jobs.push(EngineJob.RunTurn { thread_id: child.id.clone(), turn_id: turn_id.clone() })
+        true
+    } })
+    if !enqueued {
+        turn_abort_reserved(e, child.id.clone(), turn_id.clone())
+        delegation_release_task(e, task.id.clone())
+        let _ = s.delete_thread_tree(child.id.clone()) ?? []
+        fail EngineError.Closed
+    }
+    delegation_publish_subagent(e, task.id.clone(), "running", task_text.clone())
+    delegation_persist_subagent_card(e, task.id.clone())
+    Engine.push_app_event(e, types.EngineEvent.ThreadChanged { thread: child.clone() })
+    if !req.wait {
+        return DelegateStatus {
+            task_id: task.id.clone(),
+            child_thread_id: child.id.clone(),
+            status: "running",
+            summary: "",
+            error: "",
+            provider: .Some(mut_target),
+            model: mut_model.clone(),
+            wait_timed_out: false,
+            next: WAKE_NEXT.clone(),
+        }
+    }
+    let ids: Vec<str> = [task.id.clone()]
+    let _ = parent_id
+    let results = Engine.wait_tasks(e, parent_id.clone(), ids)?
+    if results.len() == 0 {
+        fail EngineError.invalid("unknown task: ${task.id}")
+    }
+    try {
+        results.get(0)?
+    } catch {
+        std.NotFound { .. } => fail EngineError.invalid("unknown task: ${task.id}"),
+    }
+}
+
+pub fn delegation_suppress_wakes(e: Engine, parent_id: str) needs { std.sys.Clock } {
+    Shared.with_mutex(e.state, { mut st => {
+        let keys: Vec<str> = []
+        for k in st.tasks.keys_view() {
+            keys.push(k.clone())
+        }
+        for key in keys {
+            match st.tasks.get_cloned_str(key.clone()) {
+                .Some(t) => {
+                    if t.parent_id == parent_id {
+                        let mut_task = t.clone()
+                        mut_task.no_wake = true
+                        st.tasks.insert(key.clone(), move mut_task)
+                    }
+                }
+                .None => ()
+            }
+        }
+        let _ = st.wakes.remove(parent_id.clone())
+    } })
+}
+
+pub fn delegation_cancel_tree(e: Engine, parent_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let visited: std.SecureMap<str, bool> = try {
+        std.SecureMap.new<str, bool>()?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let pending: Vec<str> = [parent_id.clone()]
+    visited.insert(parent_id.clone(), true)
+    let task_ids: Vec<str> = []
+    let idx: u64 = 0
+    while idx < pending.len() {
+        let cur = pending[idx].clone()
+        let found = Shared.with_mutex(e.state, { mut st => {
+            let out: Vec<(str, str)> = []
+            for k in st.tasks.keys_view() {
+                match st.tasks.get_cloned_str(k.clone()) {
+                    .Some(t) => {
+                        if t.parent_id == cur && t.status == "running" {
+                            out.push((t.id.clone(), t.child_thread_id.clone()))
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            out
+        } })
+        for pair in found {
+            task_ids.push(pair.0.clone())
+            if !pair.1.is_empty() && !visited.contains_str(pair.1.clone()) {
+                visited.insert(pair.1.clone(), true)
+                pending.push(pair.1.clone())
+            }
+        }
+        idx += 1
+    }
+    for id in task_ids {
+        let _ = match (try { Engine.cancel_task(e, "", id.clone())? }) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+pub fn delegation_maybe_wake(e: Engine, task_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let claimed = Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                if task.parent_id.is_empty() || task.status == "running" || task.delivered || task.wake_queued || task.no_wake || task.waiters > 0 {
+                    return ""
+                }
+                let mut_task = task.clone()
+                mut_task.wake_queued = true
+                st.tasks.insert(task_id.clone(), move mut_task)
+                let existing = match st.wakes.get_cloned_str(task.parent_id.clone()) {
+                    .Some(v) => v.clone(),
+                    .None => [],
+                }
+                let next: Vec<str> = []
+                for id in existing {
+                    next.push(id.clone())
+                }
+                next.push(task_id.clone())
+                st.wakes.insert(task.parent_id.clone(), move next)
+                task.parent_id.clone()
+            }
+            .None => "",
+        }
+    } })
+    if !claimed.is_empty() {
+        delegation_deliver_wakes(e, claimed)
+    }
+}
+
+priv fn delegation_wake_message(tasks: Vec<DelegateTask>) -> str {
+    let out = WAKE_PREFIX.clone()
+    if tasks.len() == 1 {
+        out.push(" A delegated task finished.\n")
+    } else {
+        out.push(" ")
+        std.text.push_u64(mut out, tasks.len())
+        out.push(" delegated tasks finished.\n")
+    }
+    for task in tasks {
+        out.push("\n### ")
+        out.push(task.title.clone())
+        out.push(" (")
+        out.push(task.id.clone())
+        out.push(") \u{2014} ")
+        out.push(task.status.clone())
+        out.push("\n")
+        let body = first_nonempty(task.summary.clone(), task.error.clone())
+        if !body.trim().is_empty() {
+            out.push(truncate_tail(body.trim().clone(), WAKE_SUMMARY_LIMIT.to_u64()))
+            out.push("\n")
+        }
+    }
+    out.push("\nContinue with these results. Use task_result for a task's full status.")
+    out
+}
+
+pub fn delegation_deliver_wakes(e: Engine, parent_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let attempt: u64 = 0
+    while attempt < 16 {
+        let pending_ids: Vec<str> = Shared.with_mutex(e.state, { mut st => {
+            if st.closed {
+                return []
+            }
+            if st.deleted.contains_str(parent_id.clone()) {
+                let _ = st.wakes.remove(parent_id.clone())
+                return []
+            }
+            if st.turns.contains_str(parent_id.clone()) {
+                return []
+            }
+            let ids = match st.wakes.get_cloned_str(parent_id.clone()) {
+                .Some(v) => v.clone(),
+                .None => [],
+            }
+            if ids.len() > 0 {
+                let _ = st.wakes.remove(parent_id.clone())
+            }
+            ids
+        } })
+        if pending_ids.len() == 0 {
+            return
+        }
+        let owed_ids: Vec<str> = []
+        let owed: Vec<DelegateTask> = []
+        Shared.with_mutex(e.state, { mut st => {
+            for id in pending_ids {
+                match st.tasks.get_cloned_str(id.clone()) {
+                    .Some(t) => {
+                        if t.delivered || t.no_wake || t.status == "running" {
+                            continue
+                        }
+                        owed_ids.push(id.clone())
+                        owed.push(t.clone())
+                    }
+                    .None => ()
+                }
+            }
+        } })
+        if owed.len() == 0 {
+            return
+        }
+        let s = Engine.store_handle(e)
+        let thread = s.get_thread(parent_id) ?? types.Thread {}
+        if thread.id.is_empty() {
+            return
+        }
+        let resolved = Engine.resolve_provider_model(e, thread.clone(), .None, "")
+        let kind = resolved.0
+        let model = resolved.1
+        if !Engine.provider_available(e, kind) {
+            return
+        }
+        match (try { Engine.prepare_thread_worktree(e, thread.clone())? }) {
+            .Ok(()) => (),
+            .Err(_) => return,
+        }
+        let content = delegation_wake_message(owed.clone())
+        let launched: Result<(types.Message, str), EngineError> = try {
+            Result.Ok(Engine.launch_prompt_new(
+                e,
+                thread.clone(),
+                kind,
+                model.clone(),
+                content.clone(),
+                [],
+                "",
+                [],
+                false,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match launched {
+            .Ok(_) => {
+                Shared.with_mutex(e.state, { mut st => {
+                    for id in owed_ids {
+                        match st.tasks.get_cloned_str(id.clone()) {
+                            .Some(t) => {
+                                let mut_t = t.clone()
+                                mut_t.delivered = true
+                                st.tasks.insert(id.clone(), move mut_t)
+                            }
+                            .None => ()
+                        }
+                    }
+                } })
+                return
+            }
+            .Err(err) => {
+                let is_running = match err {
+                    .TurnRunning => true,
+                    _ => false,
+                }
+                if !is_running {
+                    return
+                }
+                let retry = Shared.with_mutex(e.state, { mut st => {
+                    if st.closed {
+                        return false
+                    }
+                    if st.deleted.contains_str(parent_id.clone()) {
+                        let _ = st.wakes.remove(parent_id.clone())
+                        return false
+                    }
+                    let existing = match st.wakes.get_cloned_str(parent_id.clone()) {
+                        .Some(v) => v.clone(),
+                        .None => [],
+                    }
+                    let combined: Vec<str> = []
+                    for id in owed_ids {
+                        combined.push(id.clone())
+                    }
+                    for id in existing {
+                        combined.push(id.clone())
+                    }
+                    st.wakes.insert(parent_id.clone(), move combined)
+                    !st.turns.contains_str(parent_id.clone())
+                } })
+                if !retry {
+                    return
+                }
+            }
+        }
+    }
+}
+
+pub fn delegation_publish_subagent_card(
+    e: Engine,
+    parent_id: str,
+    tool_id: str,
+    child_thread_id: str,
+    title: str,
+    provider: Option<types.ProviderKind>,
+    model: str,
+    status: str,
+    summary: str,
+    started_at: i64,
+    finished_at: i64,
+) needs { std.sys.Clock } {
+    if parent_id.is_empty() {
+        return
+    }
+    let event = types.StreamEvent {
+        r#type: types.EventType.SubagentUpdate,
+        thread_id: parent_id.clone(),
+        tool_id: tool_id.clone(),
+        tool_name: title.clone(),
+        status: status.clone(),
+        summary: truncate_tail(summary.trim().clone(), SUBAGENT_LIMIT),
+        child_thread_id: child_thread_id.clone(),
+        provider,
+        model: model.clone(),
+        started_at,
+        finished_at,
+        ..types.StreamEvent {}
+    }
+    let turn_id = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(parent_id.clone()) {
+            .Some(t) => t.turn_id.clone(),
+            .None => "",
+        }
+    } })
+    if !turn_id.is_empty() {
+        let _ = Engine.publish_turn_event(e, parent_id.clone(), turn_id, event.clone())
+    } else {
+        let _ = Engine.publish_plain(e, parent_id.clone(), event.clone())
+    }
+}
+
+pub fn delegation_publish_subagent(e: Engine, task_id: str, status: str, text: str) needs { std.sys.Clock } {
+    let task_opt = Shared.with_mutex(e.state, { mut st => st.tasks.get_cloned_str(task_id.clone()) })
+    let task = match task_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    if status == "running" && task.status != "running" {
+        return
+    }
+    delegation_publish_subagent_card(
+        e,
+        task.parent_id.clone(),
+        task_id.clone(),
+        task.child_thread_id.clone(),
+        task.title.clone(),
+        .Some(task.provider),
+        task.model.clone(),
+        status.clone(),
+        text.clone(),
+        task.created_at,
+        task.finished_at,
+    )
+}
+
+priv fn card_from_task(task: DelegateTask, status: str, summary: str) -> SubagentCard {
+    let card = SubagentCard {
+        kind: "subagent",
+        task_id: task.id.clone(),
+        child_thread_id: task.child_thread_id.clone(),
+        title: task.title.clone(),
+        status: status.clone(),
+        summary: truncate_tail(summary.trim().clone(), SUBAGENT_LIMIT),
+        provider: task.provider.wire(),
+        model: task.model.clone(),
+        started_at: task.created_at,
+        finished_at: task.finished_at,
+    }
+    card
+}
+
+pub fn delegation_persist_subagent_card(e: Engine, task_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let task_opt = Shared.with_mutex(e.state, { mut st => st.tasks.get_cloned_str(task_id.clone()) })
+    let task = match task_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    if task.parent_id.is_empty() {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let summary = if task.status == "running" { task.summary.clone() } else { first_nonempty(task.summary.clone(), task.error.clone()) }
+    let card = card_from_task(task.clone(), task.status.clone(), summary)
+    let encoded = std.json.encode(card)
+    let msg = s.append_message(store.AppendMessageParams {
+        thread_id: task.parent_id.clone(),
+        role: types.MessageRole.System,
+        content: encoded.clone(),
+        ..store.AppendMessageParams {}
+    }) ?? types.Message {}
+    if msg.id.is_empty() {
+        return
+    }
+    let mut_card_id = msg.id.clone()
+    let final_status: Option<(DelegateTask, str, str)> = Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(t) => {
+                let mut_t = t.clone()
+                mut_t.card_message_id = mut_card_id.clone()
+                let snap_status = t.status.clone()
+                let snap_summary = first_nonempty(t.summary.clone(), t.error.clone())
+                let snap_task = mut_t.clone()
+                st.tasks.insert(task_id.clone(), move mut_t)
+                if snap_status != "running" {
+                    return .Some((snap_task, snap_status, snap_summary))
+                }
+                .None
+            }
+            .None => .None,
+        }
+    } })
+    match final_status {
+        .Some(pair) => {
+            let terminal_card = card_from_task(pair.0.clone(), pair.1.clone(), pair.2.clone())
+            let _ = s.update_message_content(pair.0.card_message_id.clone(), std.json.encode(terminal_card)) ?? ()
+        }
+        .None => ()
+    }
+}
+
+pub fn delegation_update_subagent_card(e: Engine, task_id: str, status: str, summary: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let task_opt = Shared.with_mutex(e.state, { mut st => st.tasks.get_cloned_str(task_id.clone()) })
+    let task = match task_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    if task.card_message_id.is_empty() {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let card = card_from_task(task.clone(), status.clone(), summary)
+    let encoded = std.json.encode(card)
+    let _ = s.update_message_content(task.card_message_id.clone(), encoded) ?? ()
+}
+
+pub fn delegation_persist_child_card(
+    e: Engine,
+    parent_id: str,
+    session_id: str,
+    child_thread_id: str,
+    title: str,
+    started_at: i64,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let s = Engine.store_handle(e)
+    let mut_provider = ""
+    let mut_model = ""
+    match (try { s.get_thread(child_thread_id.clone())? }) {
+        .Ok(child) => {
+            mut_provider = child.active_provider.wire()
+            mut_model = child.active_model.clone()
+        }
+        .Err(_) => ()
+    }
+    let card = SubagentCard {
+        kind: "subagent",
+        task_id: session_id.clone(),
+        child_thread_id: child_thread_id.clone(),
+        title: title.clone(),
+        status: "running",
+        summary: "",
+        provider: mut_provider.clone(),
+        model: mut_model.clone(),
+        started_at,
+        finished_at: 0i64,
+    }
+    let encoded = std.json.encode(card)
+    let msg = s.append_message(store.AppendMessageParams {
+        thread_id: parent_id.clone(),
+        role: types.MessageRole.System,
+        content: encoded.clone(),
+        ..store.AppendMessageParams {}
+    }) ?? types.Message {}
+    if msg.id.is_empty() {
+        return ""
+    }
+    msg.id.clone()
+}
+
+pub fn delegation_update_child_card(
+    e: Engine,
+    card_id: str,
+    parent_id: str,
+    session_id: str,
+    child_thread_id: str,
+    title: str,
+    status: str,
+    summary_in: str,
+    started_at: i64,
+    finished_at: i64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let s = Engine.store_handle(e)
+    let mut_provider = ""
+    let mut_model = ""
+    match (try { s.get_thread(child_thread_id.clone())? }) {
+        .Ok(child) => {
+            mut_provider = child.active_provider.wire()
+            mut_model = child.active_model.clone()
+        }
+        .Err(_) => ()
+    }
+    let summary = truncate_tail(summary_in.trim().clone(), SUBAGENT_LIMIT)
+    if !card_id.is_empty() {
+        let card = SubagentCard {
+            kind: "subagent",
+            task_id: session_id.clone(),
+            child_thread_id: child_thread_id.clone(),
+            title: title.clone(),
+            status: status.clone(),
+            summary: summary.clone(),
+            provider: mut_provider.clone(),
+            model: mut_model.clone(),
+            started_at,
+            finished_at,
+        }
+        let _ = s.update_message_content(card_id.clone(), std.json.encode(card)) ?? ()
+    }
+    let provider_opt = provider_kind_alias(mut_provider.clone())
+    delegation_publish_subagent_card(
+        e,
+        parent_id.clone(),
+        session_id.clone(),
+        child_thread_id.clone(),
+        title.clone(),
+        provider_opt,
+        mut_model.clone(),
+        status.clone(),
+        summary.clone(),
+        started_at,
+        finished_at,
+    )
+}
+
+priv fn native_mirror_terminal(status: str) -> bool {
+    let lowered = std.text.ascii_lower_str(status.trim())
+    lowered == "done" || lowered == "completed" || lowered == "cancelled" || lowered == "canceled" || lowered == "error" || lowered == "failed"
+}
+
+pub fn delegation_start_mirrored_child(
+    e: Engine,
+    parent: types.Thread,
+    event: types.StreamEvent,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let session_id = event.child_session_id.trim().clone()
+    if session_id.is_empty() {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let existing = s.get_thread_by_provider_session(types.ProviderKind.Opencode, session_id.clone()) ?? types.Thread {}
+    if !existing.id.is_empty() {
+        return
+    }
+    let mut_title = event.tool_name.trim().clone()
+    if mut_title.is_empty() {
+        mut_title = "Subagent"
+    }
+    let child = s.create_thread(store.CreateThreadParams {
+        title: mut_title.clone(),
+        cwd: parent.cwd.clone(),
+        parent_thread_id: parent.id.clone(),
+        active_provider: types.ProviderKind.Opencode,
+        active_model: parent.active_model.clone(),
+        status: store.STATUS_RUNNING.clone(),
+        ..store.CreateThreadParams {}
+    }) ?? types.Thread {}
+    if child.id.is_empty() {
+        return
+    }
+    let _ = s.set_provider_session(child.id.clone(), types.ProviderKind.Opencode, session_id.clone()) ?? ()
+    let turn_id_res: Result<str, EngineError> = try {
+        Result.Ok(turn_reserve_slot(e, child.id.clone(), types.ProviderKind.Opencode, child.active_model.clone(), true, TurnKind.Mirrored)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    let turn_id = match turn_id_res {
+        .Ok(t) => t,
+        .Err(_) => {
+            engine_set_thread_status(s.clone(), child.id.clone(), store.STATUS_IDLE)
+            return
+        }
+    }
+    let started_at = child.created_at
+    let card_id = delegation_persist_child_card(e, parent.id.clone(), session_id.clone(), child.id.clone(), mut_title.clone(), started_at)
+    delegation_publish_subagent_card(
+        e,
+        parent.id.clone(),
+        session_id.clone(),
+        child.id.clone(),
+        mut_title.clone(),
+        .Some(types.ProviderKind.Opencode),
+        child.active_model.clone(),
+        "running",
+        "",
+        started_at,
+        0i64,
+    )
+    Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(child.id.clone()) {
+            .Some(t) => {
+                let mut_t = t.clone()
+                mut_t.child_session_id = session_id.clone()
+                mut_t.card_id = card_id.clone()
+                mut_t.parent_id = parent.id.clone()
+                mut_t.title = mut_title.clone()
+                st.turns.insert(child.id.clone(), move mut_t)
+            }
+            .None => ()
+        }
+        if !st.closed {
+            st.jobs.push(EngineJob.WatchMirror {
+                thread_id: child.id.clone(),
+                turn_id: turn_id.clone(),
+                session_id: session_id.clone(),
+                card_id: card_id.clone(),
+                parent_id: parent.id.clone(),
+                title: mut_title.clone(),
+            })
+        }
+    } })
+    Engine.push_app_event(e, types.EngineEvent.ThreadChanged { thread: child.clone() })
+}
+
+priv fn delegation_finish_native(e: Engine, mirror_in: NativeMirror, status_in: str, summary_in: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let mirror = mirror_in.clone()
+    if mirror.done {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let lowered = std.text.ascii_lower_str(status_in.trim())
+    let card_status = if lowered == "error" || lowered == "failed" {
+        "error"
+    } else if lowered == "cancelled" || lowered == "canceled" {
+        "cancelled"
+    } else {
+        "done"
+    }
+    let thread_status = if card_status == "error" { store.STATUS_ERROR.clone() } else { store.STATUS_IDLE.clone() }
+    let finished_at = now_ms()
+    let text = summary_in.trim().clone()
+    if !text.is_empty() {
+        let _ = s.append_message(store.AppendMessageParams {
+            thread_id: mirror.thread_id.clone(),
+            role: types.MessageRole.Assistant,
+            provider: .Some(mirror.provider),
+            content: text.clone(),
+            ..store.AppendMessageParams {}
+        }) ?? types.Message {}
+    }
+    engine_set_thread_status(s.clone(), mirror.thread_id.clone(), thread_status)
+    let sub_id = mirror.key.clone()
+    let sub_trim = match (try { sub_id.find("\u{0}")? }) {
+        .Ok(idx) => sub_id[idx + 1..sub_id.len()].clone(),
+        .Err(_) => sub_id.clone(),
+    }
+    delegation_update_child_card(
+        e,
+        mirror.card_id.clone(),
+        mirror.parent_id.clone(),
+        sub_trim.clone(),
+        mirror.thread_id.clone(),
+        mirror.title.clone(),
+        card_status.clone(),
+        text.clone(),
+        mirror.started_at,
+        finished_at,
+    )
+    let turn_id = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(mirror.thread_id.clone()) {
+            .Some(t) => t.turn_id.clone(),
+            .None => "",
+        }
+    } })
+    if !turn_id.is_empty() {
+        let terminal = types.StreamEvent {
+            r#type: types.EventType.Done,
+            thread_id: mirror.thread_id.clone(),
+            status: card_status.clone(),
+            ..types.StreamEvent {}
+        }
+        let _ = turn_finish_terminal(e, mirror.thread_id.clone(), turn_id.clone(), terminal, true)
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        match st.mirrors.get_cloned_str(mirror.key.clone()) {
+            .Some(m) => {
+                let mut_m = m.clone()
+                mut_m.done = true
+                mut_m.finished_at = finished_at
+                st.mirrors.insert(mirror.key.clone(), move mut_m)
+            }
+            .None => ()
+        }
+    } })
+}
+
+pub fn delegation_mirror_native(
+    e: Engine,
+    parent: types.Thread,
+    provider_kind: types.ProviderKind,
+    event: types.StreamEvent,
+) -> MirrorInfo needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let sub_id = event.tool_id.trim().clone()
+    if sub_id.is_empty() {
+        return MirrorInfo {}
+    }
+    let key = "${parent.id}\u{0}$sub_id"
+    let existing = Shared.with_mutex(e.state, { mut st => st.mirrors.get_cloned_str(key.clone()) })
+    let mut_m = match existing {
+        .Some(m) => {
+            if m.done {
+                return MirrorInfo { child_id: m.thread_id.clone(), started_at: m.started_at, finished_at: m.finished_at }
+            }
+            m
+        }
+        .None => {
+            let s = Engine.store_handle(e)
+            let mut_title = event.tool_name.trim().clone()
+            if mut_title.is_empty() {
+                mut_title = "Subagent"
+            }
+            let child = s.create_thread(store.CreateThreadParams {
+                title: mut_title.clone(),
+                cwd: parent.cwd.clone(),
+                parent_thread_id: parent.id.clone(),
+                active_provider: provider_kind,
+                active_model: parent.active_model.clone(),
+                status: store.STATUS_RUNNING.clone(),
+                ..store.CreateThreadParams {}
+            }) ?? types.Thread {}
+            if child.id.is_empty() {
+                return MirrorInfo {}
+            }
+            let _ = s.set_provider_session(child.id.clone(), provider_kind, sub_id.clone()) ?? ()
+            let turn_id_res: Result<str, EngineError> = try {
+                Result.Ok(turn_reserve_slot(e, child.id.clone(), provider_kind, child.active_model.clone(), true, TurnKind.NativeMirror)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match turn_id_res {
+                .Ok(_) => (),
+                .Err(_) => {
+                    engine_set_thread_status(s.clone(), child.id.clone(), store.STATUS_IDLE)
+                    return MirrorInfo {}
+                }
+            }
+            let started_at = child.created_at
+            let card_id = delegation_persist_child_card(e, parent.id.clone(), sub_id.clone(), child.id.clone(), mut_title.clone(), started_at)
+            delegation_publish_subagent_card(
+                e,
+                parent.id.clone(),
+                sub_id.clone(),
+                child.id.clone(),
+                mut_title.clone(),
+                .Some(provider_kind),
+                child.active_model.clone(),
+                "running",
+                "",
+                started_at,
+                0i64,
+            )
+            let mirror = NativeMirror {
+                key: key.clone(),
+                thread_id: child.id.clone(),
+                card_id,
+                parent_id: parent.id.clone(),
+                provider: provider_kind,
+                started_at,
+                finished_at: 0i64,
+                done: false,
+                title: mut_title.clone(),
+                seen_tools: [],
+            }
+            Shared.with_mutex(e.state, { mut st => {
+                st.mirrors.insert(key.clone(), mirror.clone())
+            } })
+            Engine.push_app_event(e, types.EngineEvent.ThreadChanged { thread: child.clone() })
+            mirror
+        }
+    }
+    let s = Engine.store_handle(e)
+    let rename = event.tool_name.trim().clone()
+    if !rename.is_empty() && rename != mut_m.title {
+        mut_m.title = rename.clone()
+        let _ = s.update_thread(mut_m.thread_id.clone(), store.UpdateThreadParams { title: .Some(rename.clone()), ..store.UpdateThreadParams {} }) ?? types.Thread {}
+    }
+    let child_turn_id = Shared.with_mutex(e.state, { mut st => {
+        match st.turns.get_cloned_str(mut_m.thread_id.clone()) {
+            .Some(t) => t.turn_id.clone(),
+            .None => "",
+        }
+    } })
+    match event.subagent_tool {
+        .Some(tool) => {
+            if !child_turn_id.is_empty() {
+                let start_ev = types.StreamEvent {
+                    r#type: types.EventType.ToolStart,
+                    thread_id: mut_m.thread_id.clone(),
+                    tool_id: tool.id.clone(),
+                    tool_name: tool.name.clone(),
+                    summary: tool.summary.clone(),
+                    ..types.StreamEvent {}
+                }
+                let _ = Engine.publish_turn_event(e, mut_m.thread_id.clone(), child_turn_id.clone(), start_ev)
+            }
+            if native_mirror_terminal(tool.status.clone()) {
+                let seen = contains_str(mut_m.seen_tools.clone(), tool.id.clone())
+                if !seen {
+                    mut_m.seen_tools.push(tool.id.clone())
+                    if mut_m.seen_tools.len() > MAX_NATIVE_MIRROR_TOOLS {
+                        let mut_next: Vec<str> = []
+                        for i in 1..mut_m.seen_tools.len() {
+                            mut_next.push(mut_m.seen_tools[i].clone())
+                        }
+                        mut_m.seen_tools = mut_next
+                    }
+                    let mut_line = tool.name.trim().clone()
+                    mut_line.push(": ")
+                    mut_line.push(tool.summary.trim().clone())
+                    let line = mut_line.trim().clone()
+                    let _ = s.append_message(store.AppendMessageParams {
+                        thread_id: mut_m.thread_id.clone(),
+                        role: types.MessageRole.ToolSummary,
+                        provider: .Some(mut_m.provider),
+                        model: parent.active_model.clone(),
+                        content: line,
+                        ..store.AppendMessageParams {}
+                    }) ?? types.Message {}
+                }
+                if !child_turn_id.is_empty() {
+                    let end_ev = types.StreamEvent {
+                        r#type: types.EventType.ToolEnd,
+                        thread_id: mut_m.thread_id.clone(),
+                        tool_id: tool.id.clone(),
+                        tool_name: tool.name.clone(),
+                        status: tool.status.clone(),
+                        summary: tool.summary.clone(),
+                        ..types.StreamEvent {}
+                    }
+                    let _ = Engine.publish_turn_event(e, mut_m.thread_id.clone(), child_turn_id.clone(), end_ev)
+                }
+            }
+        }
+        .None => ()
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        st.mirrors.insert(key.clone(), mut_m.clone())
+    } })
+    if native_mirror_terminal(event.status.clone()) {
+        delegation_finish_native(e, mut_m.clone(), event.status.clone(), event.summary.clone())
+    }
+    let updated = Shared.with_mutex(e.state, { mut st => st.mirrors.get_cloned_str(key.clone()) })
+    match updated {
+        .Some(m) => MirrorInfo { child_id: m.thread_id.clone(), started_at: m.started_at, finished_at: m.finished_at },
+        .None => MirrorInfo { child_id: mut_m.thread_id.clone(), started_at: mut_m.started_at, finished_at: mut_m.finished_at },
+    }
+}
+
+pub fn delegation_finish_native_mirrors(e: Engine, parent_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let mirrors: Vec<NativeMirror> = Shared.with_mutex(e.state, { mut st => {
+        let out: Vec<NativeMirror> = []
+        for k in st.mirrors.keys_view() {
+            match st.mirrors.get_cloned_str(k.clone()) {
+                .Some(m) => {
+                    if m.parent_id == parent_id {
+                        out.push(m.clone())
+                    }
+                }
+                .None => ()
+            }
+        }
+        out
+    } })
+    for m in mirrors.clone() {
+        if !m.done {
+            delegation_finish_native(e, m.clone(), "done", "")
+        }
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        for m in mirrors {
+            let _ = st.mirrors.remove(m.key.clone())
+        }
+    } })
+}

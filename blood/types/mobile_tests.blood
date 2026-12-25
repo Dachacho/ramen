@@ -1,0 +1,49 @@
+namespace types
+
+test "mobile mode wire strings" {
+    assert std.json.encode(MobileMode.Off) == "\"off\""
+    assert std.json.encode(MobileMode.Tailscale) == "\"tailscale\""
+    assert std.json.encode(MobileMode.Lan) == "\"lan\""
+    assert std.json.decode<MobileMode>("\"lan\"")? == MobileMode.Lan
+    assert MobileMode.wire(MobileMode.Tailscale) == "tailscale"
+    assert MobileMode.parse("off") == Option.Some(MobileMode.Off)
+    assert MobileMode.parse("bad") is .None
+}
+
+test "disabled mobile status encodes null pairing" {
+    let status = MobileStatus {}
+    let expected = r#"{"enabled":false,"mode":"off","tailscale":{"installed":false,"running":false},"lan":{"available":false},"pairing":null}"#
+    assert std.json.encode(status) == expected
+    assert std.json.decode<MobileStatus>(expected)? == status
+}
+
+test "enabled mobile status with pairing round trips" {
+    let status = MobileStatus {
+        enabled: true,
+        mode: MobileMode.Tailscale,
+        url: "https://mac.example.ts.net",
+        error: "",
+        tailscale: TailscaleInfo {
+            installed: true,
+            running: true,
+            dns_name: "mac.example.ts.net",
+            owner_login: "me@example.com",
+        },
+        lan: LanInfo { available: true, ip: "192.168.1.20" },
+        pairing: Option.Some(PairInfo {
+            code: "ABCD-EFGH",
+            pair_url: "https://mac.example.ts.net/?pair=ABCD-EFGH",
+            qr_svg: "<svg></svg>",
+            expires_at: 1_700_000_000_000,
+        }),
+    }
+    let encoded = std.json.encode(status)
+    assert encoded.contains("\"mode\":\"tailscale\"")
+    assert encoded.contains("\"dnsName\":\"mac.example.ts.net\"")
+    assert encoded.contains("\"ownerLogin\":\"me@example.com\"")
+    assert encoded.contains("\"pairUrl\":\"https://mac.example.ts.net/?pair=ABCD-EFGH\"")
+    assert encoded.contains("\"qrSvg\":\"<svg></svg>\"")
+    assert encoded.contains("\"expiresAt\":1700000000000")
+    assert !encoded.contains("\"error\"")
+    assert std.json.decode<MobileStatus>(encoded)? == status
+}

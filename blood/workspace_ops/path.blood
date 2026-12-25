@@ -1,0 +1,689 @@
+namespace workspace_ops
+
+/// A resolved local open target and optional editor line range.
+@derive(Eq, Show)
+pub struct OpenTarget {
+    pub path: str = ""
+    pub line: i64 = 0
+    pub end_line: i64 = 0
+}
+
+/// Last index of byte `b` in `s`.
+pub fn last_index_of_byte(s: str, b: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Joins two path fragments without duplicating slashes.
+pub fn join_path(base: str, child: str) -> str {
+    if base.is_empty() {
+        return child.clone()
+    }
+    if base == "/" {
+        return "/$child"
+    }
+    if base.ends_with("/") {
+        return "$base$child"
+    }
+    "$base/$child"
+}
+
+/// Lexical basename of a path, matching Go's filepath.Base for ordinary paths.
+pub fn base_name(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    if path == "/" {
+        return "/"
+    }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i + 1 == end {
+                return "/"
+            }
+            return slice_owned(path, i + 1, end)
+        }
+    }
+    slice_owned(path, 0, end)
+}
+
+/// Lexical dirname of a path.
+pub fn dir_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return slice_owned(path, 0, i)
+        }
+    }
+    "."
+}
+
+/// Lower-cased extension including its leading dot, or empty.
+pub fn extension_lower(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slash = last_index_of_byte(slice_owned(path, 0, end), '/')
+    let dot = last_index_of_byte(slice_owned(path, 0, end), '.')
+    let d = match dot {
+        .Some(v) => v,
+        .None => return "",
+    }
+    if slash is .Some(sv) && d <= sv {
+        return ""
+    }
+    std.text.ascii_lower_str(slice_owned(path, d, end))
+}
+
+/// Lexical clean of an absolute or relative path, matching lexical normalization.
+pub fn normalize_path(path: str) -> str {
+    std.path.normalize(path)
+}
+
+/// Canonical existing path if it exists and resolves to an absolute path.
+pub fn canonical_existing(path: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let got: Option<str> = try {
+        .Some(std.sys.Fs.resolve(trimmed)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(resolved) => {
+            if !std.path.is_abs(resolved) {
+                return .None
+            }
+            let exists = try {
+                let _ = std.sys.Fs.lstat(resolved)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if exists { .Some(resolved) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Canonicalizes a path when it exists, otherwise returns its lexical clean.
+pub fn resolve_cwd_path(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(path),
+    }
+}
+
+/// True when target is root itself or a descendant, using lexical path relation.
+pub fn path_within(root: str, target: str) -> bool {
+    if root.is_empty() || target.is_empty() {
+        return false
+    }
+    let clean_root = std.path.normalize(root)
+    let clean_target = std.path.normalize(target)
+    let rel = std.path.relative(clean_root, clean_target)
+    rel != ".." && !rel.starts_with("../")
+}
+
+/// Expands a leading ~/ against HOME, leaving other paths unchanged.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } fails { Error } {
+    if path == "~" || path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() {
+            fail Error { kind: .Invalid, message: "resolve home dir: HOME is not set" }
+        }
+        if path == "~" {
+            return home
+        }
+        return join_path(home, slice_owned(path, 2, path.len()))
+    }
+    path.clone()
+}
+
+/// Resolves an existing path (expanding ~ and cwd-relative paths) through symlinks.
+pub fn resolve_existing(raw_path: str, cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if raw_path.is_empty() {
+        fail Error { kind: .Invalid, message: "empty path" }
+    }
+    if raw_path.contains("\x00") {
+        fail Error { kind: .Invalid, message: "invalid path" }
+    }
+    let expanded = expand_home(raw_path)?
+    let absolute = if std.path.is_abs(expanded) {
+        expanded
+    } else {
+        let base = cwd.trim()
+        if base.is_empty() {
+            fail Error { kind: .Invalid, message: "relative path \"$raw_path\" requires a working directory" }
+        }
+        join_path(base, expanded)
+    }
+    let clean = std.path.normalize(absolute)
+    let resolved = try {
+        std.sys.Fs.resolve(clean)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                fail Error { kind: .NotFound, message: "path not found: $raw_path" }
+            }
+            fail fail_io(e, "resolve path")
+        }
+    }
+    if !std.path.is_abs(resolved) {
+        fail Error { kind: .Invalid, message: "resolve path: result is not absolute" }
+    }
+    try {
+        let _ = std.sys.Fs.lstat(resolved)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error { kind: .NotFound, message: "path not found: $raw_path" },
+        std.sys.IoError { .. } => fail Error { kind: .Other, message: "resolve path failed" },
+    }
+    resolved
+}
+
+priv fn resolve_existing_result(raw_path: str, cwd: str) -> std.Result<str, Error> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.Result.Ok(resolve_existing(raw_path, cwd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+}
+
+priv const SENSITIVE_HOME_DIRS: [str; 9] = [
+    ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker",
+    ".config/gh", ".config/gcloud", "Library/Keychains",
+]
+
+/// Rejects cwds that would expose more than a project to file APIs.
+/// Returns an error message when unsafe, or `.None` when safe.
+pub fn unsafe_cwd_for(cwd: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if cwd.is_empty() || !std.path.is_abs(cwd) {
+        return .Some("cwd must be an absolute path")
+    }
+    let resolved = resolve_cwd_path(cwd)
+    if resolved == "/" {
+        return .Some("cwd cannot be the filesystem root")
+    }
+    if home.is_empty() {
+        return .None
+    }
+    let home_resolved = resolve_cwd_path(home)
+    if path_within(resolved, home_resolved) {
+        return .Some("cwd cannot be your home directory or one of its parents; pick a project folder")
+    }
+    if path_within(home_resolved, resolved) {
+        let rel = std.path.relative(home_resolved, resolved)
+        if !rel.contains("/") && rel.starts_with(".") {
+            return .Some("cwd cannot be a hidden folder in your home directory")
+        }
+        for dir in SENSITIVE_HOME_DIRS {
+            if path_within(join_path(home_resolved, dir), resolved) {
+                return .Some("cwd cannot be inside a credentials folder (~/$dir)")
+            }
+        }
+    }
+    .None
+}
+
+/// Rejects unsafe thread working directories using the process HOME.
+pub fn unsafe_cwd(cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    unsafe_cwd_for(cwd, home)
+}
+
+/// Canonicalizes a root list, dropping missing entries and duplicates.
+pub fn canonicalize_roots(roots: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for root in roots {
+        let canonical = match canonical_existing(root) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let dup = for seen in out {
+            if seen == canonical {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(canonical)
+        }
+    }
+    out
+}
+
+/// Builds canonical project plus safe thread roots for file/open confinement.
+pub fn open_roots(project_roots: Vec<str>, thread_cwds: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let raw: Vec<str> = []
+    for root in project_roots {
+        if !root.trim().is_empty() {
+            raw.push(root.clone())
+        }
+    }
+    for cwd in thread_cwds {
+        if unsafe_cwd(cwd) is .None {
+            raw.push(cwd.clone())
+        }
+    }
+    canonicalize_roots(raw)
+}
+
+pub fn path_within_roots(target: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        if path_within(root, target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the matching root for a canonical target path, or empty string.
+pub fn matching_root(target: str, roots: Vec<str>) -> str {
+    for root in roots {
+        if path_within(root, target) {
+            return root.clone()
+        }
+    }
+    ""
+}
+
+/// Parses a `#L10` or `#L10-L20` fragment suffix.
+pub fn parse_line_fragment(fragment: str) -> Option<(u64, u64)> {
+    if fragment.len() == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    let first = fragment.byte(0)
+    if first == 'L' || first == 'l' {
+        at = 1
+    }
+    if at >= fragment.len() || !std.text.is_ascii_digit(fragment.byte(at)) {
+        if first == 'L' || first == 'l' {
+            return .None
+        }
+        at = 0
+    }
+    // For hash fragments the leading L is mandatory; file URL fragments allow digits too.
+    if first != 'L' && first != 'l' && !std.text.is_ascii_digit(first) {
+        return .None
+    }
+    let line_start = at
+    while at < fragment.len() && std.text.is_ascii_digit(fragment.byte(at)) {
+        at += 1
+    }
+    if at == line_start {
+        return .None
+    }
+    let line = match parse_u64_slice(fragment, line_start, at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if at == fragment.len() {
+        return .Some((line, 0))
+    }
+    if fragment.byte(at) != '-' {
+        return .None
+    }
+    at += 1
+    if at < fragment.len() && (fragment.byte(at) == 'L' || fragment.byte(at) == 'l') {
+        at += 1
+    }
+    let end_start = at
+    while at < fragment.len() && std.text.is_ascii_digit(fragment.byte(at)) {
+        at += 1
+    }
+    if end_start == at || at != fragment.len() {
+        return .None
+    }
+    let end_line = match parse_u64_slice(fragment, end_start, at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if end_line >= line {
+        .Some((line, end_line))
+    } else {
+        .Some((line, 0))
+    }
+}
+
+priv fn parse_u64_slice(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to {
+        return .None
+    }
+    let part = slice_owned(s, from, to)
+    let n = match (try {
+        std.text.parse_u64(part)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }) {
+        v => v,
+    }
+    .Some(n)
+}
+
+/// Parses one of the hash line-fragment forms anchored to a target suffix.
+priv fn parse_hash_line_fragment(fragment: str) -> Option<(u64, u64)> {
+    if fragment.len() == 0 {
+        return .None
+    }
+    let first = fragment.byte(0)
+    if first != 'L' && first != 'l' {
+        return .None
+    }
+    parse_line_fragment(fragment)
+}
+
+/// Strips a trailing :line or :line:col suffix when the tail is numeric.
+priv fn split_colon_line(path: str) -> Option<(str, u64)> {
+    let idx = match last_index_of_byte(path, ':') {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if idx + 1 >= path.len() {
+        return .None
+    }
+    let tail = slice_owned(path, idx + 1, path.len())
+    let at: u64 = 0
+    while at < tail.len() && std.text.is_ascii_digit(tail.byte(at)) {
+        at += 1
+    }
+    if at == 0 {
+        return .None
+    }
+    let line_part = slice_owned(tail, 0, at)
+    if at < tail.len() {
+        if tail.byte(at) != ':' {
+            return .None
+        }
+        at += 1
+        let col_start = at
+        while at < tail.len() && std.text.is_ascii_digit(tail.byte(at)) {
+            at += 1
+        }
+        if col_start == at || at != tail.len() {
+            return .None
+        }
+    }
+    let line = match parse_u64_slice(line_part, 0, line_part.len()) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if line == 0 {
+        return .None
+    }
+    .Some((slice_owned(path, 0, idx), line))
+}
+
+/// Resolves a file URL target, rejecting remote hosts and userinfo.
+priv fn resolve_file_url(target: str, cwd: str) -> OpenTarget needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let parsed = try {
+        std.url.parse(target)?
+    } catch {
+        _ => fail Error { kind: .Invalid, message: "invalid file URL" },
+    }
+    if !parsed.userinfo.is_empty() {
+        fail Error { kind: .Invalid, message: "file URL must not contain userinfo" }
+    }
+    if !parsed.host.is_empty() && !std.text.eq_ignore_ascii_case(parsed.host, "localhost") {
+        fail Error { kind: .Invalid, message: "unsupported file URL host \"${parsed.host}\"" }
+    }
+    if parsed.path.is_empty() {
+        fail Error { kind: .Invalid, message: "empty path" }
+    }
+    let decoded_path = ""
+    try {
+        std.enc.push_percent_decode(mut decoded_path, parsed.path)?
+    } catch {
+        _ => fail Error { kind: .Invalid, message: "invalid file URL encoding" },
+    }
+    if contains_any_control(decoded_path) {
+        fail Error { kind: .Invalid, message: "invalid file URL path" }
+    }
+    let line: i64 = 0
+    let end_line: i64 = 0
+    match parsed.fragment {
+        .Some(frag) => {
+            match parse_line_fragment(frag) {
+                .Some(pair) => {
+                    let (l, e) = pair
+                    if l > 0 {
+                        line = l.to_i64()
+                    }
+                    if e >= l && l > 0 {
+                        end_line = e.to_i64()
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let resolved = resolve_existing(decoded_path, cwd)?
+    OpenTarget { path: resolved, line, end_line }
+}
+
+/// Resolves a user-supplied target with optional hash/colon line information.
+pub fn resolve_open_target(target_raw: str, cwd: str) -> OpenTarget needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let target = target_raw.trim()
+    if target.is_empty() {
+        fail Error { kind: .Invalid, message: "target is required" }
+    }
+    if contains_any_control(target) {
+        fail Error { kind: .Invalid, message: "invalid target" }
+    }
+    if std.text.ascii_lower_str(target).starts_with("file://") {
+        return resolve_file_url(target, cwd)?
+    }
+
+    let direct = resolve_existing_result(target, cwd)
+    match direct {
+        .Ok(path) => return OpenTarget { path, line: 0, end_line: 0 },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail err
+            }
+        },
+    }
+
+    let path = target.clone()
+    let line: i64 = 0
+    let end_line: i64 = 0
+    match last_index_of_byte(path, '#') {
+        .Some(idx) => {
+            let frag = slice_owned(path, idx + 1, path.len())
+            match parse_hash_line_fragment(frag) {
+                .Some(pair) => {
+                    let (l, e) = pair
+                    if l > 0 {
+                        line = l.to_i64()
+                    }
+                    if e >= l && l > 0 {
+                        end_line = e.to_i64()
+                    }
+                    path = slice_owned(path, 0, idx)
+                }
+                .None => {
+                    let last_slash: i64 = match last_index_of_byte(path, '/') {
+                        .Some(v) => v.to_i64(),
+                        .None => -1,
+                    }
+                    if idx.to_i64() > last_slash {
+                        path = slice_owned(path, 0, idx)
+                    }
+                },
+            }
+        }
+        .None => {}
+    }
+    path = path.trim()
+    if path.is_empty() {
+        fail Error { kind: .Invalid, message: "empty path" }
+    }
+
+    let stripped_line: i64 = 0
+    let without_colon = ""
+    if line == 0 {
+        match split_colon_line(path) {
+            .Some(pair) => {
+                let (base, n) = pair
+                without_colon = base
+                stripped_line = n.to_i64()
+            }
+            .None => {}
+        }
+    }
+
+    let first = resolve_existing_result(path, cwd)
+    match first {
+        .Ok(resolved) => return OpenTarget { path: resolved, line, end_line },
+        .Err(err) => {
+            if !without_colon.is_empty() {
+                match resolve_existing_result(without_colon, cwd) {
+                    .Ok(resolved2) => return OpenTarget { path: resolved2, line: stripped_line, end_line: 0 },
+                    .Err(_) => fail err,
+                }
+            }
+            fail err
+        },
+    }
+}
+
+/// Validates that a path resolved inside a root is a regular file or directory.
+pub fn require_regular_or_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let info = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Some("target does not exist or is unreadable"),
+    }
+    if info.kind != .File && info.kind != .Dir {
+        return .Some("target is not a regular file or directory")
+    }
+    .None
+}
+
+const EXTERNAL_BLOCKED_EXTS: [str; 37] = [
+    ".app", ".command", ".tool", ".action", ".workflow",
+    ".pkg", ".mpkg", ".dmg", ".scpt", ".applescript",
+    ".terminal", ".inetloc", ".webloc", ".url", ".desktop",
+    ".sh", ".zsh", ".bash", ".csh", ".ksh", ".fish",
+    ".py", ".rb", ".pl", ".jar", ".jnlp",
+    ".exe", ".bat", ".cmd", ".msi", ".ps1", ".lnk",
+    ".vbs", ".hta", ".scr", ".appimage", ".run",
+]
+
+/// Returns an error when POST /api/open must refuse this target as launchable.
+pub fn external_open_refusal(path: str, kind: std.sys.FileKind, mode: u16) -> Option<str> {
+    let ext = extension_lower(path)
+    for blocked in EXTERNAL_BLOCKED_EXTS {
+        if ext == blocked {
+            return .Some("refusing to open executable or application bundle externally: ${base_name(path)}")
+        }
+    }
+    if kind is .File && (mode & 0o111) != 0 {
+        return .Some("refusing to open executable or application bundle externally: ${base_name(path)}")
+    }
+    .None
+}
+
+/// Returns an error message when a repository-relative path is not clean/local.
+pub fn clean_relative_error(path: str) -> Option<str> {
+    if path.is_empty() || path == "." {
+        return .Some("invalid checkpoint path")
+    }
+    if path.starts_with("/") || path.contains("\x00") {
+        return .Some("invalid checkpoint path")
+    }
+    if path.ends_with("/") {
+        return .Some("invalid checkpoint path")
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            return .Some("invalid checkpoint path")
+        }
+        if std.text.eq_ignore_ascii_case(part, ".git") {
+            return .Some("git metadata path")
+        }
+    }
+    .None
+}
+
+/// Validates that every parent directory component exists as a real directory,
+/// never following a symlink out of root.
+pub fn validate_relative_parents(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let err = clean_relative_error(path)
+    match err {
+        .Some(message) => return .Some(message),
+        .None => {}
+    }
+    let parts = path.split("/")
+    if parts.len() <= 1 {
+        return .None
+    }
+    let current = ""
+    for i in 0..parts.len() - 1 {
+        let part = parts.get(i) ?? ""
+        current = if current.is_empty() { part } else { "$current/$part" }
+        let full = join_path(root, current)
+        let info = try {
+            std.sys.Fs.lstat(full)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => {
+                return .Some("unsafe directory: $current")
+            },
+        }
+        if info.kind != .Dir {
+            return .Some("unsafe directory: $current")
+        }
+    }
+    .None
+}
+
+/// Reads at most max_bytes from a regular file without following a final symlink.
+pub fn read_prefix_nofollow(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.with_capacity(max_bytes)
+    while buffer.len() < max_bytes {
+        let want = max_bytes - buffer.len()
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buffer, want)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0 {
+            break
+        }
+    }
+    .Some(buffer.into_vec())
+}

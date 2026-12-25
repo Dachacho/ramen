@@ -1,0 +1,19 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    ffi: Ffi { symbols: ["umask"] }
+    deps: [
+        Dep { name: "types", source: .Path { path: "../types" } }
+        Dep { name: "engine", source: .Path { path: "../engine" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_unified", "blood_diff_patch", "blood_diff_lines", "blood_edit_find", "blood_edit_replace", "blood_differ_new", "blood_differ_lines", "blood_differ_unified", "blood_differ_free"] }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

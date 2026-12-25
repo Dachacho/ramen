@@ -1,0 +1,318 @@
+namespace mobile
+
+/// Pairing codes live for five minutes (milliseconds).
+pub const pairing_ttl_ms: i64 = 300_000
+pub const pairing_code_bytes: u64 = 16
+pub const mobile_token_bytes: u64 = 32
+pub const mobile_token_file_name: str = "mobile-token"
+pub const mobile_settings_file_name: str = "mobile-settings.json"
+
+priv fn io_detail(kind: std.sys.IoKind, path: str) -> str {
+    let out = kind.message()
+    if !path.is_empty() {
+        out.push(" (")
+        out.push(path)
+        out.push(")")
+    }
+    out
+}
+
+priv fn pairing_const_time_eq(a: str, b: str) -> bool {
+    let diff: u8 = 0
+    let n = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let ca: u8 = if i < a.len() { a.byte(i) } else { 0 }
+        let cb: u8 = if i < b.len() { b.byte(i) } else { 0 }
+        diff |= ca ^ cb
+    }
+    let len_diff: u64 = if a.len() == b.len() { 0 } else { 1 }
+    diff == 0 && len_diff == 0
+}
+
+priv struct PairingEntry {
+    code: str
+    expires_at_ms: i64 = 0
+}
+
+/// In-memory store of short-lived pairing codes. Every method takes an
+/// explicit `now_ms` so expiry is deterministic and testable.
+pub struct PairingBook {
+    priv codes: Vec<PairingEntry> = []
+    priv ttl: i64 = pairing_ttl_ms
+}
+
+pub fn PairingBook.new() -> PairingBook {
+    PairingBook { codes: [], ttl: pairing_ttl_ms }
+}
+
+pub fn PairingBook.with_ttl(ttl_ms: i64) -> PairingBook {
+    PairingBook { codes: [], ttl: ttl_ms }
+}
+
+pub fn PairingBook.ttl_ms(p: PairingBook) -> i64 {
+    p.ttl
+}
+
+priv fn pair_prune(mut p: PairingBook, now_ms: i64) {
+    p.codes.retain { e => e.expires_at_ms > now_ms }
+}
+
+/// Number of unexpired pairing codes after pruning.
+pub fn PairingBook.pending_count(mut p: PairingBook, now_ms: i64) -> u64 {
+    pair_prune(mut p, now_ms)
+    p.codes.len()
+}
+
+/// Current wall-clock time in Unix milliseconds.
+pub fn current_time_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+/// Builds `https://host/#pair=<code>` from a base URL.
+pub fn build_pair_url(base_url: str, code: str) -> str {
+    let trimmed = base_url.trim()
+    while trimmed.ends_with("/") {
+        let view: view str = trimmed[..trimmed.len() - 1]
+        trimmed = view.to_owned()
+    }
+    let out = trimmed
+    out.push("/#pair=")
+    out.push(code)
+    out
+}
+
+/// Builds a `PairInfo` with its compact SVG QR code.
+pub fn build_pair_info(base_url: str, code: str, expires_at_ms: i64) -> types.PairInfo fails { MobileError } {
+    let pair_url = build_pair_url(base_url, code)
+    let qr_svg = try { encode_svg(pair_url)? } catch {
+        QrError.Empty => {
+            fail MobileError.Qr { detail: "content must not be empty" }
+        }
+        QrError.TooLong { len } => {
+            let detail = "content exceeds Version 10-M byte capacity ("
+            detail.push_u64(qr_max_bytes)
+            detail.push(" bytes): ")
+            detail.push_u64(len)
+            fail MobileError.Qr { detail: detail }
+        }
+        QrError.InvalidScale => {
+            fail MobileError.Qr { detail: "invalid scale" }
+        }
+    }
+    types.PairInfo { code: code.clone(), pair_url: pair_url, qr_svg: qr_svg, expires_at: expires_at_ms }
+}
+
+/// Returns an existing unexpired code or installs `new_code`.
+pub fn PairingBook.ensure_with_code(mut p: PairingBook, base_url: str, now_ms: i64, new_code: str) -> types.PairInfo fails { MobileError } {
+    pair_prune(mut p, now_ms)
+    if p.codes.is_empty() {
+        p.codes.push(PairingEntry { code: new_code.clone(), expires_at_ms: now_ms + p.ttl })
+    }
+    let entry = p.codes[p.codes.len() - 1].clone()
+    build_pair_info(base_url, entry.code, entry.expires_at_ms)?
+}
+
+/// Replaces every outstanding code with `new_code`.
+pub fn PairingBook.rotate_with_code(mut p: PairingBook, base_url: str, now_ms: i64, new_code: str) -> types.PairInfo fails { MobileError } {
+    let entry = PairingEntry { code: new_code.clone(), expires_at_ms: now_ms + p.ttl }
+    let fresh: Vec<PairingEntry> = [entry.clone()]
+    p.codes = fresh
+    build_pair_info(base_url, entry.code, entry.expires_at_ms)?
+}
+
+/// Generates a 16-byte URL-safe pairing code (22 characters, no padding).
+pub fn generate_pairing_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(pairing_code_bytes)?
+    std.enc.base64_str(bytes.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+/// Generates a 256-bit lowercase hex device token (64 characters).
+pub fn generate_mobile_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(mobile_token_bytes)?
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// Returns the existing unexpired pairing code, minting a new one if needed.
+pub fn PairingBook.ensure(mut p: PairingBook, base_url: str, now_ms: i64) -> types.PairInfo needs { std.sys.Random } fails { MobileError } {
+    let code = try { generate_pairing_code()? } catch {
+        std.os.Errno { code } => fail MobileError.Random { code: code },
+    }
+    p.ensure_with_code(base_url, now_ms, code)?
+}
+
+/// Rotates the pairing code, invalidating every older code.
+pub fn PairingBook.rotate(mut p: PairingBook, base_url: str, now_ms: i64) -> types.PairInfo needs { std.sys.Random } fails { MobileError } {
+    let code = try { generate_pairing_code()? } catch {
+        std.os.Errno { code } => fail MobileError.Random { code: code },
+    }
+    p.rotate_with_code(base_url, now_ms, code)?
+}
+
+/// Consumes a pairing code if it exists and is unexpired (single use).
+pub fn PairingBook.consume(mut p: PairingBook, code: str, now_ms: i64) -> bool {
+    if code.is_empty() {
+        return false
+    }
+    pair_prune(mut p, now_ms)
+    let matched: i64 = -1
+    for i in 0..p.codes.len() {
+        if pairing_const_time_eq(code, p.codes[i].code) {
+            matched = i.to_i64()
+        }
+    }
+    if matched < 0 {
+        return false
+    }
+    let skip = matched.to_u64()
+    let kept: Vec<PairingEntry> = []
+    for i in 0..p.codes.len() {
+        if i != skip {
+            kept.push(p.codes[i].clone())
+        }
+    }
+    p.codes = kept
+    true
+}
+
+/// Voids every outstanding pairing code.
+pub fn PairingBook.clear(mut p: PairingBook) {
+    p.codes.clear()
+}
+
+/// Request context for a mobile token rotation.
+@derive(Copy, Eq)
+pub struct RotationContext {
+    pub direct_loopback: bool = false
+    pub fixed_token_set: bool = false
+}
+
+/// Consumes a pairing code and exchanges it for the (persisted) mobile token.
+/// Returns `None` when the code is empty, wrong, expired, or already used.
+pub fn exchange_pairing_code(mut book: PairingBook, code: str, now_ms: i64, token_path: str, fixed_token: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { MobileError } {
+    if !book.consume(code, now_ms) {
+        return .None
+    }
+    .Some(ensure_mobile_token(token_path, fixed_token)?)
+}
+
+/// Token rotation is accepted only for direct loopback requests, and never
+/// when a fixed `--token` is configured.
+pub fn check_token_rotation(ctx: RotationContext) -> Result<(), TokenRotateError> {
+    if !ctx.direct_loopback {
+        return .Err(.NotLoopback)
+    }
+    if ctx.fixed_token_set {
+        return .Err(.FixedToken)
+    }
+    .Ok(())
+}
+
+/// Default token file path under an application data directory.
+pub fn mobile_token_path(data_dir: str) -> str {
+    std.path.join(data_dir, mobile_token_file_name)
+}
+
+/// Default settings file path under an application data directory.
+pub fn mobile_settings_path(data_dir: str) -> str {
+    std.path.join(data_dir, mobile_settings_file_name)
+}
+
+/// Reads a persisted mobile token, returning `None` when the file is missing,
+/// unreadable, or empty.
+pub fn read_mobile_token(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let token = text.trim()
+    if token.is_empty() {
+        return .None
+    }
+    .Some(token)
+}
+
+/// Persists a mobile token with mode `0600` via an atomic replace.
+pub fn write_mobile_token(path: str, token: str) -> () needs { std.sys.Fs } fails { MobileError } {
+    let file = try { std.sys.AtomicFile.create(path, 384)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            fail MobileError.Io { detail: io_detail(kind, p) }
+        }
+    }
+    try {
+        std.sys.AtomicFile.write_all(file, token)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.AtomicFile.abort(move file)
+            fail MobileError.Io { detail: io_detail(kind, p) }
+        }
+    }
+    try {
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            fail MobileError.Io { detail: io_detail(kind, p) }
+        }
+    }
+}
+
+/// Returns the fixed token if set, else the persisted token, else mints and
+/// persists a new 256-bit token.
+pub fn ensure_mobile_token(path: str, fixed_token: str) -> str needs { std.sys.Fs, std.sys.Random } fails { MobileError } {
+    let fixed = fixed_token.trim()
+    if !fixed.is_empty() {
+        return fixed
+    }
+    if read_mobile_token(path) is .Some(existing) {
+        return existing
+    }
+    let token = try { generate_mobile_token()? } catch {
+        std.os.Errno { code } => fail MobileError.Random { code: code },
+    }
+    write_mobile_token(path, token)?
+    token
+}
+
+/// Rotates the persisted mobile token after enforcing loopback-only and
+/// fixed-token rules.
+pub fn rotate_mobile_token(path: str, fixed_token: str, direct_loopback: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { MobileError, TokenRotateError } {
+    let fixed = fixed_token.trim()
+    let _ = check_token_rotation(RotationContext {
+        direct_loopback: direct_loopback,
+        fixed_token_set: !fixed.is_empty(),
+    })?
+    let token = try { generate_mobile_token()? } catch {
+        std.os.Errno { code } => fail MobileError.Random { code: code },
+    }
+    write_mobile_token(path, token)?
+    token
+}
+
+/// Persisted mobile-access settings.
+@derive(std.Json, Copy, Eq)
+pub struct MobileSettings {
+    pub mode: types.MobileMode = types.MobileMode.Off
+}
+
+/// Loads settings, falling back to defaults when missing or malformed.
+pub fn read_mobile_settings(path: str) -> MobileSettings needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: _, path: _ } => return MobileSettings {},
+        std.Malformed { .. } => return MobileSettings {},
+    }
+    let settings = try { std.json.decode<MobileSettings>(text)? } catch {
+        std.json.Bad { .. } => MobileSettings {},
+    }
+    settings
+}
+
+/// Persists settings JSON atomically.
+pub fn write_mobile_settings(path: str, settings: MobileSettings) -> () needs { std.sys.Fs } fails { MobileError } {
+    let encoded = std.json.encode(settings)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            fail MobileError.Io { detail: io_detail(kind, p) }
+        }
+    }
+}

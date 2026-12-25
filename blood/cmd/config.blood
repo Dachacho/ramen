@@ -1,0 +1,590 @@
+namespace cmd
+
+pub const VERSION: str = "0.2.0"
+pub const DEFAULT_ADDR: str = "127.0.0.1:7337"
+pub const DEFAULT_OPENCODE_URL: str = "http://127.0.0.1:4096"
+pub const DEFAULT_ACP_IDLE_TIMEOUT_NS: u64 = 600_000_000_000
+pub const MIN_TOKEN_LENGTH: u64 = 16
+
+@derive(Eq, Show)
+pub struct Failure {
+    pub message: str = "",
+}
+
+pub fn Failure.new(message: str) -> Failure {
+    Failure { message: message.clone() }
+}
+
+pub const HELP_TEXT: str = """
+ramen — OpenCode, Antigravity ACP, Claude Code and Codex connector
+
+Usage: ramen [flags] [project-root...]
+
+Flags:
+  --addr ADDR                listen address (RAMEN_ADDR, default 127.0.0.1:7337)
+  --db PATH                  SQLite database path (RAMEN_DB, default ~/.local/share/ramen/state.db)
+  --opencode-url URL         OpenCode server URL (OPENCODE_URL, default http://127.0.0.1:4096)
+  --opencode-password PW     OpenCode basic-auth password (OPENCODE_PASSWORD)
+  --auto-opencode[=BOOL]     spawn `opencode serve` when unreachable (RAMEN_AUTO_OPENCODE, default true)
+  --acp-bin PATH             antigravity/agy binary (ACP_BIN; auto-detected when empty)
+  --acp-idle-timeout DUR     kill idle ACP child after this long (default 10m)
+  --claude-bin PATH          claude-agent-acp binary (CLAUDE_ACP_BIN; auto-detected, "off" disables)
+  --codex-bin PATH           Codex CLI binary (CODEX_BIN; auto-detected when empty)
+  --token TOKEN              bearer token for /api/* (RAMEN_TOKEN; auto-generated on loopback)
+  --no-auth[=BOOL]           disable API auth on loopback only (RAMEN_NO_AUTH)
+  --mobile MODE              startup mobile mode: off, tailscale, or lan (RAMEN_MOBILE)
+  --headless                 server only (no native desktop window)
+  --project-root PATH        project root scanned by /api/projects (repeatable)
+  --static-root PATH         web/ static asset root (RAMEN_STATIC_ROOT)
+  --preview                  render deterministic native UI preview sheets and exit
+  --smoke                    run the native UI smoke render and exit
+  --capture PREFIX           capture prefix for --preview
+  --e2e-scripted             dev-only: use the deterministic scripted E2E provider
+  --extra-provider NAME      dev-only: register a second scripted provider (-e2e-scripted)
+  --version                  print version and exit
+  --help                     print this help and exit
+
+Every RAMEN_* setting falls back to the pre-rename ACP_CONNECTOR_* variable when
+the RAMEN_* one is unset.
+"""
+
+pub struct Config {
+    pub addr: str = DEFAULT_ADDR
+    pub db: str = ""
+    pub opencode_url: str = DEFAULT_OPENCODE_URL
+    pub opencode_password: str = ""
+    pub auto_opencode: bool = true
+    pub acp_bin: str = ""
+    pub acp_idle_timeout_ns: u64 = DEFAULT_ACP_IDLE_TIMEOUT_NS
+    pub claude_bin: str = ""
+    pub codex_bin: str = ""
+    pub token: str = ""
+    pub token_explicit: bool = false
+    pub no_auth: bool = false
+    pub mobile: str = "off"
+    pub mobile_explicit: bool = false
+    pub headless: bool = false
+    pub project_roots: Vec<str> = []
+    pub static_root: str = ""
+    pub preview: bool = false
+    pub smoke: bool = false
+    pub capture_prefix: str = ""
+    pub e2e_scripted: bool = false
+    pub extra_provider: str = ""
+    pub show_version: bool = false
+    pub show_help: bool = false
+    pub secret_flags: Vec<str> = [],
+}
+
+pub fn version_line() -> str {
+    "ramen ${VERSION}\n"
+}
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") && !home.is_empty() {
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    path.clone()
+}
+
+priv fn env_find(vars: Vec<(str, str)>, key: str) -> Option<str> {
+    for pair in vars {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Mirrors Go's appEnv: RAMEN_<suffix> wins when present (even empty); else a
+/// non-empty ACP_CONNECTOR_<suffix> is used; otherwise RAMEN_<suffix>.
+priv fn app_env_key(vars: Vec<(str, str)>, suffix: str) -> str {
+    let current = "RAMEN_"
+    current.push(suffix)
+    if env_find(vars, current) is .Some(_) {
+        return current
+    }
+    let legacy = "ACP_CONNECTOR_"
+    legacy.push(suffix)
+    if env_find(vars, legacy) is .Some(v) && !v.is_empty() {
+        return legacy
+    }
+    current
+}
+
+priv fn env_or(vars: Vec<(str, str)>, key: str, fallback: str) -> str {
+    match env_find(vars, key) {
+        .Some(v) if !v.trim().is_empty() => v,
+        _ => fallback.clone(),
+    }
+}
+
+priv fn parse_bool_value(raw: str) -> Option<bool> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t == "1" || t == "t" || t == "true" {
+        return .Some(true)
+    }
+    if t == "0" || t == "f" || t == "false" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn env_bool(vars: Vec<(str, str)>, key: str, fallback: bool) -> bool {
+    match env_find(vars, key) {
+        .Some(raw) => parse_bool_value(raw) ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Parses a Go-style duration ("10m", "1h30m", "500ms", "0") into nanoseconds.
+/// Fractional durations are intentionally not accepted.
+pub fn parse_duration_ns(raw: str) -> Option<i64> {
+    let s = raw.trim().clone()
+    if s.is_empty() {
+        return .None
+    }
+    if s == "0" {
+        return .Some(0i64)
+    }
+    let mut_s = s
+    let negative = false
+    if mut_s.starts_with("-") {
+        negative = true
+        mut_s = mut_s[1..mut_s.len()].clone()
+    } else if mut_s.starts_with("+") {
+        mut_s = mut_s[1..mut_s.len()].clone()
+    }
+    if mut_s.is_empty() {
+        return .None
+    }
+    let total: i64 = 0
+    let i: u64 = 0
+    let segments: u64 = 0
+    while i < mut_s.len() {
+        let start_digits = i
+        while i < mut_s.len() {
+            let c = mut_s.byte(i)
+            if c >= '0' && c <= '9' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == start_digits {
+            return .None
+        }
+        let number = try {
+            std.num.parse_u64(mut_s[start_digits..i].clone())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        // Parse the unit up to the next digit (or end).
+        let unit_start = i
+        while i < mut_s.len() {
+            let c = mut_s.byte(i)
+            if c >= '0' && c <= '9' {
+                break
+            }
+            i += 1
+        }
+        let unit = mut_s[unit_start..i].clone()
+        let factor: i64 = if unit == "ns" {
+            1i64
+        } else if unit == "us" || unit == "µs" {
+            1_000i64
+        } else if unit == "ms" {
+            1_000_000i64
+        } else if unit == "s" {
+            1_000_000_000i64
+        } else if unit == "m" {
+            60_000_000_000i64
+        } else if unit == "h" {
+            3_600_000_000_000i64
+        } else {
+            return .None
+        }
+        if number > (9_223_372_036_854_775_807u64 / factor.to_u64()) {
+            return .None
+        }
+        total += number.to_i64() * factor
+        segments += 1
+    }
+    if segments == 0 {
+        return .None
+    }
+    if negative {
+        .Some(-total)
+    } else {
+        .Some(total)
+    }
+}
+
+priv fn fail_msg(message: str) -> Failure {
+    Failure.new(message)
+}
+
+pub fn parse_config_from(
+    args: Vec<str>,
+    vars: Vec<(str, str)>,
+    home: str,
+    default_db: str,
+) -> Config fails { Failure } {
+    let mobile_key = app_env_key(vars, "MOBILE")
+    let mobile_env = env_find(vars, mobile_key)
+    let mobile_explicit = match mobile_env {
+        .Some(v) => !v.trim().is_empty(),
+        .None => false,
+    }
+    let token_env = env_find(vars, app_env_key(vars, "TOKEN")) ?? ""
+    let token_explicit = !token_env.trim().is_empty()
+    let cfg = Config {
+        addr: env_or(vars, app_env_key(vars, "ADDR"), DEFAULT_ADDR),
+        db: env_or(vars, app_env_key(vars, "DB"), default_db),
+        opencode_url: env_or(vars, "OPENCODE_URL", DEFAULT_OPENCODE_URL),
+        opencode_password: env_find(vars, "OPENCODE_PASSWORD") ?? "",
+        auto_opencode: env_bool(vars, app_env_key(vars, "AUTO_OPENCODE"), true),
+        acp_bin: env_find(vars, "ACP_BIN") ?? "",
+        acp_idle_timeout_ns: DEFAULT_ACP_IDLE_TIMEOUT_NS,
+        claude_bin: env_find(vars, "CLAUDE_ACP_BIN") ?? "",
+        codex_bin: env_find(vars, "CODEX_BIN") ?? "",
+        token: token_env,
+        token_explicit,
+        no_auth: env_bool(vars, app_env_key(vars, "NO_AUTH"), false),
+        mobile: env_or(vars, mobile_key, "off"),
+        mobile_explicit,
+        headless: false,
+        project_roots: [],
+        static_root: env_or(vars, app_env_key(vars, "STATIC_ROOT"), ""),
+        preview: false,
+        smoke: false,
+        capture_prefix: "",
+        e2e_scripted: false,
+        extra_provider: "",
+        show_version: false,
+        show_help: false,
+        secret_flags: [],
+    }
+    let idle_ns: i64 = DEFAULT_ACP_IDLE_TIMEOUT_NS.to_i64()
+    let i: u64 = 0
+    let positional_only = false
+    while i < args.len() {
+        let raw = args[i].clone()
+        if positional_only {
+            if !raw.trim().is_empty() {
+                cfg.project_roots.push(raw)
+            }
+            i += 1
+            continue
+        }
+        if raw == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        let is_flag = raw.len() > 1 && raw.byte(0) == '-'
+        if !is_flag {
+            if !raw.trim().is_empty() {
+                cfg.project_roots.push(raw)
+            }
+            i += 1
+            continue
+        }
+        let body = if raw.starts_with("--") {
+            raw[2..raw.len()].clone()
+        } else {
+            raw[1..raw.len()].clone()
+        }
+        if body.is_empty() {
+            if !raw.trim().is_empty() {
+                cfg.project_roots.push(raw)
+            }
+            i += 1
+            continue
+        }
+        let eq_pos: u64 = try { body.find("=")? } catch {
+            std.NotFound { .. } => body.len(),
+        }
+        let name = body[0..eq_pos].clone()
+        let inline: Option<str> = if eq_pos < body.len() {
+            .Some(body[eq_pos + 1..body.len()].clone())
+        } else {
+            .None
+        }
+        let is_string_flag = name == "addr"
+            || name == "db"
+            || name == "opencode-url"
+            || name == "opencode-password"
+            || name == "acp-bin"
+            || name == "acp-idle-timeout"
+            || name == "claude-bin"
+            || name == "codex-bin"
+            || name == "token"
+            || name == "mobile"
+            || name == "project-root"
+            || name == "static-root"
+            || name == "capture"
+            || name == "extra-provider"
+        if is_string_flag {
+            let value = match inline {
+                .Some(v) => v,
+                .None => {
+                    if i + 1 >= args.len() {
+                        fail fail_msg("flag needs an argument: -${name}")
+                    }
+                    i += 1
+                    args[i].clone()
+                },
+            }
+            if name == "addr" {
+                cfg.addr = value
+            } else if name == "db" {
+                cfg.db = value
+            } else if name == "opencode-url" {
+                cfg.opencode_url = value
+            } else if name == "opencode-password" {
+                cfg.opencode_password = value
+                cfg.secret_flags.push("opencode-password")
+            } else if name == "acp-bin" {
+                cfg.acp_bin = value
+            } else if name == "acp-idle-timeout" {
+                match parse_duration_ns(value) {
+                    .Some(v) => idle_ns = v,
+                    .None => fail fail_msg("invalid value \"${value}\" for flag -acp-idle-timeout"),
+                }
+            } else if name == "claude-bin" {
+                cfg.claude_bin = value
+            } else if name == "codex-bin" {
+                cfg.codex_bin = value
+            } else if name == "token" {
+                cfg.token = value
+                cfg.token_explicit = !cfg.token.trim().is_empty()
+                cfg.secret_flags.push("token")
+            } else if name == "mobile" {
+                cfg.mobile = value
+                cfg.mobile_explicit = true
+            } else if name == "project-root" {
+                cfg.project_roots.push(value)
+            } else if name == "static-root" {
+                cfg.static_root = value
+            } else if name == "capture" {
+                cfg.capture_prefix = value
+            } else if name == "extra-provider" {
+                cfg.extra_provider = value
+            }
+            i += 1
+            continue
+        }
+        let is_bool_flag = name == "auto-opencode"
+            || name == "no-auth"
+            || name == "version"
+            || name == "help"
+            || name == "h"
+            || name == "headless"
+            || name == "preview"
+            || name == "smoke"
+            || name == "e2e-scripted"
+        if is_bool_flag {
+            let flag_value = match inline {
+                .Some(v) => match parse_bool_value(v) {
+                    .Some(b) => b,
+                    .None => fail fail_msg("invalid boolean value \"${v}\" for -${name}"),
+                },
+                .None => true,
+            }
+            if name == "auto-opencode" {
+                cfg.auto_opencode = flag_value
+            } else if name == "no-auth" {
+                cfg.no_auth = flag_value
+            } else if name == "version" {
+                cfg.show_version = flag_value
+            } else if name == "help" || name == "h" {
+                cfg.show_help = flag_value
+            } else if name == "headless" {
+                cfg.headless = flag_value
+            } else if name == "preview" {
+                cfg.preview = flag_value
+            } else if name == "smoke" {
+                cfg.smoke = flag_value
+            } else if name == "e2e-scripted" {
+                cfg.e2e_scripted = flag_value
+            }
+            i += 1
+            continue
+        }
+        fail fail_msg("flag provided but not defined: -${name}")
+    }
+    cfg.addr = cfg.addr.trim().clone()
+    cfg.db = expand_home(cfg.db.trim().clone(), home)
+    cfg.opencode_url = cfg.opencode_url.trim().clone()
+    while cfg.opencode_url.ends_with("/") && cfg.opencode_url.len() > 0 {
+        cfg.opencode_url = cfg.opencode_url[0..cfg.opencode_url.len() - 1].clone()
+    }
+    cfg.token = cfg.token.trim().clone()
+    cfg.acp_bin = cfg.acp_bin.trim().clone()
+    cfg.claude_bin = cfg.claude_bin.trim().clone()
+    cfg.codex_bin = cfg.codex_bin.trim().clone()
+    cfg.static_root = expand_home(cfg.static_root.trim().clone(), home)
+    cfg.extra_provider = std.text.ascii_lower_str(cfg.extra_provider.trim())
+    cfg.mobile = std.text.ascii_lower_str(cfg.mobile.trim())
+    if cfg.mobile.is_empty() {
+        cfg.mobile = "off"
+    }
+    cfg.acp_idle_timeout_ns = if idle_ns <= 0i64 {
+        DEFAULT_ACP_IDLE_TIMEOUT_NS
+    } else {
+        idle_ns.to_u64()
+    }
+    let roots: Vec<str> = []
+    for root in cfg.project_roots {
+        let trimmed = root.trim().clone()
+        if !trimmed.is_empty() {
+            roots.push(expand_home(trimmed, home))
+        }
+    }
+    cfg.project_roots = roots
+    cfg
+}
+
+/// Reports whether an addr host only accepts local connections. Mirrors
+/// Go's isLoopbackListenAddr: empty host/wildcards bind every interface.
+pub fn is_loopback_listen_addr(addr: str) -> bool {
+    let trimmed = addr.trim().clone()
+    let host = listen_host(trimmed)
+    if host.is_empty() {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
+        return true
+    }
+    if host == "::1" || host == "[::1]" {
+        return true
+    }
+    match parse_ipv4_bits(host) {
+        .Some(bits) => (bits >> 24u32) == 127u32,
+        .None => false,
+    }
+}
+
+/// Extracts the address host from "host:port" or a bracketed IPv6 literal.
+pub fn listen_host(addr: str) -> str {
+    let text = addr.trim().clone()
+    if text.starts_with("[") {
+        let end = try { text.find("]")? } catch { std.NotFound { .. } => text.len() }
+        if end > 1 && end < text.len() {
+            return text[1..end].clone()
+        }
+        return text.clone()
+    }
+    let colon = try { text.find(":")? } catch { std.NotFound { .. } => text.len() }
+    if colon < text.len() {
+        return text[0..colon].clone()
+    }
+    text
+}
+
+pub fn listen_port(addr: str) -> u16 {
+    let text = addr.trim().clone()
+    let start = if text.starts_with("[") {
+        let end = try { text.find("]")? } catch { std.NotFound { .. } => text.len() }
+        if end + 1 < text.len() && text.byte(end + 1) == ':' {
+            end + 2
+        } else {
+            return 0u16
+        }
+    } else {
+        let colon = try { text.find(":")? } catch { std.NotFound { .. } => return 0u16 }
+        colon + 1
+    }
+    if start >= text.len() {
+        return 0u16
+    }
+    let parsed = try {
+        std.num.parse_u64(text[start..text.len()].clone())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return 0u16,
+    }
+    if parsed > 65535u64 {
+        return 0u16
+    }
+    parsed.to_u16()
+}
+
+/// Parses a dotted-quad IPv4 literal into host-order bits (127.0.0.1 = 0x7f000001).
+/// Returns None for IPv4-in-IPv6 spellings and malformed input.
+pub fn parse_ipv4_bits(host: str) -> Option<u32> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let bits: u32 = 0u32
+    for part in parts {
+        if part.is_empty() {
+            return .None
+        }
+        // Reject leading zeros and non-digits, matching strict IPv4 parsing.
+        if part.len() > 1 && part.byte(0) == '0' {
+            return .None
+        }
+        let value = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if value > 255u64 {
+            return .None
+        }
+        bits = (bits << 8u32) | value.to_u32()
+    }
+    .Some(bits)
+}
+
+pub fn check_listen_auth(cfg: Config) -> Result<(), Failure> {
+    if is_loopback_listen_addr(cfg.addr) {
+        return .Ok(())
+    }
+    if cfg.no_auth {
+        return .Err(Failure.new("--no-auth is only allowed on a loopback --addr, not \"${cfg.addr}\""))
+    }
+    if cfg.token.is_empty() {
+        return .Err(Failure.new("refusing to listen on non-loopback address \"${cfg.addr}\" without a token: set RAMEN_TOKEN (${MIN_TOKEN_LENGTH}+ chars), or keep --addr on 127.0.0.1 and use --mobile lan / --mobile tailscale for remote access"))
+    }
+    if cfg.token.len() < MIN_TOKEN_LENGTH {
+        return .Err(Failure.new("RAMEN_TOKEN is too short for non-loopback address \"${cfg.addr}\": use at least ${MIN_TOKEN_LENGTH} characters"))
+    }
+    .Ok(())
+}
+
+pub fn open_url(cfg: Config) -> str {
+    let u = "http://"
+    u.push(cfg.addr)
+    u.push("/")
+    if !cfg.token.is_empty() && is_loopback_listen_addr(cfg.addr) {
+        u.push("#token=")
+        u.push(cfg.token)
+    }
+    u
+}
+
+/// URL prefix an ACP child dials for MCP: wildcard/empty hosts map to loopback.
+pub fn mcp_base_url(addr: str, actual_port: u16) -> str {
+    let host = listen_host(addr)
+    let h = if host.is_empty() || host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        host
+    }
+    let out = "http://"
+    out.push(h)
+    out.push(":")
+    out.push_u64(actual_port.to_u64())
+    out
+}
+
+pub fn claude_disabled_value(raw: str) -> bool {
+    let lowered = std.text.ascii_lower_str(raw.trim())
+    lowered == "off" || lowered == "none" || lowered == "0" || lowered == "false"
+}

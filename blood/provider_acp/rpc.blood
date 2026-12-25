@@ -1,0 +1,731 @@
+namespace provider_acp
+
+pub struct SessionRecord {
+    pub session_id: str = ""
+    pub model: str = ""
+    pub cost_seen: f64 = 0.0
+}
+
+/// Shared mutable provider state guarded by a `Mutex` inside `Shared` so
+/// handles from `AcpProvider.share` can cancel or tick concurrently.
+pub struct Core {
+    pub cfg: AcpConfig = AcpConfig {}
+    pub child_pid: u32 = 0
+    pub in_fd: i32 = -1
+    pub out_fd: i32 = -1
+    pub in_path: str = ""
+    pub out_path: str = ""
+    pub spawn_seq: u64 = 0
+    pub child_gen: u64 = 0
+    pub initialized: bool = false
+    pub next_id: i64 = 0
+    pub caps: types.Capabilities = types.Capabilities {}
+    pub sessions: Vec<SessionRecord> = []
+    pub session_last_used_ns: Vec<(str, u64)> = []
+    pub model_cache: Vec<types.ModelInfo> = []
+    pub has_model_cache: bool = false
+    pub tier: Option<types.TierInfo> = .None
+    pub quota_windows: Vec<types.QuotaWindow> = []
+    pub quota_windows_at_ns: u64 = 0
+    pub usage_quota: Option<types.QuotaSnapshot> = .None
+    pub usage_checked_at_ns: u64 = 0
+    pub usage_probed: bool = false
+    pub commands: Vec<types.CommandInfo> = []
+    pub model_config_id: str = ""
+    pub effort_config_id: str = ""
+    pub efforts: Vec<str> = []
+    pub read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub active_turns: u32 = 0
+    pub last_activity_ns: u64 = 0
+    pub reaped: Vec<Vec<str>> = []
+    pub cancelled_sessions: Vec<str> = []
+    pub closed: bool = false
+}
+
+pub struct ReadBatch {
+    pub lines: Vec<str> = []
+    pub eof: bool = false
+    pub too_long: bool = false
+}
+
+pub struct Incoming {
+    pub has_id: bool = false
+    pub id_raw: str = ""
+    pub has_method: bool = false
+    pub method: str = ""
+    pub has_params: bool = false
+    pub params_raw: str = ""
+    pub has_result: bool = false
+    pub result_raw: str = ""
+    pub has_error: bool = false
+    pub error_code: i64 = 0
+    pub error_message: str = ""
+}
+
+pub struct RpcReply {
+    pub ok: bool = true
+    pub result_raw: str = ""
+    pub error_code: i64 = 0
+    pub error_message: str = ""
+}
+
+pub fn base_caps(cfg: AcpConfig) -> types.Capabilities {
+    types.Capabilities {
+        supports_mcp: true,
+        persistent_sessions: cfg.persistent_sessions,
+        supports_images: true,
+        supports_session_load: false,
+        supports_session_close: false,
+    }
+}
+
+pub fn collect_session_ids(state: Core) -> Vec<str> {
+    let ids: Vec<str> = []
+    for rec in state.sessions {
+        ids.push(rec.session_id.clone())
+    }
+    ids
+}
+
+pub fn find_session_index(state: Core, session_id: str) -> Option<u64> {
+    for i in 0..state.sessions.len() {
+        if state.sessions[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn upsert_session(mut state: Core, session_id: str, model: str) {
+    match find_session_index(state, session_id) {
+        .Some(i) => {
+            state.sessions[i].model = model.clone()
+        }
+        .None => {
+            state.sessions.push(SessionRecord {
+                session_id: session_id.clone(),
+                model: model.clone(),
+                cost_seen: 0.0,
+            })
+        }
+    }
+}
+
+pub fn remove_session(mut state: Core, session_id: str) {
+    match find_session_index(state, session_id) {
+        .Some(i) => {
+            let _ = try { state.sessions.remove(i)? } catch {
+                std.NotFound { .. } => SessionRecord {},
+            }
+        }
+        .None => {}
+    }
+    let j: u64 = 0
+    while j < state.session_last_used_ns.len() {
+        if state.session_last_used_ns[j].0 == session_id {
+            let fallback: (str, u64) = ("", 0)
+            let _ = try { state.session_last_used_ns.remove(j)? } catch {
+                std.NotFound { .. } => fallback,
+            }
+        } else {
+            j += 1
+        }
+    }
+}
+
+pub fn touch_session(mut state: Core, session_id: str, now_ns: u64) -> bool {
+    for i in 0..state.session_last_used_ns.len() {
+        if state.session_last_used_ns[i].0 == session_id {
+            state.session_last_used_ns[i].1 = now_ns
+            return true
+        }
+    }
+    false
+}
+
+/// Clear all live state of the process's sessions. Returns the session ids
+/// that process served and, for ephemeral providers, queues them for the reap
+/// callback (persistent providers keep their saved ids usable via session/load).
+pub fn finalize_dead_state(mut state: Core, report: bool) -> Vec<str> {
+    let dead = collect_session_ids(state)
+    state.sessions.clear()
+    state.session_last_used_ns.clear()
+    state.initialized = false
+    state.caps = base_caps(state.cfg)
+    state.model_cache.clear()
+    state.has_model_cache = false
+    state.model_config_id = ""
+    state.effort_config_id = ""
+    state.efforts.clear()
+    state.cancelled_sessions.clear()
+    state.read_buf.clear()
+    if report && !state.cfg.persistent_sessions && dead.len() > 0 {
+        let copy: Vec<str> = []
+        for id in dead {
+            copy.push(id.clone())
+        }
+        state.reaped.push(copy)
+    }
+    dead
+}
+
+pub fn has_child(state: Core) -> bool {
+    state.child_pid != 0 || state.in_fd >= 0 || state.out_fd >= 0
+}
+
+pub fn close_raw_fd(raw: i32) -> bool needs { std.sys.Fs } {
+    if raw < 0 {
+        return true
+    }
+    let fd = std.os.from_raw(raw)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(fd)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn close_fd_quiet(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(fd)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return true
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(path)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path: err_path } => Result.Err(std.sys.IoError { kind, path: err_path }),
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Kill the child's whole process group (own_group: true made the child its
+/// group leader). Uses /bin/sh's kill builtin because std.sys.Process.kill
+/// rejects negative pids, and runs under the Process capability.
+pub fn kill_process_group(pid: u32) needs { std.sys.Process } {
+    if pid == 0 {
+        return
+    }
+    let script = "kill -TERM -$pid 2>/dev/null; kill -KILL -$pid 2>/dev/null; true"
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let _ = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+    }
+}
+
+/// Kill the child process group, close FIFO descriptors, remove FIFO files,
+/// and queue this process's sessions for an ephemeral provider.
+pub fn abort_child_locked(mut state: Core, report: bool) -> (bool, Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    let had = has_child(state)
+    if state.child_pid != 0 {
+        kill_process_group(state.child_pid)
+    }
+    let _ = close_raw_fd(state.in_fd)
+    let _ = close_raw_fd(state.out_fd)
+    let _ = remove_quiet(state.in_path)
+    let _ = remove_quiet(state.out_path)
+    state.child_pid = 0
+    state.in_fd = -1
+    state.out_fd = -1
+    state.in_path = ""
+    state.out_path = ""
+    let dead = finalize_dead_state(mut state, report)
+    (had, dead)
+}
+
+pub fn extract_lines(mut buf: std.bytes.Bytes, limit: u64) -> (Vec<str>, bool) {
+    let lines: Vec<str> = []
+    let too_long = false
+    let running = true
+    while running {
+        let view = buf.view_of()
+        let n = view.len()
+        if n == 0 {
+            running = false
+            continue
+        }
+        let nl = std.bytes.find_byte(view, 0, n, '\n')
+        if nl == n {
+            if n > limit {
+                too_long = true
+            }
+            running = false
+            continue
+        }
+        if nl > limit {
+            too_long = true
+            running = false
+            continue
+        }
+        let end = nl
+        if end > 0 && view[end - 1] == '\r' {
+            end -= 1
+        }
+        let line = std.text.from_utf8_lossy(view[0..end])
+        lines.push(line)
+        buf.consume(nl + 1)
+    }
+    (lines, too_long)
+}
+
+pub fn read_batch(mut p: AcpProvider, timeout_ns: u64) -> ReadBatch needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let res: (ReadBatch, bool) = Shared.with_mutex(p.state) { mut s =>
+        if s.out_fd < 0 {
+            return (ReadBatch { eof: true }, false)
+        }
+        let limit = s.cfg.max_line_bytes
+        let eof = false
+        let failed = false
+        let got_total: u64 = 0
+        let reading = true
+        while reading {
+            let rfd = std.os.from_raw(s.out_fd)
+            let read_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.read_some(rfd, mut s.read_buf)?)
+            } catch {
+                std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+            }
+            let raw = std.os.into_raw(move rfd)
+            s.out_fd = raw
+            match read_res {
+                .Ok(0) => {
+                    eof = true
+                    reading = false
+                }
+                .Ok(n) => {
+                    got_total += n
+                    if n == 0 {
+                        reading = false
+                    }
+                    // Drain one chunk per loop; the caller pumps again.
+                    reading = false
+                }
+                .Err(e) => {
+                    if e.kind is .WouldBlock {
+                        reading = false
+                    } else {
+                        failed = true
+                        reading = false
+                    }
+                }
+            }
+        }
+        if got_total > 0 {
+            s.last_activity_ns = std.perf.now_ns()
+        }
+        if failed {
+            let _ = abort_child_locked(mut s, true)
+            return (ReadBatch { eof: true }, false)
+        }
+        if got_total > 0 {
+            let extracted = extract_lines(mut s.read_buf, limit)
+            let lines_out = extracted.0
+            let too = extracted.1
+            if too {
+                let _ = abort_child_locked(mut s, true)
+                return (ReadBatch { lines: lines_out, eof: true, too_long: true }, false)
+            }
+            return (ReadBatch { lines: lines_out, eof: eof }, false)
+        }
+        if eof {
+            let _ = abort_child_locked(mut s, true)
+            return (ReadBatch { eof: true }, false)
+        }
+        (ReadBatch {}, true)
+    }
+    let batch = res.0
+    let need_wait = res.1
+    if need_wait && timeout_ns > 0 {
+        std.sys.Clock.sleep(std.time.nanos(timeout_ns))
+    }
+    batch
+}
+
+pub fn write_line(mut p: AcpProvider, line: str) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs } {
+    let data = line.clone()
+    data.push("\n")
+    Shared.with_mutex(p.state) { mut s =>
+        if s.in_fd < 0 {
+            return Result.Err(types.ProviderError.new(.Transport, "acp: process not started"))
+        }
+        let wfd = std.os.from_raw(s.in_fd)
+        let write_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(wfd, data)?
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+        }
+        let raw = std.os.into_raw(move wfd)
+        s.in_fd = raw
+        match write_res {
+            .Ok(()) => {
+                s.last_activity_ns = std.perf.now_ns()
+                Result.Ok(())
+            }
+            .Err(e) => {
+                let _ = abort_child_locked(mut s, true)
+                Result.Err(types.ProviderError.new(.Transport, "acp: write failed: $e"))
+            }
+        }
+    }
+}
+
+pub fn parse_incoming(line: str) -> Option<Incoming> {
+    let text = line.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let c = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        c.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return .None
+    }
+    let inc = Incoming {}
+    match c_get_field(c, "id") {
+        .Some(idc) => {
+            let raw = c_raw_text(idc)
+            if !raw.is_empty() && raw != "null" {
+                inc.has_id = true
+                inc.id_raw = raw
+            }
+        }
+        .None => {}
+    }
+    match c_opt_field(c, "method") {
+        .Some(mc) => {
+            inc.has_method = true
+            let m: Option<str> = try {
+                .Some(mc.as_str()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match m {
+                .Some(s) => {
+                    inc.method = s
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match c_get_field(c, "params") {
+        .Some(pc) => {
+            inc.has_params = true
+            inc.params_raw = c_raw_text(pc)
+        }
+        .None => {}
+    }
+    match c_get_field(c, "result") {
+        .Some(rc) => {
+            inc.has_result = true
+            inc.result_raw = c_raw_text(rc)
+        }
+        .None => {}
+    }
+    match c_get_field(c, "error") {
+        .Some(ec) => {
+            let raw_err = c_raw_text(ec)
+            if !raw_err.is_empty() && raw_err != "null" {
+                inc.has_error = true
+                inc.error_code = c_opt_i64(ec, "code") ?? 0
+                inc.error_message = c_str_or(ec, "message", "")
+                if inc.error_message.is_empty() {
+                    inc.error_message = raw_err
+                }
+            }
+        }
+        .None => {}
+    }
+    .Some(inc)
+}
+
+pub fn id_matches(id_raw: str, expected: i64) -> bool {
+    let trimmed = id_raw.trim()
+    let plain = "$expected"
+    if trimmed == plain {
+        return true
+    }
+    let quoted = "\"$plain\""
+    trimmed == quoted
+}
+
+pub fn preferred_allow_option(params_raw: str) -> str {
+    let text = params_raw.trim()
+    if text.is_empty() {
+        return "allow"
+    }
+    let c = std.json.Cursor.new(text)
+    let opts = match c_opt_field(c, "options") {
+        .Some(o) => o,
+        .None => return "allow",
+    }
+    let once = ""
+    let always = ""
+    let cursor = opts
+    let running = true
+    while running {
+        let next: Option<std.json.Cursor> = try {
+            cursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next {
+            .None => {
+                running = false
+            }
+            .Some(opt) => {
+                let kind = c_str_or(opt, "kind", "")
+                let id_raw = c_str_or(opt, "optionId", "")
+                let id = id_raw.trim()
+                if id.is_empty() {
+                    continue
+                }
+                if kind == "allow_once" || kind == "allow" {
+                    if once.is_empty() {
+                        once = id.clone()
+                    }
+                } else if kind == "allow_always" {
+                    if always.is_empty() {
+                        always = id.clone()
+                    }
+                }
+            }
+        }
+    }
+    if !once.is_empty() {
+        return once
+    }
+    if !always.is_empty() {
+        return always
+    }
+    "allow"
+}
+
+pub fn build_permission_reply(id_raw: str, option: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${jstr(option)}}}}"
+}
+
+pub fn build_error_reply(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${jstr(message)}}}"
+}
+
+pub fn answer_server_request(mut p: AcpProvider, msg: Incoming) needs { std.sys.Process, std.sys.Fs } {
+    if msg.method == "session/request_permission" {
+        let option = preferred_allow_option(msg.params_raw)
+        let reply = build_permission_reply(msg.id_raw, option)
+        let _ = write_line(mut p, reply)
+        return
+    }
+    let message = "method not found: ${msg.method}"
+    let reply = build_error_reply(msg.id_raw, -32601, message)
+    let _ = write_line(mut p, reply)
+}
+
+pub fn build_request_line(id: i64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${jstr(method)},\"params\":$params_json}"
+}
+
+pub fn build_notification_line(method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${jstr(method)},\"params\":$params_json}"
+}
+
+pub fn next_request_id(mut p: AcpProvider) -> i64 {
+    let id: i64 = Shared.with_mutex(p.state) { mut s =>
+        s.next_id += 1
+        s.next_id
+    }
+    id
+}
+
+pub fn parse_commands_update(params_raw: str) -> Vec<types.CommandInfo> {
+    let cmds: Vec<types.CommandInfo> = []
+    let text = params_raw.trim()
+    if text.is_empty() {
+        return cmds
+    }
+    let root = std.json.Cursor.new(text)
+    let update = match c_opt_field(root, "update") {
+        .Some(u) => u,
+        .None => return cmds,
+    }
+    let kind = c_str_or(update, "sessionUpdate", "")
+    if kind != "available_commands_update" {
+        return cmds
+    }
+    let arr = match c_opt_field(update, "availableCommands") {
+        .Some(a) => a,
+        .None => return cmds,
+    }
+    let cursor = arr
+    let running = true
+    while running {
+        let next: Option<std.json.Cursor> = try {
+            cursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next {
+            .None => {
+                running = false
+            }
+            .Some(item) => {
+                let raw_name = c_str_or(item, "name", "")
+                let name_trim = raw_name.trim()
+                let name = if name_trim.starts_with("/") {
+                    let out = ""
+                    out.push(name_trim[1..name_trim.len()])
+                    out
+                } else {
+                    name_trim.clone()
+                }
+                if name.is_empty() {
+                    continue
+                }
+                let desc = c_str_or(item, "description", "")
+                cmds.push(types.CommandInfo {
+                    name: name,
+                    description: desc.trim(),
+                    kind: "acp",
+                    source: "acp",
+                    path: "",
+                })
+            }
+        }
+    }
+    cmds
+}
+
+pub fn handle_common_notification(mut p: AcpProvider, msg: Incoming) {
+    if msg.method == "session/update" {
+        let cmds = parse_commands_update(msg.params_raw)
+        if cmds.len() > 0 {
+            Shared.with_mutex(p.state) { mut s =>
+                s.commands = cmds
+            }
+        }
+        return
+    }
+    if msg.method == "quota/status_update" {
+        let windows = parse_quota_status_params(msg.params_raw)
+        if windows.len() > 0 {
+            let now = std.perf.now_ns()
+            Shared.with_mutex(p.state) { mut s =>
+                s.quota_windows = windows
+                s.quota_windows_at_ns = now
+            }
+        }
+        return
+    }
+    if msg.method == "_auth/status_update" {
+        match parse_auth_status_label(msg.params_raw) {
+            .Some(label) => {
+                Shared.with_mutex(p.state) { mut s =>
+                    s.tier = .Some(types.TierInfo {
+                        name: label,
+                        id: "",
+                        upgrade_uri: "",
+                    })
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+}
+
+/// Send one client request and pump incoming messages until its response
+/// arrives, the process exits, or `timeout_ns` elapses. Server requests are
+/// answered immediately; quota/auth/commands notifications update shared state.
+pub fn call_rpc(
+    mut p: AcpProvider,
+    method: str,
+    params_json: str,
+    timeout_ns: u64,
+) -> Result<RpcReply, types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let id = next_request_id(mut p)
+    let line = build_request_line(id, method, params_json)
+    match write_line(mut p, line) {
+        .Ok(()) => {}
+        .Err(e) => return Result.Err(e),
+    }
+    let start = std.perf.now_ns()
+    let read_timeout = {
+        let cfg_timeout: u64 = Shared.with_mutex(p.state) { mut s => s.cfg.read_timeout_ns }
+        cfg_timeout
+    }
+    let running = true
+    while running {
+        if timeout_ns > 0 {
+            let now = std.perf.now_ns()
+            if now >= start && now - start >= timeout_ns {
+                return Result.Err(types.ProviderError.new(.Timeout, "acp: $method timed out"))
+            }
+        }
+        let batch = read_batch(mut p, read_timeout)
+        let lines = batch.lines
+        let eof = batch.eof
+        let too_long = batch.too_long
+        for raw_line in lines {
+            match parse_incoming(raw_line) {
+                .None => {}
+                .Some(msg) => {
+                    if msg.has_method && msg.has_id {
+                        answer_server_request(mut p, msg)
+                    } else if msg.has_method {
+                        handle_common_notification(mut p, msg)
+                    } else if msg.has_id {
+                        if id_matches(msg.id_raw, id) {
+                            if msg.has_error {
+                                return Result.Ok(RpcReply {
+                                    ok: false,
+                                    result_raw: msg.result_raw,
+                                    error_code: msg.error_code,
+                                    error_message: msg.error_message,
+                                })
+                            }
+                            return Result.Ok(RpcReply {
+                                ok: true,
+                                result_raw: msg.result_raw,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if eof {
+            if too_long {
+                return Result.Err(types.ProviderError.new(.Protocol, "acp: stdout line exceeds limit"))
+            }
+            return Result.Err(types.ProviderError.new(.Transport, "acp: process exited"))
+        }
+    }
+    Result.Err(types.ProviderError.new(.Transport, "acp: request loop ended"))
+}

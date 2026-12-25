@@ -1,0 +1,285 @@
+namespace engine
+
+pub fn Engine.thread_usage_for(e: Engine, thread_id: str) -> Option<types.UsageInfo> {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.usage.get_cloned_str(thread_id.clone()) {
+            .Some(rec) => .Some(rec.info.clone()),
+            .None => .None,
+        }
+    } })
+}
+
+pub fn Engine.track_usage(
+    e: Engine,
+    thread_id: str,
+    provider_kind: types.ProviderKind,
+    model: str,
+    u: types.UsageInfo,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } {
+    let now = now_ms()
+    let final_flag = u.final
+    Shared.with_mutex(e.state, { mut st => {
+        let rec = match st.usage.get_cloned_str(thread_id.clone()) {
+            .Some(r) => r.clone(),
+            .None => UsageRecord { info: types.UsageInfo {}, updated_at: now },
+        }
+        let merged = rec.info.clone()
+        if u.context_used != 0 {
+            merged.context_used = u.context_used
+        }
+        if u.context_size != 0 {
+            merged.context_size = u.context_size
+        }
+        if u.input_tokens != 0 {
+            merged.input_tokens = u.input_tokens
+        }
+        if u.output_tokens != 0 {
+            merged.output_tokens = u.output_tokens
+        }
+        if u.cached_read_tokens != 0 {
+            merged.cached_read_tokens = u.cached_read_tokens
+        }
+        if u.cached_write_tokens != 0 {
+            merged.cached_write_tokens = u.cached_write_tokens
+        }
+        if u.thought_tokens != 0 {
+            merged.thought_tokens = u.thought_tokens
+        }
+        if u.total_tokens != 0 {
+            merged.total_tokens = u.total_tokens
+        }
+        if u.cost_usd != 0.0 {
+            merged.cost_usd = u.cost_usd
+        }
+        match u.provider {
+            .Some(p) => merged.provider = .Some(p),
+            .None => ()
+        }
+        if !u.model.is_empty() {
+            merged.model = u.model.clone()
+        }
+        merged.final = u.final
+        st.usage.insert(thread_id.clone(), UsageRecord { info: merged, updated_at: now })
+    } })
+    if !final_flag {
+        return
+    }
+    let s = Engine.store_handle(e)
+    let ev = types.UsageEvent {
+        thread_id: thread_id.clone(),
+        provider: match u.provider {
+            .Some(p) => p,
+            .None => provider_kind,
+        },
+        model: if u.model.is_empty() { model.clone() } else { u.model.clone() },
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        cached_read_tokens: u.cached_read_tokens,
+        cached_write_tokens: u.cached_write_tokens,
+        thought_tokens: u.thought_tokens,
+        total_tokens: u.total_tokens,
+        context_used: u.context_used,
+        context_size: u.context_size,
+        cost_usd: u.cost_usd,
+        created_at: now,
+        ..types.UsageEvent {}
+    }
+    let _ = s.record_usage(ev) ?? ()
+}
+
+priv fn quota_decode(raw: str) -> Option<types.QuotaSnapshot> {
+    try {
+        .Some(std.json.decode<types.QuotaSnapshot>(raw.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn usage_persist_quota(s: store.Store, kind: types.ProviderKind, q: types.QuotaSnapshot, persisted: Map<str, str>) needs { std.sys.Clock, sql.Db } {
+    let encoded = std.json.encode(q)
+    let old = persisted.lookup(kind.wire()) ?? ""
+    if old == encoded {
+        return
+    }
+    let _ = s.save_provider_quota(kind, encoded) ?? ()
+}
+
+pub fn Engine.get_usage(
+    e: Engine,
+    refresh: bool,
+) -> Vec<types.ProviderUsageEntry>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let summary = try {
+        s.usage_summary()?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let persisted_raw: Map<str, str> = s.load_provider_quotas() ?? Map.new<str, str>()
+    let mock_enabled = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    let mock_quota = Shared.with_mutex(e.state, { mut st => st.mock.quota.clone() })
+    let entries: Vec<types.ProviderUsageEntry> = []
+    for kind in [types.ProviderKind.Acp, types.ProviderKind.Claude, types.ProviderKind.Opencode, types.ProviderKind.Codex] {
+        let wire = kind.wire()
+        let used = summary.contains(wire.clone())
+        let configured = match kind {
+            .Opencode => e.providers.opencode is .Some(_),
+            .Acp => e.providers.acp is .Some(_),
+            .Claude => e.providers.claude is .Some(_),
+            .Codex => e.providers.codex is .Some(_),
+        }
+        if kind == types.ProviderKind.Claude && !used && !configured && !mock_enabled {
+            continue
+        }
+        let sum = match summary.lookup(wire.clone()) {
+            .Some(v) => v.clone(),
+            .None => types.ProviderUsageSummary {},
+        }
+        let entry = types.ProviderUsage {
+            tier: .None,
+            quota: .None,
+            today: sum.today,
+            week: sum.week,
+            all_time: sum.all_time,
+        }
+        let persisted_q: Option<types.QuotaSnapshot> = match persisted_raw.lookup(wire.clone()) {
+            .Some(raw) => quota_decode(raw.clone()),
+            .None => .None,
+        }
+        let mut_quota: Option<types.QuotaSnapshot> = .None
+        let mut_live = refresh
+        if mock_enabled {
+            match mock_quota {
+                .Some(q) => {
+                    if q.provider == kind {
+                        mut_quota = .Some(q.clone())
+                    }
+                }
+                .None => ()
+            }
+        } else if !refresh {
+            let passive: Option<types.QuotaSnapshot> = match kind {
+                .Opencode => match e.providers.opencode {
+                    .Some(op) => provider_opencode.OpenCodeProvider.passive_quota(op),
+                    .None => .None,
+                },
+                .Acp => match e.providers.acp {
+                    .Some(ap) => {
+                        let handle = provider_acp.AcpProvider.share(ap)
+                        let q = handle.passive_quota()
+                        acp_release(move handle)
+                        q
+                    }
+                    .None => .None,
+                },
+                .Claude => match e.providers.claude {
+                    .Some(cl) => {
+                        let handle = provider_acp.AcpProvider.share(cl)
+                        let q = handle.passive_quota()
+                        acp_release(move handle)
+                        q
+                    }
+                    .None => .None,
+                },
+                .Codex => match e.providers.codex {
+                    .Some(cx0) => {
+                        let cx = cx0.clone()
+                        cx.passive_quota()
+                    }
+                    .None => .None,
+                },
+            }
+            match passive {
+                .Some(q) => {
+                    usage_persist_quota(s, kind, q, persisted_raw)
+                    mut_quota = .Some(q.clone())
+                }
+                .None => {
+                    match persisted_q {
+                        .Some(q) => {
+                            mut_quota = .Some(q.clone())
+                        }
+                        .None => mut_live = true,
+                    }
+                }
+            }
+        }
+        if mut_live {
+            let probed: Option<types.QuotaSnapshot> = match kind {
+                .Opencode => match e.providers.opencode {
+                    .Some(op) => {
+                        let handle = provider_opencode.OpenCodeProvider.share(op)
+                        let q = handle.quota()
+                        handle.release()
+                        q
+                    }
+                    .None => .None,
+                },
+                .Acp => match e.providers.acp {
+                    .Some(ap) => {
+                        let handle = provider_acp.AcpProvider.share(ap)
+                        let q = try { handle.quota()? } catch { types.ProviderError { .. } => .None }
+                        acp_release(move handle)
+                        q
+                    }
+                    .None => .None,
+                },
+                .Claude => match e.providers.claude {
+                    .Some(cl) => {
+                        let handle = provider_acp.AcpProvider.share(cl)
+                        let q = try { handle.quota()? } catch { types.ProviderError { .. } => .None }
+                        acp_release(move handle)
+                        q
+                    }
+                    .None => .None,
+                },
+                .Codex => match e.providers.codex {
+                    .Some(cx0) => {
+                        let cx = cx0.clone()
+                        let q = try { cx.quota()? } catch { types.ProviderError { .. } => .None }
+                        q
+                    }
+                    .None => .None,
+                },
+            }
+            match probed {
+                .Some(q) => {
+                    usage_persist_quota(s, kind, q, persisted_raw)
+                    mut_quota = .Some(q.clone())
+                }
+                .None => {
+                    match persisted_q {
+                        .Some(q) => mut_quota = .Some(q.clone()),
+                        .None => ()
+                    }
+                }
+            }
+        }
+        entry.quota = mut_quota
+        // Tier metadata from ACP providers.
+        match kind {
+            .Acp => match e.providers.acp {
+                .Some(ap) => {
+                    let handle = provider_acp.AcpProvider.share(ap)
+                    let t = handle.tier()
+                    acp_release(move handle)
+                    entry.tier = t
+                }
+                .None => ()
+            },
+            .Claude => match e.providers.claude {
+                .Some(cl) => {
+                    let handle = provider_acp.AcpProvider.share(cl)
+                    let t = handle.tier()
+                    acp_release(move handle)
+                    entry.tier = t
+                }
+                .None => ()
+            },
+            _ => ()
+        }
+        entries.push(types.ProviderUsageEntry { name: kind, summary: entry.clone() })
+    }
+    entries
+}

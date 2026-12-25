@@ -1,0 +1,16 @@
+Package {
+    name: "httpapi"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    deps: [
+        Dep { name: "types", source: .Path { path: "../types" } }
+        Dep { name: "engine", source: .Path { path: "../engine" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "mobile", source: .Path { path: "../mobile" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "workspace_ops", source: .Path { path: "../workspace_ops" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+    ]
+}

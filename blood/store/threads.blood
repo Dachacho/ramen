@@ -1,0 +1,908 @@
+namespace store
+
+@derive(sql.Row)
+priv struct ThreadRow {
+    priv id: str,
+    priv title: str,
+    priv cwd: str,
+    priv worktree_branch: Option<str>,
+    priv worktree_repo: Option<str>,
+    priv worktree_base: Option<str>,
+    priv parent_thread_id: Option<str>,
+    priv active_provider: str,
+    priv active_model: str,
+    priv opencode_session_id: Option<str>,
+    priv acp_session_id: Option<str>,
+    priv opencode_synced_seq: i64,
+    priv acp_synced_seq: i64,
+    priv codex_session_id: Option<str>,
+    priv codex_synced_seq: i64,
+    priv status: str,
+    priv resolved_at: Option<i64>,
+    priv created_at: i64,
+    priv updated_at: i64,
+    priv child_count: i64,
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    priv session_id: Option<str>,
+    priv synced_seq: i64,
+}
+
+@derive(sql.Row)
+priv struct LegacySessionRow {
+    priv session_id: Option<str>,
+    priv synced_seq: i64,
+}
+
+@derive(Copy, sql.Row)
+priv struct OneRow {
+    priv one: i64,
+}
+
+@derive(sql.Row)
+priv struct CwdRow {
+    priv cwd: str,
+}
+
+priv struct ProviderSession {
+    priv session_id: Option<str>,
+    priv synced_seq: i64,
+}
+
+priv fn row_to_thread(row: ThreadRow) -> types.Thread fails { sql.Error } {
+    let ThreadRow {
+        id,
+        title,
+        cwd,
+        worktree_branch,
+        worktree_repo,
+        worktree_base,
+        parent_thread_id,
+        active_provider,
+        active_model,
+        opencode_session_id,
+        acp_session_id,
+        opencode_synced_seq,
+        acp_synced_seq,
+        codex_session_id,
+        codex_synced_seq,
+        status,
+        resolved_at,
+        created_at,
+        updated_at,
+        child_count,
+    } = row.clone();
+    let provider_kind = map_provider_wire(active_provider)?;
+    let resolved = resolved_at is .Some(_);
+    types.Thread {
+        id,
+        title,
+        cwd,
+        worktree_branch,
+        worktree_repo,
+        worktree_base,
+        parent_thread_id,
+        active_provider: provider_kind,
+        active_model,
+        codex_session_id,
+        codex_synced_seq,
+        opencode_session_id,
+        acp_session_id,
+        opencode_synced_seq,
+        acp_synced_seq,
+        status,
+        resolved,
+        resolved_at,
+        created_at,
+        updated_at,
+        child_count,
+        git_branch: "",
+    }
+}
+
+priv fn create_thread_db(
+    id: str,
+    title: str,
+    cwd: str,
+    worktree_branch: Option<str>,
+    worktree_repo: Option<str>,
+    worktree_base: Option<str>,
+    parent_thread_id: Option<str>,
+    provider_wire: str,
+    model: str,
+    status: str,
+    now: i64,
+) -> types.Thread needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        """
+INSERT INTO threads (
+            id, title, cwd, worktree_branch, worktree_repo, worktree_base, parent_thread_id, active_provider, active_model,
+            opencode_session_id, acp_session_id, opencode_synced_seq, acp_synced_seq,
+            status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, 0, ?, ?, ?)
+""",
+        [
+            sql.text(id),
+            sql.text(title),
+            sql.text(cwd),
+            sql.ToVal.to_val(worktree_branch.clone())?,
+            sql.ToVal.to_val(worktree_repo.clone())?,
+            sql.ToVal.to_val(worktree_base.clone())?,
+            sql.ToVal.to_val(parent_thread_id.clone())?,
+            sql.text(provider_wire),
+            sql.text(model),
+            sql.text(status),
+            sql.int(now),
+            sql.int(now),
+        ],
+    )?;
+    let row = sql.query_one<ThreadRow>(
+        """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+            t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+            t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+            FROM threads t WHERE t.id = ?
+""",
+        [sql.text(id)],
+    )?;
+    row_to_thread(row)?
+}
+
+pub fn Store.create_thread(s: Store, params: CreateThreadParams) -> types.Thread needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Error } {
+    let cwd = params.cwd.trim();
+    if cwd.is_empty() {
+        fail Error.Invalid { message: "store: cwd is required" }
+    }
+    let provider = params.active_provider;
+    let model = if params.active_model.is_empty() {
+        default_model(provider)
+    } else {
+        params.active_model.clone()
+    };
+    let status = if params.status.is_empty() {
+        STATUS_IDLE
+    } else {
+        params.status.clone()
+    };
+    if !valid_status(status) {
+        fail Error.Invalid { message: "store: unknown status \"${status}\"" }
+    }
+    let raw_title = params.title.trim();
+    let title = if raw_title.is_empty() {
+        "New Thread"
+    } else {
+        raw_title.clone()
+    };
+    let id = new_id("thr");
+    let now = now_ms();
+    let branch_opt = null_text(params.worktree_branch);
+    let repo_opt = null_text(params.worktree_repo);
+    let base_opt = null_text(params.worktree_base);
+    let parent_opt = null_text(params.parent_thread_id);
+    let provider_wire = provider_wire(provider);
+    match (try create_thread_db(
+        id,
+        title,
+        cwd,
+        branch_opt,
+        repo_opt,
+        base_opt,
+        parent_opt,
+        provider_wire,
+        model,
+        status,
+        now,
+    )) {
+        .Ok(thread) => thread,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_thread_db(id: str) -> types.Thread needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<ThreadRow>(
+        """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+            t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+            t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+            FROM threads t WHERE t.id = ?
+""",
+        [sql.text(id)],
+    )?;
+    match row {
+        .Some(value) => row_to_thread(value)?,
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+pub fn Store.get_thread(s: Store, id: str) -> types.Thread needs { sql.Db } fails { Error } {
+    match (try get_thread_db(id)) {
+        .Ok(thread) => thread,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_thread_by_session_db(provider: types.ProviderKind, session_id: str) -> types.Thread needs { sql.Db } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let joined = sql.query_opt<ThreadRow>(
+        """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+            t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+            t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+            FROM threads t JOIN thread_sessions ts ON ts.thread_id = t.id
+            WHERE ts.provider = ? AND ts.session_id = ?
+            ORDER BY t.created_at ASC, t.id ASC LIMIT 1
+""",
+        [sql.text(provider_str), sql.text(session_id)],
+    )?;
+    match joined {
+        .Some(row) => return row_to_thread(row)?,
+        .None => (),
+    }
+    match provider {
+        .Opencode => {
+            let row = sql.query_opt<ThreadRow>(
+                """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                    FROM threads t WHERE t.opencode_session_id = ?
+                    ORDER BY t.created_at ASC, t.id ASC LIMIT 1
+""",
+                [sql.text(session_id)],
+            )?;
+            match row {
+                .Some(value) => row_to_thread(value)?,
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Acp => {
+            let row = sql.query_opt<ThreadRow>(
+                """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                    FROM threads t WHERE t.acp_session_id = ?
+                    ORDER BY t.created_at ASC, t.id ASC LIMIT 1
+""",
+                [sql.text(session_id)],
+            )?;
+            match row {
+                .Some(value) => row_to_thread(value)?,
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Codex => {
+            let row = sql.query_opt<ThreadRow>(
+                """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                    FROM threads t WHERE t.codex_session_id = ?
+                    ORDER BY t.created_at ASC, t.id ASC LIMIT 1
+""",
+                [sql.text(session_id)],
+            )?;
+            match row {
+                .Some(value) => row_to_thread(value)?,
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Claude => fail sql.Error.NotFound,
+    }
+}
+
+pub fn Store.get_thread_by_provider_session(
+    s: Store,
+    provider: types.ProviderKind,
+    session_id: str,
+) -> types.Thread needs { sql.Db } fails { Error } {
+    match (try get_thread_by_session_db(provider, session_id)) {
+        .Ok(thread) => thread,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn list_threads_db(sql_text: str, arg: Option<str>) -> Vec<types.Thread> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<types.Thread> = []
+    match arg {
+        .Some(parent_id) => {
+            let rows = sql.query_as<ThreadRow>(
+                """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                    FROM threads t WHERE t.parent_thread_id = ?
+                    ORDER BY t.created_at ASC, t.id ASC
+""",
+                [sql.text(parent_id)],
+            )?;
+            for row in rows {
+                out.push(row_to_thread(row)?)
+            }
+        }
+        .None => {
+            let rows = sql.query_as<ThreadRow>(
+                """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                    FROM threads t WHERE t.parent_thread_id IS NULL
+                    ORDER BY t.updated_at DESC, t.created_at DESC, t.id ASC
+""",
+                [],
+            )?;
+            for row in rows {
+                out.push(row_to_thread(row)?)
+            }
+        }
+    }
+    move out
+}
+
+pub fn Store.list_threads(s: Store) -> Vec<types.Thread> needs { sql.Db } fails { Error } {
+    match (try list_threads_db("", .None)) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+pub fn Store.list_child_threads(s: Store, parent_id: str) -> Vec<types.Thread> needs { sql.Db } fails { Error } {
+    match (try list_threads_db("", .Some(parent_id.clone()))) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn update_thread_db(id: str, params: UpdateThreadParams) -> types.Thread needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let has_title = params.title is .Some(_);
+    let has_provider = params.active_provider is .Some(_);
+    let has_model = params.active_model is .Some(_);
+    let has_branch = params.worktree_branch is .Some(_);
+    let has_base = params.worktree_base is .Some(_);
+    let has_status = params.status is .Some(_);
+    let has_resolved = params.resolved is .Some(_);
+    let any = has_title || has_provider || has_model || has_branch || has_base || has_status || has_resolved;
+    if any {
+        let now = std.time.wall_ns() / 1_000_000i64;
+        let title_val: Option<str> = params.title;
+        let provider_val: Option<str> = match params.active_provider {
+            .Some(p) => .Some(provider_wire(p)),
+            .None => .None,
+        };
+        let model_val: Option<str> = params.active_model;
+        let branch_val: Option<str> = match params.worktree_branch {
+            .Some(v) => null_text(v),
+            .None => .None,
+        };
+        let base_val: Option<str> = match params.worktree_base {
+            .Some(v) => null_text(v),
+            .None => .None,
+        };
+        let status_val: Option<str> = params.status;
+        let resolved_val = params.resolved ?? false;
+        let changed = sql.exec(
+            """
+UPDATE threads SET
+                title = CASE WHEN ? THEN ? ELSE title END,
+                active_provider = CASE WHEN ? THEN ? ELSE active_provider END,
+                active_model = CASE WHEN ? THEN ? ELSE active_model END,
+                worktree_branch = CASE WHEN ? THEN ? ELSE worktree_branch END,
+                worktree_base = CASE WHEN ? THEN ? ELSE worktree_base END,
+                status = CASE WHEN ? THEN ? ELSE status END,
+                resolved_at = CASE WHEN ? THEN (CASE WHEN ? THEN ? ELSE NULL END) ELSE resolved_at END,
+                updated_at = ?
+                WHERE id = ?
+""",
+            [
+                sql.bool(has_title),
+                sql.ToVal.to_val(title_val)?,
+                sql.bool(has_provider),
+                sql.ToVal.to_val(provider_val)?,
+                sql.bool(has_model),
+                sql.ToVal.to_val(model_val)?,
+                sql.bool(has_branch),
+                sql.ToVal.to_val(branch_val)?,
+                sql.bool(has_base),
+                sql.ToVal.to_val(base_val)?,
+                sql.bool(has_status),
+                sql.ToVal.to_val(status_val)?,
+                sql.bool(has_resolved),
+                sql.bool(resolved_val),
+                sql.int(now),
+                sql.int(now),
+                sql.text(id),
+            ],
+        )?;
+        if changed == 0i64 {
+            fail sql.Error.NotFound
+        }
+    }
+    let row = sql.query_opt<ThreadRow>(
+        """
+SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+            t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+            t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+            (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+            FROM threads t WHERE t.id = ?
+""",
+        [sql.text(id)],
+    )?;
+    match row {
+        .Some(value) => row_to_thread(value)?,
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+pub fn Store.update_thread(
+    s: Store,
+    id: str,
+    params: UpdateThreadParams,
+) -> types.Thread needs { sql.Db, std.sys.Clock } fails { Error } {
+    if params.status is .Some(status) {
+        if !valid_status(status) {
+            fail Error.Invalid { message: "store: unknown status \"${status}\"" }
+        }
+    }
+    match (try update_thread_db(id, params)) {
+        .Ok(thread) => thread,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_thread_worktree_repo_db(id: str, repo: str) -> () needs { sql.Db } fails { sql.Error } {
+    let changed = sql.exec("UPDATE threads SET worktree_repo = ? WHERE id = ?", [sql.text(repo), sql.text(id)])?;
+    if changed == 0i64 {
+        fail sql.Error.NotFound
+    }
+}
+
+pub fn Store.set_thread_worktree_repo(s: Store, id: str, repo: str) -> () needs { sql.Db } fails { Error } {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() {
+        fail Error.Invalid { message: "store: worktree repo is required" }
+    }
+    match (try set_thread_worktree_repo_db(id, trimmed)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn list_thread_cwds_db() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<CwdRow>("SELECT DISTINCT cwd FROM threads WHERE cwd <> ''", [])?;
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len());
+    for row in rows {
+        out.push(row.cwd.clone())
+    }
+    move out
+}
+
+pub fn Store.list_thread_cwds(s: Store) -> Vec<str> needs { sql.Db } fails { Error } {
+    match (try list_thread_cwds_db()) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+@derive(sql.Row)
+priv struct ThreadEdgeRow {
+    priv id: str,
+    priv parent_thread_id: Option<str>,
+}
+
+@derive(Copy, sql.Row)
+priv struct ThreadExistsRow {
+    priv one: i64,
+}
+
+priv fn delete_thread_tree_db(id: str) -> Vec<types.Thread> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<types.Thread> {
+        let root_exists = tx.query_opt<ThreadExistsRow>(sql"SELECT 1 AS one FROM threads WHERE id = $id")?;
+        if root_exists is .None {
+            fail sql.Error.NotFound
+        }
+        let edges = tx.query_as<ThreadEdgeRow>(sql"SELECT id, parent_thread_id FROM threads")?;
+        let tree: Set<str> = Set.new<str>();
+        tree.insert(id.clone());
+        let tree_ids: Vec<str> = [id.clone()];
+        loop {
+            let changed = false;
+            for edge in edges {
+                if edge.parent_thread_id is .Some(parent) && tree.contains(parent) && !tree.contains(edge.id) {
+                    tree.insert(edge.id.clone());
+                    tree_ids.push(edge.id.clone());
+                    changed = true
+                }
+            }
+            if !changed {
+                break
+            }
+        }
+        let out: Vec<types.Thread> = Vec.with_capacity<types.Thread>(tree_ids.len());
+        for tree_id in tree_ids {
+            let row = tx.query_opt<ThreadRow>(
+                sql"""
+                SELECT t.id, t.title, t.cwd, t.worktree_branch, t.worktree_repo, t.worktree_base, t.parent_thread_id,
+                    t.active_provider, t.active_model, t.opencode_session_id, t.acp_session_id,
+                    t.opencode_synced_seq, t.acp_synced_seq, t.codex_session_id, t.codex_synced_seq, t.status, t.resolved_at, t.created_at, t.updated_at,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS child_count
+                FROM threads t WHERE t.id = $tree_id
+                """,
+            )?;
+            match row {
+                .Some(value) => out.push(row_to_thread(value)?),
+                .None => (),
+            }
+            let _ = tx.exec(sql"DELETE FROM threads WHERE id = $tree_id")?;
+        }
+        move out
+    })?
+}
+
+pub fn Store.delete_thread_tree(s: Store, id: str) -> Vec<types.Thread> needs { sql.Db } fails { Error } {
+    match (try delete_thread_tree_db(id)) {
+        .Ok(v) => v,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_thread_status_db(thread_id: str, status: str) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.time.wall_ns() / 1_000_000i64;
+    let changed = sql.exec(
+        "UPDATE threads SET status = ?, updated_at = ? WHERE id = ?",
+        [sql.text(status), sql.int(now), sql.text(thread_id)],
+    )?;
+    if changed == 0i64 {
+        fail sql.Error.NotFound
+    }
+}
+
+pub fn Store.set_thread_status(s: Store, thread_id: str, status: str) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    if !valid_status(status) {
+        fail Error.Invalid { message: "store: unknown status \"${status}\"" }
+    }
+    match (try set_thread_status_db(thread_id, status)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn reset_running_threads_db() -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = std.time.wall_ns() / 1_000_000i64;
+    sql.exec(
+        "UPDATE threads SET status = ?, updated_at = ? WHERE status = ?",
+        [sql.text(STATUS_ERROR), sql.int(now), sql.text(STATUS_RUNNING)],
+    )?
+}
+
+pub fn Store.reset_running_threads(s: Store) -> i64 needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try reset_running_threads_db()) {
+        .Ok(n) => n,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+/// Load the cached provider session inside an existing transaction, falling
+/// back to legacy `threads` columns for opencode/acp/codex. Missing thread is
+/// `sql.Error.NotFound`; an existing thread with no session returns empty/0.
+priv fn load_provider_session_tx(
+    tx: sql.Tx,
+    thread_id: str,
+    provider: types.ProviderKind,
+) -> ProviderSession needs { sql.Db } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let stored = tx.query_opt<SessionRow>(
+        sql"SELECT session_id, synced_seq FROM thread_sessions WHERE thread_id = $thread_id AND provider = $provider_str",
+    )?;
+    match stored {
+        .Some(row) => {
+            match row.session_id {
+                .Some(value) => {
+                    if value.trim().is_empty() {
+                        return ProviderSession { session_id: .None, synced_seq: 0i64 }
+                    }
+                    return ProviderSession { session_id: .Some(value.clone()), synced_seq: row.synced_seq }
+                }
+                .None => return ProviderSession { session_id: .None, synced_seq: 0i64 },
+            }
+        }
+        .None => (),
+    }
+    match provider {
+        .Opencode => {
+            let row = tx.query_opt<LegacySessionRow>(
+                sql"SELECT opencode_session_id AS session_id, opencode_synced_seq AS synced_seq FROM threads WHERE id = $thread_id",
+            )?;
+            match row {
+                .Some(value) => legacy_session_result(value),
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Acp => {
+            let row = tx.query_opt<LegacySessionRow>(
+                sql"SELECT acp_session_id AS session_id, acp_synced_seq AS synced_seq FROM threads WHERE id = $thread_id",
+            )?;
+            match row {
+                .Some(value) => legacy_session_result(value),
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Codex => {
+            let row = tx.query_opt<LegacySessionRow>(
+                sql"SELECT codex_session_id AS session_id, codex_synced_seq AS synced_seq FROM threads WHERE id = $thread_id",
+            )?;
+            match row {
+                .Some(value) => legacy_session_result(value),
+                .None => fail sql.Error.NotFound,
+            }
+        }
+        .Claude => {
+            let exists = tx.query_opt<OneRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+            match exists {
+                .Some(_) => ProviderSession { session_id: .None, synced_seq: 0i64 },
+                .None => fail sql.Error.NotFound,
+            }
+        }
+    }
+}
+
+priv fn legacy_session_result(row: LegacySessionRow) -> ProviderSession {
+    match row.session_id {
+        .Some(value) => {
+            if value.trim().is_empty() {
+                ProviderSession { session_id: .None, synced_seq: 0i64 }
+            } else {
+                ProviderSession { session_id: .Some(value.clone()), synced_seq: row.synced_seq }
+            }
+        }
+        .None => ProviderSession { session_id: .None, synced_seq: 0i64 },
+    }
+}
+
+priv fn get_provider_session_db(
+    thread_id: str,
+    provider: types.ProviderKind,
+) -> ProviderSession needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut tx: sql.Tx| -> ProviderSession {
+        load_provider_session_tx(tx, thread_id, provider)?
+    })?
+}
+
+pub fn Store.get_provider_session(
+    s: Store,
+    thread_id: str,
+    provider: types.ProviderKind,
+) -> (str, i64) needs { sql.Db } fails { Error } {
+    match (try get_provider_session_db(thread_id, provider)) {
+        .Ok(session) => match session.session_id {
+            .Some(id) => (id, session.synced_seq),
+            .None => ("", 0i64),
+        },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_provider_session_db(
+    thread_id: str,
+    provider: types.ProviderKind,
+    session_opt: Option<str>,
+) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let exists = tx.query_opt<OneRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if exists is .None {
+            return false
+        }
+        let session_value = session_opt;
+        let _ = tx.exec(
+            sql"""
+INSERT INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+                VALUES ($thread_id, $provider_str, $session_value, 0, $now)
+                ON CONFLICT(thread_id, provider) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    updated_at = excluded.updated_at
+""",
+        )?;
+        match provider {
+            .Opencode => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET opencode_session_id = $session_value, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Acp => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET acp_session_id = $session_value, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Codex => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET codex_session_id = $session_value, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Claude => {
+                let _ = tx.exec(sql"UPDATE threads SET updated_at = $now WHERE id = $thread_id")?;
+            }
+        }
+        true
+    })?
+}
+
+pub fn Store.set_provider_session(
+    s: Store,
+    thread_id: str,
+    provider: types.ProviderKind,
+    session_id: str,
+) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    let session_opt = null_text(session_id);
+    match (try set_provider_session_db(thread_id, provider, session_opt)) {
+        .Ok(found) => if !found { fail Error.NotFound },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn set_synced_seq_db(
+    thread_id: str,
+    provider: types.ProviderKind,
+    seq: i64,
+) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let exists = tx.query_opt<OneRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if exists is .None {
+            return false
+        }
+        let _ = tx.exec(
+            sql"""
+INSERT INTO thread_sessions (thread_id, provider, session_id, synced_seq, updated_at)
+                VALUES ($thread_id, $provider_str, NULL, $seq, $now)
+                ON CONFLICT(thread_id, provider) DO UPDATE SET
+                    synced_seq = excluded.synced_seq,
+                    updated_at = excluded.updated_at
+""",
+        )?;
+        match provider {
+            .Opencode => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET opencode_synced_seq = $seq, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Acp => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET acp_synced_seq = $seq, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Codex => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET codex_synced_seq = $seq, updated_at = $now WHERE id = $thread_id",
+                )?;
+            }
+            .Claude => {
+                let _ = tx.exec(sql"UPDATE threads SET updated_at = $now WHERE id = $thread_id")?;
+            }
+        }
+        true
+    })?
+}
+
+pub fn Store.set_synced_seq(
+    s: Store,
+    thread_id: str,
+    provider: types.ProviderKind,
+    seq: i64,
+) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    if seq < 0i64 {
+        fail Error.Invalid { message: "store: synced seq must be >= 0" }
+    }
+    match (try set_synced_seq_db(thread_id, provider, seq)) {
+        .Ok(found) => if !found { fail Error.NotFound },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn clear_provider_sessions_db(provider: types.ProviderKind) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(
+            sql"UPDATE thread_sessions SET session_id = NULL, updated_at = $now WHERE provider = $provider_str AND session_id IS NOT NULL",
+        )?;
+        match provider {
+            .Opencode => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET opencode_session_id = NULL, updated_at = $now WHERE opencode_session_id IS NOT NULL",
+                )?;
+            }
+            .Acp => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET acp_session_id = NULL, updated_at = $now WHERE acp_session_id IS NOT NULL",
+                )?;
+            }
+            .Codex => {
+                let _ = tx.exec(
+                    sql"UPDATE threads SET codex_session_id = NULL, updated_at = $now WHERE codex_session_id IS NOT NULL",
+                )?;
+            }
+            .Claude => (),
+        }
+    })?
+}
+
+pub fn Store.clear_provider_sessions(s: Store, provider: types.ProviderKind) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    match (try clear_provider_sessions_db(provider)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+/// Drop `provider`'s cached session ids that are in `ids`, keeping synced_seq.
+priv fn clear_provider_session_ids_db(
+    provider: types.ProviderKind,
+    ids: Vec<str>,
+) -> () needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let provider_str = provider_wire(provider);
+    let now = now_ms();
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(
+            sql"""
+            UPDATE thread_sessions SET session_id = NULL, updated_at = $now
+                WHERE provider = $provider_str AND session_id IN ${sql.list(ids)}
+            """,
+        )?;
+        match provider {
+            .Opencode => {
+                let _ = tx.exec(
+                    sql"""
+                    UPDATE threads SET opencode_session_id = NULL, updated_at = $now
+                        WHERE opencode_session_id IN ${sql.list(ids)}
+                    """,
+                )?;
+            }
+            .Acp => {
+                let _ = tx.exec(
+                    sql"""
+                    UPDATE threads SET acp_session_id = NULL, updated_at = $now
+                        WHERE acp_session_id IN ${sql.list(ids)}
+                    """,
+                )?;
+            }
+            .Codex => {
+                let _ = tx.exec(
+                    sql"""
+                    UPDATE threads SET codex_session_id = NULL, updated_at = $now
+                        WHERE codex_session_id IN ${sql.list(ids)}
+                    """,
+                )?;
+            }
+            .Claude => (),
+        }
+    })?
+}
+
+pub fn Store.clear_provider_session_ids(
+    s: Store,
+    provider: types.ProviderKind,
+    ids: Vec<str>,
+) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    if ids.len() == 0u64 {
+        return
+    }
+    match (try clear_provider_session_ids_db(provider, ids)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+pub fn Store.clear_acp_sessions(s: Store) -> () needs { sql.Db, std.sys.Clock } fails { Error } {
+    s.clear_provider_sessions(types.ProviderKind.Acp)?
+}

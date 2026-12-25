@@ -1,0 +1,379 @@
+namespace workspace_ops
+
+@derive(std.Json, Eq, Show)
+pub struct GitDiffResult {
+    pub files: Vec<types.DiffFile> = []
+    pub truncated: bool = false
+}
+
+priv fn parse_i64_or_zero(text: str) -> i64 {
+    std.text.parse_i64(text) ?? 0
+}
+
+priv fn parse_u64_or_zero(text: str) -> u64 {
+    std.text.parse_u64(text) ?? 0
+}
+
+priv fn index_of_byte_from(s: str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn index_of_substr(s: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .Some(0)
+    }
+    if s.len() < needle.len() {
+        return .None
+    }
+    let at = 0
+    while at + needle.len() <= s.len() {
+        let found = try {
+            s.find_from(needle, at)?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+        return .Some(found)
+    }
+    .None
+}
+
+priv fn split_nul_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = s.clone()
+    while !rest.is_empty() {
+        match index_of_byte_from(rest, '\x00', 0) {
+            .Some(idx) => {
+                out.push(slice_owned(rest, 0, idx))
+                rest = slice_owned(rest, idx + 1, rest.len())
+            }
+            .None => {
+                out.push(rest.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn cut_nul_field(s: str, complete: bool) -> Option<(str, str)> {
+    match index_of_byte_from(s, '\x00', 0) {
+        .Some(idx) => .Some((slice_owned(s, 0, idx), slice_owned(s, idx + 1, s.len()))),
+        .None => {
+            if complete && !s.is_empty() {
+                .Some((s.clone(), ""))
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn parse_diff_files(out: str) -> Vec<types.DiffFile> {
+    let files: Vec<types.DiffFile> = []
+    let cut_pos = index_of_substr(out, "\x00\x00")
+    let complete = cut_pos is .Some(_)
+    let stats_start = out.clone()
+    let patches_start = ""
+    match cut_pos {
+        .Some(idx) => {
+            stats_start = slice_owned(out, 0, idx)
+            patches_start = slice_owned(out, idx + 2, out.len())
+        }
+        .None => {}
+    }
+    let mut_stats = stats_start
+    while !mut_stats.is_empty() && files.len() <= MAX_DIFF_FILES {
+        let cut = cut_nul_field(mut_stats, complete)
+        let (record, rest) = match cut {
+            .Some(pair) => pair,
+            .None => break,
+        }
+        mut_stats = rest
+        let tab1 = match index_of_byte_from(record, '\t', 0) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let tab2 = match index_of_byte_from(record, '\t', tab1 + 1) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let added_text = slice_owned(record, 0, tab1)
+        let deleted_text = slice_owned(record, tab1 + 1, tab2)
+        let mut_path = slice_owned(record, tab2 + 1, record.len())
+        let mut_previous = ""
+        let binary = added_text == "-"
+        let added = if binary { 0 } else { parse_i64_or_zero(added_text) }
+        let deleted = if deleted_text == "-" { 0 } else { parse_i64_or_zero(deleted_text) }
+        if mut_path.is_empty() {
+            match cut_nul_field(mut_stats, complete) {
+                .Some(pair) => {
+                    mut_previous = pair.0
+                    mut_stats = pair.1
+                }
+                .None => break,
+            }
+            match cut_nul_field(mut_stats, complete) {
+                .Some(pair) => {
+                    mut_path = pair.0
+                    mut_stats = pair.1
+                }
+                .None => break,
+            }
+        }
+        let file = types.DiffFile {
+            path: mut_path,
+            previous: mut_previous,
+            added,
+            deleted,
+            binary,
+            untracked: false,
+            patch: "",
+        }
+        files.push(file)
+    }
+    let remaining = patches_start
+    for i in 0..files.len() {
+        if !remaining.starts_with("diff --git ") {
+            break
+        }
+        match index_of_substr(remaining, "\ndiff --git ") {
+            .Some(end) => {
+                files[i].patch = slice_owned(remaining, 0, end)
+                remaining = slice_owned(remaining, end + 1, remaining.len())
+            }
+            .None => {
+                files[i].patch = remaining.clone()
+                break
+            }
+        }
+    }
+    files
+}
+
+priv fn diff_args(base: str, patches: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-relative", "--submodule=short", "--find-renames",
+        "--numstat", "-z",
+    ]
+    if patches {
+        args.push("--patch")
+    }
+    args.push(base.clone())
+    args.push("--")
+    args
+}
+
+priv fn tracked_diff_files(cwd: str, base_ref: str, patches: bool) -> GitDiffResult needs { std.sys.Process } fails { Error } {
+    let mut_base = "HEAD"
+    if !base_ref.is_empty() {
+        if base_ref.starts_with("-") {
+            fail Error { kind: .Invalid, message: "invalid base ref \"$base_ref\"" }
+        }
+        let merge_run = git_run_bounded(cwd, MAX_GIT_AUX_BYTES, ["merge-base", base_ref.clone(), "HEAD"])?
+        if merge_run.ok && !merge_run.stdout.trim().is_empty() {
+            mut_base = merge_run.stdout.trim()
+        } else {
+            let verify = git_run(cwd, ["rev-parse", "--verify", base_ref.clone()])?
+            mut_base = verify.trim()
+        }
+    }
+    let limit = if patches { MAX_GIT_DIFF_BYTES } else { MAX_GIT_STATUS_BYTES }
+    let first_args = diff_args(mut_base, patches)
+    let first = git_run_bounded(cwd, limit, first_args)?
+    let mut_run = first
+    if !mut_run.ok && base_ref.is_empty() {
+        let head = git_head_commit(cwd) ?? ""
+        if head.is_empty() {
+            let tree = git_run(cwd, ["hash-object", "-t", "tree", "--stdin"])?.trim()
+            let retry_args = diff_args(tree, patches)
+            mut_run = git_run_bounded(cwd, limit, retry_args)?
+        }
+    }
+    if !mut_run.ok {
+        if !mut_run.stderr.is_empty() {
+            fail Error { kind: .Other, message: "git diff: ${mut_run.stderr}" }
+        }
+        fail Error { kind: .Other, message: "git diff: exit ${mut_run.exit_code}" }
+    }
+    let files = parse_diff_files(mut_run.stdout)
+    let overflow = files.len() > MAX_DIFF_FILES
+    if overflow {
+        files.truncate(MAX_DIFF_FILES)
+    }
+    GitDiffResult { files, truncated: mut_run.truncated || overflow }
+}
+
+priv struct UntrackedRead {
+    file: types.DiffFile
+    ok: bool
+    consumed: u64
+}
+
+priv fn scan_binary(prefix: [u8]) -> bool {
+    for b in prefix {
+        if b == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read_untracked_file(
+    root: str,
+    path: str,
+    remaining: u64,
+    patches: bool,
+    preview: i64,
+) -> UntrackedRead needs { std.sys.Fs } {
+    let base = types.DiffFile { path: path.clone(), untracked: true }
+    if validate_relative_parents(root, path) is .Some(_) {
+        return UntrackedRead { file: base, ok: false, consumed: 0 }
+    }
+    let full = join_path(root, path)
+    let info = try {
+        std.sys.Fs.lstat(full)?
+    } catch {
+        std.sys.IoError { .. } => return UntrackedRead { file: base, ok: false, consumed: 0 },
+    }
+    if info.kind != .File {
+        return UntrackedRead { file: base, ok: true, consumed: 0 }
+    }
+    let mut_limit = std.num.min(remaining, MAX_GIT_DIFF_BYTES)
+    if info.len > mut_limit {
+        mut_limit = std.num.min(mut_limit, 8000)
+    }
+    let bytes = match read_prefix_nofollow(full, mut_limit) {
+        .Some(v) => v,
+        .None => return UntrackedRead { file: base, ok: false, consumed: 0 },
+    }
+    let data_len = bytes.len()
+    let consumed = data_len
+    let prefix_len = std.num.min(data_len, 8000)
+    if scan_binary(bytes[0..prefix_len]) {
+        base.binary = true
+        return UntrackedRead { file: base, ok: true, consumed }
+    }
+    if data_len != info.len {
+        return UntrackedRead { file: base, ok: false, consumed }
+    }
+    if data_len == 0 {
+        return UntrackedRead { file: base, ok: true, consumed }
+    }
+    let mut_added: u64 = 0
+    for b in bytes {
+        if b == '\n' {
+            mut_added += 1
+        }
+    }
+    if bytes[data_len - 1] != '\n' {
+        mut_added += 1
+    }
+    base.added = mut_added.to_i64()
+    if !patches {
+        return UntrackedRead { file: base, ok: true, consumed }
+    }
+    let header = "@@ -0,0 +1,$mut_added @@\n"
+    let total_size = header.len().to_i64() + bytes.len().to_i64() + mut_added.to_i64()
+    if preview < 0 || total_size > preview {
+        return UntrackedRead { file: base, ok: false, consumed }
+    }
+    let out = std.bytes.Bytes.with_capacity(total_size.to_u64())
+    out.push_str(header)
+    let mut_start: u64 = 0
+    while mut_start < data_len {
+        let nl = std.bytes.find_byte(bytes, mut_start, data_len, '\n')
+        out.push_byte('+')
+        if nl < data_len {
+            out.push_bytes(bytes[mut_start..nl + 1])
+            mut_start = nl + 1
+        } else {
+            out.push_bytes(bytes[mut_start..data_len])
+            mut_start = data_len
+        }
+    }
+    base.patch = std.text.from_utf8_lossy(out.view_of())
+    UntrackedRead { file: base, ok: true, consumed }
+}
+
+/// Computes a diff against an optional base ref: up to 1000 files and bounded patches.
+pub fn git_diff_files_against(cwd: str, base_ref: str, patches: bool) -> GitDiffResult needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let others_run = git_run_bounded(cwd, MAX_GIT_STATUS_BYTES, [
+        "ls-files", "--others", "--exclude-standard", "--full-name", "-z", ":/",
+    ])?
+    if !others_run.ok {
+        fail Error { kind: .Other, message: "git ls-files: ${others_run.stderr}" }
+    }
+    let tracked = tracked_diff_files(cwd, base_ref, patches)?
+    let GitDiffResult { files, truncated: tracked_truncated } = tracked
+    let mut_truncated = tracked_truncated || others_run.truncated
+    let mut_others = others_run.stdout
+    if mut_others.is_empty() {
+        return GitDiffResult { files, truncated: mut_truncated }
+    }
+    let top_raw = git_run(cwd, ["rev-parse", "--show-toplevel"])?
+    if top_raw.trim().is_empty() {
+        fail Error { kind: .Conflict, message: "git worktree has no top-level directory" }
+    }
+    let root = try {
+        std.sys.Fs.resolve(top_raw.trim())?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(top_raw.trim()),
+    }
+    let mut_preview: i64 = 0
+    if patches {
+        mut_preview = MAX_GIT_DIFF_BYTES.to_i64()
+        for file in files {
+            mut_preview -= file.patch.len().to_i64()
+        }
+    }
+    let mut_remaining: u64 = MAX_UNTRACKED_TOTAL
+    while files.len() < MAX_DIFF_FILES && !mut_others.is_empty() {
+        let idx = match index_of_byte_from(mut_others, '\x00', 0) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let path = slice_owned(mut_others, 0, idx)
+        mut_others = slice_owned(mut_others, idx + 1, mut_others.len())
+        let outcome = read_untracked_file(root, path, mut_remaining, patches, mut_preview)
+        mut_remaining -= outcome.consumed
+        if !outcome.ok {
+            mut_truncated = true
+        }
+        mut_preview -= outcome.file.patch.len().to_i64()
+        files.push(outcome.file)
+    }
+    if !mut_others.is_empty() {
+        mut_truncated = true
+    }
+    GitDiffResult { files, truncated: mut_truncated }
+}
+
+pub fn git_diff_files(cwd: str, patches: bool) -> GitDiffResult needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    git_diff_files_against(cwd, "", patches)?
+}
+
+/// Summary view of the current dirty worktree (no patches generated).
+pub fn diff_summary(cwd: str, base_ref: str) -> types.DiffSummary needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let result = git_diff_files_against(cwd, base_ref, false)?
+    let mut_added: i64 = 0
+    let mut_deleted: i64 = 0
+    for file in result.files {
+        mut_added += file.added
+        mut_deleted += file.deleted
+    }
+    types.DiffSummary { added: mut_added, deleted: mut_deleted, truncated: result.truncated }
+}
+
+/// Files view of the current dirty worktree.
+pub fn diff_files_response(cwd: str, base_ref: str) -> types.DiffResponse needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let result = git_diff_files_against(cwd, base_ref, true)?
+    types.DiffResponse { files: result.files, truncated: result.truncated }
+}

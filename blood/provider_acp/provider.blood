@@ -1,0 +1,1448 @@
+namespace provider_acp
+
+/// Generic ACP provider for Antigravity (`acp`) and Claude Code (`claude`).
+/// The shared-state handle lets one caller stream a turn while another shared
+/// handle sends `session/cancel` or ticks idle timers without re-entrancy.
+pub struct AcpProvider {
+    pub state: Shared<Mutex<Core>>,
+}
+
+pub fn AcpProvider.from_resolved(move cfg: AcpConfig) -> AcpProvider {
+    let caps = base_caps(cfg)
+    let core = Core {
+        cfg: cfg,
+        caps: caps,
+        last_activity_ns: std.perf.now_ns(),
+    }
+    AcpProvider { state: Shared.new_mutex(core) }
+}
+
+pub fn AcpProvider.new(move cfg: AcpConfig) -> AcpProvider needs { std.sys.Env, std.sys.Fs } {
+    let resolved = resolve_config(move cfg)
+    AcpProvider.from_resolved(move resolved)
+}
+
+pub fn AcpProvider.acp() -> AcpProvider needs { std.sys.Env, std.sys.Fs } {
+    let cfg = AcpConfig.acp()
+    AcpProvider.new(move cfg)
+}
+
+pub fn AcpProvider.claude() -> AcpProvider needs { std.sys.Env, std.sys.Fs } {
+    let cfg = AcpConfig.claude()
+    AcpProvider.new(move cfg)
+}
+
+pub fn AcpProvider.share(p: AcpProvider) -> AcpProvider {
+    let handle = Shared.share(p.state)
+    AcpProvider { state: handle }
+}
+
+pub struct TickReport {
+    pub reaped_process: bool = false,
+    pub reaped_sessions: Vec<str> = []
+    pub closed_sessions: Vec<str> = []
+}
+
+pub fn AcpProvider.tick(mut p: AcpProvider, on_reap: (Vec<str>) -> ()) -> TickReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    AcpProvider.tick_at(mut p, std.perf.now_ns(), on_reap)
+}
+
+pub fn AcpProvider.drain_reaped(mut p: AcpProvider, on_reap: (Vec<str>) -> ()) -> u64 {
+    let batches: Vec<Vec<str>> = Shared.with_mutex(p.state) { mut s =>
+        let out: Vec<Vec<str>> = []
+        for batch in s.reaped {
+            let copy: Vec<str> = []
+            for id in batch {
+                copy.push(id.clone())
+            }
+            out.push(copy)
+        }
+        s.reaped.clear()
+        out
+    }
+    let count = batches.len()
+    for batch in batches {
+        on_reap(batch)
+    }
+    count
+}
+
+pub fn AcpProvider.tick_at(
+    mut p: AcpProvider,
+    now_ns: u64,
+    on_reap: (Vec<str>) -> (),
+) -> TickReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let report = TickReport {}
+    // 1. Drain queued unexpected-death batches.
+    let batches: Vec<Vec<str>> = Shared.with_mutex(p.state) { mut s =>
+        let out: Vec<Vec<str>> = []
+        for batch in s.reaped {
+            let copy: Vec<str> = []
+            for id in batch {
+                copy.push(id.clone())
+            }
+            out.push(copy)
+        }
+        s.reaped.clear()
+        out
+    }
+    for batch in batches {
+        let copy: Vec<str> = []
+        for id in batch {
+            copy.push(id.clone())
+            report.reaped_sessions.push(id.clone())
+        }
+        on_reap(copy)
+    }
+
+    // 2. Reap the whole child process after the global idle timeout.
+    let reap_info: (bool, Vec<str>, bool) = Shared.with_mutex(p.state) { mut s =>
+        if s.closed || !has_child(s) || s.active_turns > 0 || s.cfg.idle_timeout_ns == 0 {
+            return (false, [], false)
+        }
+        let elapsed = if now_ns >= s.last_activity_ns {
+            now_ns - s.last_activity_ns
+        } else {
+            0
+        }
+        if elapsed < s.cfg.idle_timeout_ns {
+            return (false, [], false)
+        }
+        let report_cb = !s.cfg.persistent_sessions
+        let res = abort_child_locked(mut s, false)
+        let (had_child, dead_list) = res
+        let dead_out: Vec<str> = []
+        for id in dead_list {
+            dead_out.push(id.clone())
+        }
+        (had_child, dead_out, report_cb)
+    }
+    let (reaped, dead, report_cb) = reap_info
+    if reaped {
+        report.reaped_process = true
+        for id in dead {
+            report.reaped_sessions.push(id.clone())
+        }
+        if report_cb {
+            on_reap(dead)
+        }
+    }
+
+    // 3. Close sessions idle past the per-session timeout (Claude 3m).
+    let close_candidates: Vec<str> = Shared.with_mutex(p.state) { mut s =>
+        let out: Vec<str> = []
+        if s.closed || s.active_turns > 0 || s.cfg.session_idle_timeout_ns == 0 || !s.caps.supports_session_close {
+            return out
+        }
+        for rec in s.sessions {
+            let sid = rec.session_id.clone()
+            let last: u64 = 0
+            let found = false
+            for pair in s.session_last_used_ns {
+                if pair.0 == sid {
+                    last = pair.1
+                    found = true
+                }
+            }
+            let since = if !found { s.last_activity_ns } else { last }
+            let elapsed = if now_ns >= since { now_ns - since } else { 0 }
+            if elapsed >= s.cfg.session_idle_timeout_ns {
+                out.push(sid)
+            }
+        }
+        out
+    }
+    for session_id in close_candidates {
+        let params = build_close_params(session_id)
+        let timeout = rpc_timeout_ns(p)
+        let _ = call_rpc(mut p, "session/close", params, timeout)
+        let remove_id = session_id.clone()
+        Shared.with_mutex(p.state) { mut s =>
+            remove_session(mut s, remove_id)
+        }
+        report.closed_sessions.push(session_id.clone())
+    }
+    report
+}
+
+pub fn AcpProvider.commands(p: AcpProvider) -> Vec<types.CommandInfo> {
+    Shared.with_mutex(p.state) { mut s =>
+        let out: Vec<types.CommandInfo> = []
+        for c in s.commands {
+            out.push(c.clone())
+        }
+        out
+    }
+}
+
+pub fn AcpProvider.tier(p: AcpProvider) -> Option<types.TierInfo> {
+    Shared.with_mutex(p.state) { mut s =>
+        match s.tier {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn rpc_timeout_ns(p: AcpProvider) -> u64 {
+    let timeout: u64 = Shared.with_mutex(p.state) { mut s =>
+        if s.cfg.drain_wait_ns > 0 { s.cfg.drain_wait_ns } else { 60_000_000_000 }
+    }
+    timeout
+}
+
+priv fn provider_error_for(p: AcpProvider, code: i64, message: str) -> types.ProviderError {
+    let name: str = Shared.with_mutex(p.state) { mut s => s.cfg.name.clone() }
+    let hint: str = Shared.with_mutex(p.state) { mut s => s.cfg.auth_hint.clone() }
+    let lower = std.text.ascii_lower_str(message)
+    if lower.contains("authentication required") {
+        if !hint.trim().is_empty() {
+            return types.ProviderError.new(.Auth, "$name: $message. $hint")
+        }
+        return types.ProviderError.new(.Auth, "$name: $message")
+    }
+    if code == -32002 || lower.contains("resource not found") {
+        return types.ProviderError.new(.MissingSession, "acp: $message (code $code)")
+    }
+    if code == 0 {
+        return types.ProviderError.new(.Protocol, "acp: $message")
+    }
+    types.ProviderError.new(.Protocol, "acp: $message (code $code)")
+}
+
+priv fn maybe_reap_idle(mut p: AcpProvider) needs { std.sys.Process, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    Shared.with_mutex(p.state) { mut s =>
+        if s.closed || !has_child(s) || s.active_turns > 0 || s.cfg.idle_timeout_ns == 0 {
+            return
+        }
+        let elapsed = if now >= s.last_activity_ns { now - s.last_activity_ns } else { 0 }
+        if elapsed < s.cfg.idle_timeout_ns {
+            return
+        }
+        let _ = abort_child_locked(mut s, true)
+    }
+}
+
+priv fn begin_turn(mut p: AcpProvider) -> Result<(), types.ProviderError> {
+    Shared.with_mutex(p.state) { mut s =>
+        if s.closed {
+            return Result.Err(types.ProviderError.other("acp: provider closed"))
+        }
+        s.active_turns += 1
+        Result.Ok(())
+    }
+}
+
+priv fn end_turn(mut p: AcpProvider) {
+    let now = std.perf.now_ns()
+    Shared.with_mutex(p.state) { mut s =>
+        if s.active_turns > 0 {
+            s.active_turns -= 1
+        }
+        if s.active_turns == 0 {
+            s.last_activity_ns = now
+        }
+    }
+}
+
+priv fn initialize_params() -> str {
+    "{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"ramen\",\"version\":\"0.1.0\"}}"
+}
+
+priv fn mcp_servers_json(mcp_url: str) -> str {
+    if mcp_url.trim().is_empty() {
+        return "[]"
+    }
+    "[{\"type\":\"http\",\"name\":\"ramen\",\"url\":${jstr(mcp_url)},\"headers\":[]}]"
+}
+
+priv fn build_session_params(cwd: str, mcp_url: str) -> str {
+    "{\"cwd\":${jstr(cwd)},\"mcpServers\":${mcp_servers_json(mcp_url)}}"
+}
+
+priv fn build_load_params(session_id: str, cwd: str, mcp_url: str) -> str {
+    "{\"sessionId\":${jstr(session_id)},\"cwd\":${jstr(cwd)},\"mcpServers\":${mcp_servers_json(mcp_url)}}"
+}
+
+priv fn build_set_model_params(session_id: str, model_id: str) -> str {
+    "{\"sessionId\":${jstr(session_id)},\"modelId\":${jstr(model_id)}}"
+}
+
+priv fn build_config_option_params(session_id: str, config_id: str, value: str) -> str {
+    "{\"sessionId\":${jstr(session_id)},\"configId\":${jstr(config_id)},\"value\":${jstr(value)}}"
+}
+
+priv fn build_close_params(session_id: str) -> str {
+    "{\"sessionId\":${jstr(session_id)}}"
+}
+
+priv fn build_cancel_params(session_id: str) -> str {
+    "{\"sessionId\":${jstr(session_id)}}"
+}
+
+priv fn build_prompt_params(
+    session_id: str,
+    prompt_text: str,
+    attachments: Vec<types.ImageAttachment>,
+) -> Result<str, types.ProviderError> needs { std.sys.Fs } {
+    let out = "{\"sessionId\":${jstr(session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${jstr(prompt_text)}}"
+    for att in attachments {
+        let bytes: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(att.path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match bytes {
+            .None => {
+                return Result.Err(types.ProviderError.other("attachment \"${att.name}\": unable to read ${att.path}"))
+            }
+            .Some(data) => {
+                let b64 = std.enc.base64_str(data, .Standard)
+                out.push(",{\"type\":\"image\",\"data\":${jstr(b64)},\"mimeType\":${jstr(att.mime_type)}}")
+            }
+        }
+    }
+    out.push("]}")
+    Result.Ok(out)
+}
+
+priv fn shell_quote(s: str) -> str {
+    let out = "'"
+    out.push(s.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+priv fn spawn_child(mut p: AcpProvider) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs } {
+    let cfg: AcpConfig = Shared.with_mutex(p.state) { mut s => s.cfg.clone() }
+    if cfg.binary.trim().is_empty() {
+        if !cfg.install_hint.trim().is_empty() {
+            return Result.Err(types.ProviderError.unsupported(cfg.install_hint))
+        }
+        return Result.Err(types.ProviderError.unsupported("${cfg.name}: no agent binary found (set AcpConfig.binary)"))
+    }
+    let app_data = if cfg.app_data_dir.trim().is_empty() { ".acp-appdata" } else { cfg.app_data_dir.trim() }
+    if !cfg.no_app_data_dir && app_data.starts_with("/") {
+        return Result.Err(types.ProviderError.new(.Protocol, "acp: --app-data-dir must be relative, got \"$app_data\""))
+    }
+    let work_dir = if cfg.work_dir.trim().is_empty() { "/" } else { cfg.work_dir.trim() }
+    let mk: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    match mk {
+        .Ok(()) => {}
+        .Err(e) => {
+            return Result.Err(types.ProviderError.new(.Transport, "acp: create work dir: $e"))
+        }
+    }
+    let base = base_caps(cfg)
+    // Kill any stale child before starting a fresh process.
+    Shared.with_mutex(p.state) { mut s =>
+        let _ = abort_child_locked(mut s, true)
+    }
+    let seq: u64 = Shared.with_mutex(p.state) { mut s =>
+        s.spawn_seq += 1
+        s.spawn_seq
+    }
+    let host_pid = std.sys.Process.pid()
+    let tag = std.perf.now_ns()
+    let file_tag = "$host_pid-$seq-$tag"
+    let in_path = std.path.join(work_dir, ".ramen-acp-$file_tag.in.fifo")
+    let out_path = std.path.join(work_dir, ".ramen-acp-$file_tag.out.fifo")
+    let mkfifo = std.sys.command("/usr/bin/mkfifo")
+    std.sys.arg(mut mkfifo, "-m")
+    std.sys.arg(mut mkfifo, "0600")
+    std.sys.arg(mut mkfifo, in_path)
+    std.sys.arg(mut mkfifo, out_path)
+    let mk_res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(mkfifo)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    match mk_res {
+        .Err(e) => {
+            return Result.Err(types.ProviderError.new(.Transport, "acp: mkfifo: $e"))
+        }
+        .Ok(out) => {
+            let ok = match out.status {
+                .Code { code } => code == 0,
+                _ => false,
+            }
+            if !ok {
+                let _ = remove_quiet(in_path)
+                let _ = remove_quiet(out_path)
+                return Result.Err(types.ProviderError.new(.Transport, "acp: mkfifo failed"))
+            }
+        }
+    }
+    let script = "exec ${shell_quote(cfg.binary.trim())}"
+    for arg in cfg.args {
+        script.push(" ")
+        script.push(shell_quote(arg))
+    }
+    if !cfg.no_app_data_dir {
+        script.push(" --app-data-dir ")
+        script.push(shell_quote(app_data))
+    }
+    script.push(" < ")
+    script.push(shell_quote(in_path))
+    script.push(" > ")
+    script.push(shell_quote(out_path))
+    script.push(" 2>/dev/null")
+    let shell_cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut shell_cmd, "-c")
+    std.sys.arg(mut shell_cmd, script)
+    std.sys.in_dir(mut shell_cmd, work_dir)
+    if cfg.child_env.len() > 0 {
+        shell_cmd.env = .Some(cfg.child_env.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(shell_cmd, opts)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    let io = match spawned {
+        .Err(e) => {
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.new(.Transport, "acp: start process: $e"))
+        }
+        .Ok(v) => v,
+    }
+    let pid = match std.sys.IoChild.detach(move io) {
+        .Ok(child_pid) => child_pid,
+        .Err(err) => {
+            let std.sys.IoDetachError { child, error: _ } = err
+            std.sys.IoChild.abort(move child)
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.new(.Transport, "acp: detach child failed"))
+        }
+    }
+    let in_open: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open(in_path, .WriteOnly)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    let in_fd_owned = match in_open {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            kill_process_group(pid)
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.new(.Transport, "acp: open stdin fifo: $e"))
+        }
+    }
+    let out_block: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open(out_path, .Read)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    let out_block_fd = match out_block {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            let _ = close_fd_quiet(in_fd_owned)
+            kill_process_group(pid)
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.new(.Transport, "acp: open stdout fifo: $e"))
+        }
+    }
+    let out_open: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open(out_path, .ReadNonBlock)?)
+    } catch {
+        std.sys.IoError { kind, path } => Result.Err(std.sys.IoError { kind, path }),
+    }
+    let out_fd_owned = match out_open {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            let _ = close_fd_quiet(in_fd_owned)
+            let _ = close_fd_quiet(out_block_fd)
+            kill_process_group(pid)
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.new(.Transport, "acp: open stdout fifo nonblocking: $e"))
+        }
+    }
+    let _ = close_fd_quiet(out_block_fd)
+    let in_raw = std.os.into_raw(move in_fd_owned)
+    let out_raw = std.os.into_raw(move out_fd_owned)
+    let stored: Result<(), types.ProviderError> = Shared.with_mutex(p.state) { mut s =>
+        if s.closed {
+            let _ = close_raw_fd(in_raw)
+            let _ = close_raw_fd(out_raw)
+            kill_process_group(pid)
+            let _ = remove_quiet(in_path)
+            let _ = remove_quiet(out_path)
+            return Result.Err(types.ProviderError.other("acp: provider closed"))
+        }
+        s.child_pid = pid
+        s.in_fd = in_raw
+        s.out_fd = out_raw
+        s.in_path = in_path.clone()
+        s.out_path = out_path.clone()
+        s.child_gen += 1
+        s.initialized = false
+        s.caps = base
+        s.next_id = 0
+        s.read_buf.clear()
+        s.last_activity_ns = std.perf.now_ns()
+        Result.Ok(())
+    }
+    stored
+}
+
+priv fn ensure_started(mut p: AcpProvider) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let check: (bool, bool, bool) = Shared.with_mutex(p.state) { mut s =>
+        (s.closed, s.initialized, has_child(s))
+    }
+    if check.0 {
+        return Result.Err(types.ProviderError.other("acp: provider closed"))
+    }
+    if check.1 && check.2 {
+        return Result.Ok(())
+    }
+    if !check.2 {
+        match spawn_child(mut p) {
+            .Ok(()) => {}
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    let timeout = rpc_timeout_ns(p)
+    let reply = match call_rpc(mut p, "initialize", initialize_params(), timeout) {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    if !reply.ok {
+        return Result.Err(provider_error_for(p, reply.error_code, reply.error_message))
+    }
+    let base: types.Capabilities = Shared.with_mutex(p.state) { mut s => base_caps(s.cfg) }
+    let caps = parse_initialize_caps(reply.result_raw, base)
+    Shared.with_mutex(p.state) { mut s =>
+        if s.closed {
+            return Result.Err(types.ProviderError.other("acp: provider closed"))
+        }
+        s.initialized = true
+        s.caps = caps
+        Result.Ok(())
+    }
+}
+
+priv fn clone_model_entries(items: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    for item in items {
+        out.push(ModelEntry { model_id: item.model_id.clone(), name: item.name.clone() })
+    }
+    out
+}
+
+priv fn clone_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn clone_windows(items: Vec<types.QuotaWindow>) -> Vec<types.QuotaWindow> {
+    let out: Vec<types.QuotaWindow> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn clone_models(items: Vec<types.ModelInfo>) -> Vec<types.ModelInfo> {
+    let out: Vec<types.ModelInfo> = []
+    for item in items {
+        out.push(item.clone())
+    }
+    out
+}
+
+/// Apply a session/new or session/load result: record tier/quota metadata and
+/// learn config-option model/effort ids. Returns (current_model, models).
+priv fn apply_session_result(mut p: AcpProvider, parsed: SessionResult) -> (str, Vec<ModelEntry>) {
+    let now = std.perf.now_ns()
+    match parsed.tier {
+        .Some(t) => {
+            Shared.with_mutex(p.state) { mut s =>
+                s.tier = .Some(t.clone())
+            }
+        }
+        .None => {}
+    }
+    if parsed.quota_windows.len() > 0 {
+        let windows = clone_windows(parsed.quota_windows)
+        Shared.with_mutex(p.state) { mut s =>
+            s.quota_windows = windows
+            s.quota_windows_at_ns = now
+        }
+    }
+    if parsed.available_models.len() > 0 {
+        let avail = clone_model_entries(parsed.available_models)
+        return (parsed.current_model.trim(), avail)
+    }
+    let model_idx_opt = model_option_index(parsed.config_options)
+    let idx = match model_idx_opt {
+        .Some(i) => i,
+        .None => return (parsed.current_model.trim(), []),
+    }
+    let model_opt = parsed.config_options[idx].clone()
+    let effort_idx_opt = effort_option_index(parsed.config_options)
+    let current = model_opt.current_value.trim()
+    let available: Vec<ModelEntry> = []
+    for v in model_opt.values {
+        let val = v.value.trim()
+        if val.is_empty() {
+            continue
+        }
+        let label = if v.name.trim().is_empty() { val.clone() } else { v.name.trim() }
+        available.push(ModelEntry { model_id: val.clone(), name: label })
+    }
+    let model_config_id = model_opt.id.clone()
+    let effort_config_id = ""
+    let efforts: Vec<str> = []
+    let current_model = current.clone()
+    match effort_idx_opt {
+        .Some(ei) => {
+            let eff = parsed.config_options[ei].clone()
+            effort_config_id = eff.id.clone()
+            for v in eff.values {
+                let val = v.value.trim()
+                if !val.is_empty() && val != "default" {
+                    efforts.push(val.clone())
+                }
+            }
+            let level = eff.current_value.trim()
+            if !level.is_empty() && level != "default" && !current_model.is_empty() {
+                current_model = "$current_model#effort=$level"
+            }
+        }
+        .None => {}
+    }
+    let effort_copy = clone_strs(efforts)
+    Shared.with_mutex(p.state) { mut s =>
+        s.model_config_id = model_config_id
+        s.effort_config_id = effort_config_id
+        s.efforts = effort_copy
+    }
+    (current_model, available)
+}
+
+priv fn create_session(
+    mut p: AcpProvider,
+    cwd: str,
+    mcp_url: str,
+) -> Result<(str, str, Vec<ModelEntry>), types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let timeout = rpc_timeout_ns(p)
+    let reply_res = call_rpc(mut p, "session/new", build_session_params(cwd, mcp_url), timeout)
+    let reply = match reply_res {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    if !reply.ok {
+        return Result.Err(provider_error_for(p, reply.error_code, reply.error_message))
+    }
+    let parsed = parse_session_result(reply.result_raw)
+    let sid = parsed.session_id.trim()
+    if sid.is_empty() {
+        return Result.Err(types.ProviderError.new(.Protocol, "acp: session/new returned no sessionId"))
+    }
+    let applied = apply_session_result(mut p, parsed)
+    Result.Ok((sid, applied.0, applied.1))
+}
+
+priv fn models_flow(mut p: AcpProvider, cwd: str) -> Result<Vec<types.ModelInfo>, types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match ensure_started(mut p) {
+        .Ok(()) => {}
+        .Err(e) => return Result.Err(e),
+    }
+    let created = match create_session(mut p, cwd, "") {
+        .Ok(c) => c,
+        .Err(e) => return Result.Err(e),
+    }
+    let probe_id = created.0
+    let caps: types.Capabilities = Shared.with_mutex(p.state) { mut s => s.caps }
+    if caps.supports_session_close {
+        let timeout = rpc_timeout_ns(p)
+        let _ = call_rpc(mut p, "session/close", build_close_params(probe_id), timeout)
+    }
+    let kind: types.ProviderKind = Shared.with_mutex(p.state) { mut s => s.cfg.kind }
+    let efforts: Vec<str> = Shared.with_mutex(p.state) { mut s => clone_strs(s.efforts) }
+    let models: Vec<types.ModelInfo> = []
+    for entry in created.2 {
+        let id = entry.model_id.trim()
+        if id.is_empty() {
+            continue
+        }
+        let label = if entry.name.trim().is_empty() { id.clone() } else { entry.name.trim() }
+        let model = types.ModelInfo {
+            reasoning_efforts: if efforts.len() > 0 { clone_strs(efforts) } else { [] },
+            default_effort: "",
+            provider: kind,
+            id: id.clone(),
+            label: label,
+        }
+        models.push(model)
+    }
+    if models.len() > 0 {
+        let cache = clone_models(models)
+        Shared.with_mutex(p.state) { mut s =>
+            s.model_cache = cache
+            s.has_model_cache = true
+        }
+    }
+    Result.Ok(models)
+}
+
+pub fn AcpProvider.models(mut p: AcpProvider, cwd: str) -> Vec<types.ModelInfo> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { types.ProviderError } {
+    maybe_reap_idle(mut p)
+    let cached: Option<Vec<types.ModelInfo>> = Shared.with_mutex(p.state) { mut s =>
+        if s.has_model_cache && s.model_cache.len() > 0 {
+            .Some(clone_models(s.model_cache))
+        } else {
+            .None
+        }
+    }
+    match cached {
+        .Some(c) => return c,
+        .None => {}
+    }
+    begin_turn(mut p)?
+    let outcome = models_flow(mut p, cwd)
+    end_turn(mut p)
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn split_effort(s: str) -> (str, str) {
+    match find_index(s, "#effort=") {
+        .Some(i) => (own_slice(s, 0, i), own_slice(s, i + 8, s.len())),
+        .None => (s.clone(), ""),
+    }
+}
+
+pub struct ConfigModelChange {
+    pub session_id: str = ""
+    pub model_config_id: str = ""
+    pub effort_config_id: str = ""
+    pub current: str = ""
+    pub want: str = ""
+}
+
+priv fn apply_config_model(
+    mut p: AcpProvider,
+    change: ConfigModelChange,
+) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let session_id = change.session_id
+    let model_config_id = change.model_config_id
+    let effort_config_id = change.effort_config_id
+    let (base, effort) = split_effort(change.want)
+    let (prev_base, prev_effort) = split_effort(change.current)
+    let name: str = Shared.with_mutex(p.state) { mut s => s.cfg.name.clone() }
+    let timeout = rpc_timeout_ns(p)
+    if base != prev_base {
+        let params = build_config_option_params(session_id, model_config_id, base)
+        let reply = match call_rpc(mut p, "session/set_config_option", params, timeout) {
+            .Ok(r) => r,
+            .Err(e) => return Result.Err(e),
+        }
+        if !reply.ok {
+            let mapped = provider_error_for(p, reply.error_code, reply.error_message)
+            return Result.Err(types.ProviderError {
+                kind: mapped.kind,
+                message: "$name: set model: ${mapped.message}",
+            })
+        }
+    }
+    if effort_config_id.is_empty() || effort == prev_effort {
+        return Result.Ok(())
+    }
+    let value = if effort.trim().is_empty() { "default" } else { effort.trim() }
+    let params = build_config_option_params(session_id, effort_config_id, value)
+    let reply = match call_rpc(mut p, "session/set_config_option", params, timeout) {
+        .Ok(r) => r,
+        .Err(e) => return Result.Err(e),
+    }
+    if !reply.ok {
+        let mapped = provider_error_for(p, reply.error_code, reply.error_message)
+        return Result.Err(types.ProviderError {
+            kind: mapped.kind,
+            message: "$name: set effort: ${mapped.message}",
+        })
+    }
+    Result.Ok(())
+}
+
+priv fn emit_final_usage(mut turn: TurnState, parsed_usage: PromptUsage, emit: (types.StreamEvent) -> ()) {
+    let has = parsed_usage.present || turn.turn_cost > 0.0
+    if !has {
+        return
+    }
+    let mut_total = parsed_usage.total_tokens
+    if mut_total == 0 {
+        mut_total = parsed_usage.input_tokens + parsed_usage.output_tokens + parsed_usage.thought_tokens
+    }
+    let usage = types.UsageInfo {
+        provider: .Some(turn.provider_kind),
+        model: turn.model.clone(),
+        input_tokens: parsed_usage.input_tokens,
+        output_tokens: parsed_usage.output_tokens,
+        cached_read_tokens: parsed_usage.cached_read_tokens,
+        cached_write_tokens: parsed_usage.cached_write_tokens,
+        thought_tokens: parsed_usage.thought_tokens,
+        total_tokens: mut_total,
+        context_used: turn.context_used,
+        context_size: turn.context_size,
+        cost_usd: turn.turn_cost,
+        final: true,
+    }
+    let ev = types.StreamEvent {
+        r#type: .UsageUpdate,
+        thread_id: turn.thread_id.clone(),
+        ..types.StreamEvent {}
+    }
+    ev.usage = .Some(usage)
+    emit(ev)
+}
+
+priv fn prompt_loop(
+    mut p: AcpProvider,
+    thread_id: str,
+    session_id: str,
+    mut turn: TurnState,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+    params: types.SendParams,
+    prompt_params: str,
+) -> Result<types.SendResult, types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    // Clear any stale cancel flag for this session before starting.
+    Shared.with_mutex(p.state) { mut s =>
+        vec_remove_str(mut s.cancelled_sessions, session_id)
+    }
+    let id = next_request_id(mut p)
+    let line = build_request_line(id, "session/prompt", prompt_params)
+    match write_line(mut p, line) {
+        .Ok(()) => {}
+        .Err(e) => return Result.Err(e),
+    }
+    let cfg: AcpConfig = Shared.with_mutex(p.state) { mut s => s.cfg.clone() }
+    let read_timeout = cfg.read_timeout_ns
+    let turn_idle = cfg.turn_idle_timeout_ns
+    let turn_silent = cfg.turn_silent_cap_ns
+    let mut_last_update = std.perf.now_ns()
+    let running = true
+    while running {
+        let now = std.perf.now_ns()
+        let elapsed_idle = if now >= mut_last_update { now - mut_last_update } else { 0 }
+        if turn_idle > 0 && elapsed_idle >= turn_idle {
+            if busy() {
+                mut_last_update = now
+            } else if TurnState.has_active_tools(turn) && elapsed_idle < turn_silent {
+                // A running tool call is in flight; keep waiting until the
+                // silent cap expires.
+            } else {
+                let cancel_line = build_notification_line("session/cancel", build_cancel_params(session_id))
+                let _ = write_line(mut p, cancel_line)
+                return Result.Err(types.ProviderError.new(.Timeout, "acp: turn idle for ${turn_idle}ns with no updates"))
+            }
+        }
+        let batch = read_batch(mut p, read_timeout)
+        let lines = batch.lines
+        let eof = batch.eof
+        let too_long = batch.too_long
+        for raw_line in lines {
+            match parse_incoming(raw_line) {
+                .None => {}
+                .Some(msg) => {
+                    if msg.has_method && msg.has_id {
+                        answer_server_request(mut p, msg)
+                    } else if msg.has_method {
+                        let method = msg.method.clone()
+                        let params_raw = msg.params_raw.clone()
+                        handle_common_notification(mut p, msg)
+                        if method == "session/update" {
+                            let text = params_raw.trim()
+                            if !text.is_empty() {
+                                let root = std.json.Cursor.new(text)
+                                let sid = c_str_or(root, "sessionId", "")
+                                if sid == session_id {
+                                    match c_opt_field(root, "update") {
+                                        .Some(update) => {
+                                            let kind = c_str_or(update, "sessionUpdate", "")
+                                            TurnState.apply_update(mut turn, update, kind, emit)
+                                            mut_last_update = std.perf.now_ns()
+                                            let update_now = mut_last_update
+                                            Shared.with_mutex(p.state) { mut s =>
+                                                s.last_activity_ns = update_now
+                                            }
+                                        }
+                                        .None => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else if msg.has_id {
+                        if id_matches(msg.id_raw, id) {
+                            if msg.has_error {
+                                let perr = provider_error_for(p, msg.error_code, msg.error_message)
+                                return Result.Err(perr)
+                            }
+                            let parsed = parse_prompt_result(msg.result_raw)
+                            emit_final_usage(mut turn, parsed.usage, emit)
+                            let cancelled_flag: bool = Shared.with_mutex(p.state) { mut s =>
+                                let was = vec_contains_str(s.cancelled_sessions, session_id)
+                                vec_remove_str(mut s.cancelled_sessions, session_id)
+                                was
+                            }
+                            if parsed.stop_reason == "cancelled" || cancelled_flag {
+                                return Result.Err(types.ProviderError.new(.Cancelled, "acp: turn cancelled"))
+                            }
+                            return Result.Ok(types.SendResult {
+                                session_id: session_id.clone(),
+                                final_text: TurnState.final_text(turn),
+                                tool_summaries: TurnState.tool_summaries(turn),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        if eof {
+            if too_long {
+                return Result.Err(types.ProviderError.new(.Protocol, "acp: stdout line exceeds limit"))
+            }
+            return Result.Err(types.ProviderError.new(.Transport, "acp: process exited during turn"))
+        }
+    }
+    Result.Err(types.ProviderError.new(.Transport, "acp: turn loop ended"))
+}
+
+priv fn send_flow(
+    mut p: AcpProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> Result<types.SendResult, types.ProviderError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match ensure_started(mut p) {
+        .Ok(()) => {}
+        .Err(e) => return Result.Err(e),
+    }
+    let caps: types.Capabilities = Shared.with_mutex(p.state) { mut s => s.caps }
+    if params.attachments.len() > 0 && !caps.supports_images {
+        return Result.Err(types.ProviderError.unsupported("acp: provider does not support image attachments"))
+    }
+    let mcp_url = if caps.supports_mcp { params.mcp_url.clone() } else { "" }
+    let mut_session_id = params.session_id.clone()
+    let mut_current_model = ""
+    let mut_known = false
+    match find_session_index_ro(p, mut_session_id) {
+        .Some(rec) => {
+            mut_known = true
+            mut_current_model = rec.model
+        }
+        .None => {}
+    }
+    let prompt_text = params.prompt.clone()
+    let need_create = false
+    let loaded = false
+    if mut_session_id.is_empty() {
+        need_create = true
+    } else if !mut_known {
+        if caps.supports_session_load {
+            let timeout = rpc_timeout_ns(p)
+            let load_params = build_load_params(mut_session_id, params.cwd, mcp_url)
+            match call_rpc(mut p, "session/load", load_params, timeout) {
+                .Ok(reply) => {
+                    if reply.ok {
+                        let parsed = parse_session_result(reply.result_raw)
+                        let loaded_id = if parsed.session_id.trim().is_empty() {
+                            mut_session_id.clone()
+                        } else {
+                            parsed.session_id.trim()
+                        }
+                        let applied = apply_session_result(mut p, parsed)
+                        mut_current_model = applied.0
+                        let sid_for_store = loaded_id.clone()
+                        let model_for_store = mut_current_model.clone()
+                        let now = std.perf.now_ns()
+                        Shared.with_mutex(p.state) { mut s =>
+                            upsert_session(mut s, sid_for_store, model_for_store)
+                            let touched = touch_session(mut s, loaded_id, now)
+                            let _ = touched
+                        }
+                        mut_session_id = loaded_id
+                        loaded = true
+                    } else {
+                        let perr = provider_error_for(p, reply.error_code, reply.error_message)
+                        if perr.kind is .Auth {
+                            return Result.Err(perr)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    return Result.Err(e)
+                }
+            }
+        }
+        if !loaded {
+            match recover_context() {
+                .Some(prefix) => {
+                    if !prefix.is_empty() {
+                        if !prompt_text.is_empty() {
+                            prompt_text = "$prefix\n\n$prompt_text"
+                        } else {
+                            prompt_text = prefix
+                        }
+                    }
+                }
+                .None => {}
+            }
+            need_create = true
+        }
+    }
+    if need_create {
+        let created = match create_session(mut p, params.cwd, mcp_url) {
+            .Ok(c) => c,
+            .Err(e) => return Result.Err(e),
+        }
+        let new_sid = created.0
+        mut_session_id = new_sid.clone()
+        mut_current_model = created.1
+        let model_for_store = mut_current_model.clone()
+        let now = std.perf.now_ns()
+        Shared.with_mutex(p.state) { mut s =>
+            upsert_session(mut s, new_sid, model_for_store)
+            let touched = touch_session(mut s, mut_session_id, now)
+            let _ = touched
+        }
+    }
+    let cfg: AcpConfig = Shared.with_mutex(p.state) { mut s => s.cfg.clone() }
+    if (need_create || loaded) && !cfg.session_mode.trim().is_empty() {
+        let params_mode = build_config_option_params(mut_session_id, "mode", cfg.session_mode.trim())
+        let timeout = rpc_timeout_ns(p)
+        let _ = call_rpc(mut p, "session/set_config_option", params_mode, timeout)
+    }
+    if !params.model.trim().is_empty() && params.model != mut_current_model {
+        let model_config_id: str = Shared.with_mutex(p.state) { mut s => s.model_config_id.clone() }
+        let effort_config_id: str = Shared.with_mutex(p.state) { mut s => s.effort_config_id.clone() }
+        if model_config_id.is_empty() {
+            let timeout = rpc_timeout_ns(p)
+            let model_params = build_set_model_params(mut_session_id, params.model)
+            match call_rpc(mut p, "session/set_model", model_params, timeout) {
+                .Ok(reply) => {
+                    if !reply.ok {
+                        let mapped = provider_error_for(p, reply.error_code, reply.error_message)
+                        return Result.Err(types.ProviderError {
+                            kind: mapped.kind,
+                            message: "acp: set model: ${mapped.message}",
+                        })
+                    }
+                }
+                .Err(e) => return Result.Err(e),
+            }
+        } else {
+            let change = ConfigModelChange {
+                session_id: mut_session_id.clone(),
+                model_config_id: model_config_id,
+                effort_config_id: effort_config_id,
+                current: mut_current_model.clone(),
+                want: params.model.clone(),
+            }
+            match apply_config_model(mut p, change) {
+                .Ok(()) => {}
+                .Err(e) => return Result.Err(e),
+            }
+        }
+        let sid_for_store = mut_session_id.clone()
+        let model_for_store = params.model.clone()
+        Shared.with_mutex(p.state) { mut s =>
+            upsert_session(mut s, sid_for_store, model_for_store)
+        }
+        mut_current_model = params.model.clone()
+    }
+    let prompt_params = match build_prompt_params(mut_session_id, prompt_text, params.attachments) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let kind: types.ProviderKind = Shared.with_mutex(p.state) { mut s => s.cfg.kind }
+    let mut_turn = TurnState.new(kind, params.thread_id, params.model)
+    let cost_seen: f64 = Shared.with_mutex(p.state) { mut s =>
+        match find_session_index(s, mut_session_id) {
+            .Some(i) => s.sessions[i].cost_seen,
+            .None => 0.0,
+        }
+    }
+    mut_turn.cost_seen = cost_seen
+    let outcome = prompt_loop(
+        mut p,
+        params.thread_id.clone(),
+        mut_session_id.clone(),
+        mut mut_turn,
+        busy,
+        emit,
+        params.clone(),
+        prompt_params,
+    )
+    let final_status = match outcome {
+        .Ok(_) => "done",
+        .Err(e) => {
+            if e.kind is .Cancelled {
+                "cancelled"
+            } else {
+                "error"
+            }
+        }
+    }
+    TurnState.finalize_subagents(mut mut_turn, final_status, emit)
+    // Persist cumulative session cost and last-used time.
+    let saved_cost = mut_turn.cost_seen
+    let sid_for_store = mut_session_id.clone()
+    let now = std.perf.now_ns()
+    Shared.with_mutex(p.state) { mut s =>
+        match find_session_index(s, sid_for_store) {
+            .Some(i) => {
+                s.sessions[i].cost_seen = saved_cost
+            }
+            .None => {}
+        }
+        let touched = touch_session(mut s, mut_session_id, now)
+        let _ = touched
+    }
+    outcome
+}
+
+pub fn AcpProvider.send(
+    mut p: AcpProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { types.ProviderError } {
+    maybe_reap_idle(mut p)
+    begin_turn(mut p)?
+    let outcome = send_flow(mut p, params, recover_context, busy, emit)
+    end_turn(mut p)
+    match outcome {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn find_session_index_ro(p: AcpProvider, session_id: str) -> Option<SessionRecord> {
+    let out: Option<SessionRecord> = Shared.with_mutex(p.state) { mut s =>
+        match find_session_index(s, session_id) {
+            .Some(i) => .Some(SessionRecord {
+                session_id: s.sessions[i].session_id.clone(),
+                model: s.sessions[i].model.clone(),
+                cost_seen: s.sessions[i].cost_seen,
+            }),
+            .None => .None,
+        }
+    }
+    out
+}
+
+priv fn cancel_inner(mut p: AcpProvider, session_id: str) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs } {
+    if session_id.is_empty() {
+        return Result.Ok(())
+    }
+    let has_child: bool = Shared.with_mutex(p.state) { mut s =>
+        if !vec_contains_str(s.cancelled_sessions, session_id) {
+            s.cancelled_sessions.push(session_id.clone())
+        }
+        has_child(s)
+    }
+    if !has_child {
+        return Result.Ok(())
+    }
+    let line = build_notification_line("session/cancel", build_cancel_params(session_id))
+    write_line(mut p, line)
+}
+
+priv fn quota_probe_windows(cfg: AcpConfig) -> (bool, Vec<types.QuotaWindow>) needs { std.sys.Process } {
+    let cmd = std.sys.command(cfg.binary.trim())
+    let cmd2 = cmd
+    std.sys.arg(mut cmd2, "usage")
+    std.sys.arg(mut cmd2, "--json")
+    if !cfg.work_dir.trim().is_empty() {
+        std.sys.in_dir(mut cmd2, cfg.work_dir.trim())
+    }
+    if cfg.usage_env.len() > 0 {
+        cmd2.env = .Some(cfg.usage_env.clone())
+    }
+    std.sys.timeout(mut cmd2, cfg.usage_probe_timeout_ns)
+    let out_opt: Option<std.sys.BytesOutput> = try {
+        .Some(std.sys.run_bytes(cmd2, 1_048_576)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match out_opt {
+        .None => (false, []),
+        .Some(out) => {
+            if out.timed_out {
+                return (true, [])
+            }
+            let text = std.text.from_utf8_lossy(out.stdout)
+            match parse_antigravity_usage(text, 0) {
+                .Ok(w) => (false, w),
+                .Err(_) => (false, []),
+            }
+        }
+    }
+}
+
+priv fn build_quota_snapshot(p: AcpProvider) -> Option<types.QuotaSnapshot> {
+    Shared.with_mutex(p.state) { mut s =>
+        let kind = s.cfg.kind
+        let tier: Option<types.TierInfo> = match s.tier {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        let windows = clone_windows(s.quota_windows)
+        let windows_at = s.quota_windows_at_ns
+        let live: Option<types.QuotaSnapshot> = match s.usage_quota {
+            .Some(q) => .Some(q.clone()),
+            .None => .None,
+        }
+        let plan = ""
+        let usage_url = ""
+        let final_windows = windows
+        let budgets: Vec<types.QuotaBudget> = []
+        let fetched_at: i64 = 0
+        match tier {
+            .Some(t) => {
+                plan = t.name.clone()
+                usage_url = t.upgrade_uri.clone()
+            }
+            .None => {}
+        }
+        match live {
+            .Some(q) => {
+                if plan.is_empty() && !q.plan.is_empty() {
+                    plan = q.plan.clone()
+                }
+                if usage_url.is_empty() && !q.usage_url.is_empty() {
+                    usage_url = q.usage_url.clone()
+                }
+                if q.windows.len() > 0 {
+                    let live_newer = final_windows.len() == 0 || windows_at == 0
+                        || q.fetched_at <= 0
+                        || ((windows_at / 1_000_000) <= q.fetched_at.to_u64())
+                    if live_newer {
+                        final_windows = clone_windows(q.windows)
+                    }
+                }
+                for b in q.budgets {
+                    budgets.push(b.clone())
+                }
+                if q.fetched_at > 0 {
+                    fetched_at = q.fetched_at
+                }
+            }
+            .None => {}
+        }
+        if final_windows.len() == 0 && tier is .None {
+            return .None
+        }
+        let source = if final_windows.len() > 0 { "live" } else { "tier" }
+        if fetched_at == 0 && windows_at > 0 {
+            fetched_at = (windows_at / 1_000_000).to_i64()
+        }
+        .Some(types.QuotaSnapshot {
+            provider: kind,
+            plan: plan,
+            source: source,
+            usage_url: usage_url,
+            windows: final_windows,
+            budgets: budgets,
+            fetched_at: fetched_at,
+        })
+    }
+}
+
+priv fn quota_inner(mut p: AcpProvider) -> Option<types.QuotaSnapshot> needs { std.sys.Process, std.sys.Fs } {
+    maybe_reap_idle(mut p)
+    let now = std.perf.now_ns()
+    let cfg: AcpConfig = Shared.with_mutex(p.state) { mut s => s.cfg.clone() }
+    let should_probe: bool = Shared.with_mutex(p.state) { mut s =>
+        if s.closed || cfg.no_usage_probe || cfg.binary.trim().is_empty() {
+            return false
+        }
+        let wire_fresh = s.quota_windows.len() > 0 && s.quota_windows_at_ns > 0
+            && now >= s.quota_windows_at_ns && now - s.quota_windows_at_ns < 30_000_000_000
+        if wire_fresh {
+            return false
+        }
+        if s.usage_probed && now >= s.usage_checked_at_ns && now - s.usage_checked_at_ns < 30_000_000_000 {
+            return false
+        }
+        true
+    }
+    if should_probe {
+        let probed = quota_probe_windows(cfg.clone())
+        let timed_out = probed.0
+        let windows = probed.1
+        if !timed_out {
+            Shared.with_mutex(p.state) { mut s =>
+                s.usage_checked_at_ns = now
+                s.usage_probed = true
+                if windows.len() > 0 {
+                    let provider_kind = s.cfg.kind
+                    s.usage_quota = .Some(types.QuotaSnapshot {
+                        provider: provider_kind,
+                        plan: "",
+                        source: "live",
+                        usage_url: "",
+                        windows: windows,
+                        budgets: [],
+                        fetched_at: (now / 1_000_000).to_i64(),
+                    })
+                }
+            }
+        }
+    }
+    build_quota_snapshot(p)
+}
+
+priv fn close_inner(move p: AcpProvider) -> Result<(), types.ProviderError> needs { std.sys.Process, std.sys.Fs } {
+    let AcpProvider { state } = move p
+    Shared.with_mutex(state) { mut s =>
+        s.closed = true
+        let _ = abort_child_locked(mut s, false)
+    }
+    Shared.release_mutex_with(move state) { move s =>
+        let _ = s
+    }
+    Result.Ok(())
+}
+
+pub fn AcpProvider.kind(p: AcpProvider) -> types.ProviderKind {
+    Shared.with_mutex(p.state) { mut s => s.cfg.kind }
+}
+
+pub fn AcpProvider.capabilities(p: AcpProvider) -> types.Capabilities {
+    Shared.with_mutex(p.state) { mut s => s.caps }
+}
+
+pub fn AcpProvider.passive_quota(p: AcpProvider) -> Option<types.QuotaSnapshot> {
+    build_quota_snapshot(p)
+}
+
+pub fn AcpProvider.quota(mut p: AcpProvider) -> Option<types.QuotaSnapshot> needs { std.sys.Process, std.sys.Fs } fails { types.ProviderError } {
+    let closed: bool = Shared.with_mutex(p.state) { mut s => s.closed }
+    if closed {
+        fail types.ProviderError.other("acp: provider closed")
+    }
+    quota_inner(mut p)
+}
+
+pub fn AcpProvider.cancel(mut p: AcpProvider, session_id: str) needs { std.sys.Process, std.sys.Fs } fails { types.ProviderError } {
+    let _ = cancel_inner(mut p, session_id)?
+}
+
+pub fn AcpProvider.close(move p: AcpProvider) needs { std.sys.Process, std.sys.Fs } fails { types.ProviderError } {
+    let _ = close_inner(move p)?
+}
+
+pub fn AcpProvider.watch_session(
+    mut p: AcpProvider,
+    session_id: str,
+    thread_id: str,
+    model: str,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult fails { types.ProviderError } {
+    fail types.ProviderError.unsupported("acp: watch_session is not supported for ACP sessions")
+}
+
+pub fn AcpProvider.answer_question(
+    mut p: AcpProvider,
+    session_id: str,
+    question_id: str,
+    reply: types.QuestionReply,
+) fails { types.ProviderError } {
+    let closed: bool = Shared.with_mutex(p.state) { mut s => s.closed }
+    if closed {
+        fail types.ProviderError.other("acp: provider closed")
+    }
+    ()
+}
+
+impl types.Provider for AcpProvider {
+    fn kind(p: Self) -> types.ProviderKind {
+        Shared.with_mutex(p.state) { mut s => s.cfg.kind }
+    }
+
+    fn capabilities(p: Self) -> types.Capabilities {
+        Shared.with_mutex(p.state) { mut s => s.caps }
+    }
+
+    fn models(mut p: Self, cwd: str) -> Vec<types.ModelInfo> fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("acp: call AcpProvider.models (host capabilities required)")
+    }
+
+    fn send(
+        mut p: Self,
+        params: types.SendParams,
+        recover_context: () -> Option<str>,
+        busy: () -> bool,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("acp: call AcpProvider.send (host capabilities required)")
+    }
+
+    fn cancel(mut p: Self, session_id: str) fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("acp: call AcpProvider.cancel (host capabilities required)")
+    }
+
+    fn watch_session(
+        mut p: Self,
+        session_id: str,
+        thread_id: str,
+        model: str,
+        emit: (types.StreamEvent) -> (),
+    ) -> types.SendResult fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("acp: watch_session is not supported for ACP sessions")
+    }
+
+    fn answer_question(
+        mut p: Self,
+        session_id: str,
+        question_id: str,
+        reply: types.QuestionReply,
+    ) fails { types.ProviderError } {
+        ()
+    }
+
+    fn quota(mut p: Self) -> Option<types.QuotaSnapshot> fails { types.ProviderError } {
+        fail types.ProviderError.unsupported("acp: call AcpProvider.quota (host capabilities required)")
+    }
+
+    fn passive_quota(p: Self) -> Option<types.QuotaSnapshot> {
+        build_quota_snapshot(p)
+    }
+
+    fn close(move p: Self) fails { types.ProviderError } {
+        let AcpProvider { state } = move p
+        Shared.release_mutex_with(move state) { move s =>
+            let _ = s
+        }
+        ()
+    }
+}

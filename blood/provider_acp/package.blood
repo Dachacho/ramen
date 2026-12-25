@@ -1,0 +1,8 @@
+Package {
+    name: "provider_acp"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    deps: [
+        Dep { name: "types", source: .Path { path: "../types" } }
+    ]
+}

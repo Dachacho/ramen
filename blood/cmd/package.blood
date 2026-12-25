@@ -1,0 +1,23 @@
+Package {
+    name: "cmd"
+    version: "0.1.0"
+    entry: "cmd.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "types", source: .Path { path: "../types" } }
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "provider_acp", source: .Path { path: "../provider_acp" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "provider_codex", source: .Path { path: "../provider_codex" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "provider_opencode", source: .Path { path: "../provider_opencode" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "workspace_ops", source: .Path { path: "../workspace_ops" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "mobile", source: .Path { path: "../mobile" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "engine", source: .Path { path: "../engine" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "httpapi", source: .Path { path: "../httpapi" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "app", source: .Path { path: "../app" }, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_unified", "blood_diff_patch", "blood_diff_lines", "blood_edit_find", "blood_edit_replace", "blood_differ_new", "blood_differ_lines", "blood_differ_unified", "blood_differ_free"] }
+    ]
+}

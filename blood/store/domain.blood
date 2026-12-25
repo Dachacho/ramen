@@ -1,0 +1,184 @@
+namespace store
+
+/// Default model pinned for each provider when a caller leaves the model empty.
+pub const DEFAULT_OPENCODE_MODEL: str = "opencode-go/deepseek-v4.1-flash"
+pub const DEFAULT_CODEX_MODEL: str = "default"
+pub const DEFAULT_ACP_MODEL: str = "gemini-4-neon-high"
+pub const DEFAULT_CLAUDE_MODEL: str = "default"
+
+/// Thread run states persisted in `threads.status`.
+pub const STATUS_IDLE: str = "idle"
+pub const STATUS_RUNNING: str = "running"
+pub const STATUS_ERROR: str = "error"
+
+/// Preference keys shared by the HTTP API and the native UI.
+pub const PREF_PINNED_MODELS: str = "pinnedModels"
+pub const PREF_DEFAULT_DELEGATE_PROVIDER: str = "defaultDelegateProvider"
+pub const PREF_DEFAULT_DELEGATE_MODEL: str = "defaultDelegateModel"
+pub const PREF_GIT_PROVIDER: str = "gitProvider"
+pub const PREF_GIT_MODEL: str = "gitModel"
+pub const PREF_MOBILE_TOKEN: str = "mobileToken"
+pub const PREF_MOBILE_MODE: str = "mobileMode"
+
+/// `<context_handoff>` budgets from SPEC.md §2.
+pub const DEFAULT_HANDOFF_CHARS: i64 = 16000
+pub const HANDOFF_ANCHOR_MAX_CHARS: i64 = 2000
+
+/// Newest-first message page size used by `GET /api/threads/{id}`.
+pub const MESSAGE_PAGE_SIZE: i64 = 75
+
+/// A handle to the SQLite state database path. Operations run against the
+/// `sql.Db` / `sql.sqlite.Sqlite` services wired once at the process root with
+/// `provide { sql.sqlite.Open(path, .{}) }`; the handle carries the path for
+/// locking, preparation, and migration helpers.
+@derive(Eq, Show)
+pub struct Store {
+    priv path: str
+}
+
+pub fn Store.path(s: Store) -> str {
+    s.path.clone()
+}
+
+/// Parameters for inserting a thread. Empty optional fields fall back to
+/// sensible defaults exactly like `internal/store.CreateThreadParams`.
+@derive(Eq, Show)
+pub struct CreateThreadParams {
+    pub title: str = ""
+    pub cwd: str = ""
+    pub worktree_branch: str = ""
+    pub worktree_repo: str = ""
+    pub worktree_base: str = ""
+    pub parent_thread_id: str = ""
+    pub active_provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub active_model: str = ""
+    pub status: str = ""
+}
+
+/// Fields to patch on a thread. `None` leaves a column untouched; for nullable
+/// text a `Some("")` clears it to NULL.
+@derive(Eq, Show)
+pub struct UpdateThreadParams {
+    pub title: Option<str> = .None
+    pub active_provider: Option<types.ProviderKind> = .None
+    pub active_model: Option<str> = .None
+    pub worktree_branch: Option<str> = .None
+    pub worktree_base: Option<str> = .None
+    pub status: Option<str> = .None
+    pub resolved: Option<bool> = .None
+}
+
+/// A persisted attachment row, including the server-internal relative path
+/// (which the HTTP layer uses to serve bytes and never exposes on the wire).
+@derive(Eq, Show)
+pub struct StoredAttachment {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub message_id: str = ""
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub size_bytes: i64 = 0
+    pub rel_path: str = ""
+    pub created_at: i64 = 0
+}
+
+pub fn StoredAttachment.to_attachment(move a: StoredAttachment) -> types.Attachment {
+    types.Attachment {
+        id: a.id,
+        thread_id: a.thread_id,
+        message_id: a.message_id,
+        name: a.name,
+        mime_type: a.mime_type,
+        size_bytes: a.size_bytes,
+        url: "",
+        created_at: a.created_at,
+    }
+}
+
+pub fn StoredAttachment.to_meta(move a: StoredAttachment) -> types.AttachmentMeta {
+    types.AttachmentMeta {
+        id: a.id,
+        name: a.name,
+        mime_type: a.mime_type,
+        url: "",
+    }
+}
+
+/// Parameters for appending a message. `queue_id` consumes a pending prompt
+/// atomically in the same transaction that inserts the user message.
+@derive(Eq, Show)
+pub struct AppendMessageParams {
+    pub queue_id: str = ""
+    pub thread_id: str = ""
+    pub role: types.MessageRole = types.MessageRole.User
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: str = ""
+    pub content: str = ""
+    pub attachments: Vec<StoredAttachment> = []
+}
+
+/// Private path metadata stored in `queued_prompts.attachments` as JSON with
+/// Go's exact `ID`/`Name`/`MimeType`/`RelPath` field names.
+@derive(Eq, Show)
+pub struct QueueAttachment {
+    pub id: str = ""
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub rel_path: str = ""
+}
+
+/// One pending prompt behind an active turn.
+@derive(Eq, Show)
+pub struct QueuedPrompt {
+    pub id: str = ""
+    pub content: str = ""
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: str = ""
+    pub created_at: i64 = 0
+    pub attachments: Vec<QueueAttachment> = []
+    pub model_mentions: Vec<types.ModelMention> = []
+}
+
+pub fn QueuedPrompt.to_item(move q: QueuedPrompt) -> types.QueueItem {
+    let attachments: Vec<types.AttachmentMeta> = Vec.with_capacity<types.AttachmentMeta>(q.attachments.len());
+    for att in move q.attachments {
+        attachments.push(types.AttachmentMeta {
+            id: att.id,
+            name: att.name,
+            mime_type: att.mime_type,
+            url: "",
+        })
+    }
+    types.QueueItem {
+        id: q.id,
+        content: q.content,
+        provider: q.provider,
+        model: q.model,
+        created_at: q.created_at,
+        attachments,
+        model_mentions: q.model_mentions,
+    }
+}
+
+/// Default model for a provider.
+pub fn default_model(provider: types.ProviderKind) -> str {
+    match provider {
+        .Opencode => DEFAULT_OPENCODE_MODEL
+        .Codex => DEFAULT_CODEX_MODEL
+        .Acp => DEFAULT_ACP_MODEL
+        .Claude => DEFAULT_CLAUDE_MODEL
+    }
+}
+
+pub fn valid_status(status: str) -> bool {
+    status == STATUS_IDLE || status == STATUS_RUNNING || status == STATUS_ERROR
+}
+
+/// Normalize a nullable text column: blank/whitespace-only means NULL.
+pub fn null_text(value: str) -> Option<str> {
+    if value.trim().is_empty() { .None } else { .Some(value.clone()) }
+}
+
+pub fn parse_provider_wire(text: str) -> Option<types.ProviderKind> {
+    types.ProviderKind.parse(text)
+}

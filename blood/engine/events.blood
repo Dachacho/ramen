@@ -1,0 +1,401 @@
+namespace engine
+
+priv fn ev_push_app_locked(mut st: EngineState, event: types.EngineEvent) {
+    st.app_events.push(event.clone())
+    if st.app_events.len() > MAX_APP_EVENTS {
+        let drop_count = st.app_events.len() - MAX_APP_EVENTS
+        if st.app_head < drop_count {
+            st.app_head = drop_count
+        }
+    }
+    if st.app_head >= 128 {
+        let kept: Vec<types.EngineEvent> = []
+        for i in st.app_head..st.app_events.len() {
+            kept.push(st.app_events[i].clone())
+        }
+        st.app_events = kept
+        st.app_head = 0
+    }
+}
+
+priv fn ev_take_hub(mut st: EngineState, thread_id: str) -> ThreadHub {
+    match st.hubs.remove(thread_id.clone()) {
+        .Some(h) => h,
+        .None => ThreadHub {},
+    }
+}
+
+priv fn ev_put_hub(mut st: EngineState, thread_id: str, hub: ThreadHub) {
+    st.hubs.insert(thread_id.clone(), hub.clone())
+}
+
+priv fn ev_hub_append_ring(mut hub: ThreadHub, entry: RingEntry) {
+    let added = entry.bytes
+    hub.ring.push(entry.clone())
+    hub.ring_bytes += added
+    while hub.ring_bytes > RING_BYTES_LIMIT && hub.ring.len() - hub.ring_head > 1 {
+        let head = hub.ring[hub.ring_head].bytes
+        hub.ring_bytes -= head
+        hub.ring_head += 1
+    }
+    if hub.ring_head >= RING_COMPACT_MIN {
+        let kept: Vec<RingEntry> = []
+        for i in hub.ring_head..hub.ring.len() {
+            kept.push(hub.ring[i].clone())
+        }
+        hub.ring = kept
+        hub.ring_head = 0
+    }
+}
+
+priv fn ev_hub_publish_locked(mut st: EngineState, thread_id: str, event_in: types.StreamEvent) -> types.StreamEvent needs { std.sys.Clock } {
+    if st.closed || st.deleted.contains_str(thread_id) {
+        return event_in.clone()
+    }
+    let hub = ev_take_hub(mut st, thread_id)
+    if hub.closed {
+        ev_put_hub(mut st, thread_id, hub)
+        return event_in.clone()
+    }
+    hub.next_seq += 1
+    let ev = event_in.clone()
+    ev.seq = hub.next_seq
+    ev.thread_id = thread_id.clone()
+    hub.last_activity_ms = now_ms()
+    let size = std.json.encode(ev).len()
+    ev_hub_append_ring(mut hub, RingEntry { seq: hub.next_seq, event: ev.clone(), bytes: size })
+    ev_put_hub(mut st, thread_id, hub)
+    ev_push_app_locked(mut st, types.EngineEvent.Stream { event: ev.clone() })
+    ev
+}
+
+pub fn Engine.publish_snapshot_required(e: Engine, thread_id: str, summary: str) needs { std.sys.Clock } {
+    let ev = types.StreamEvent {
+        r#type: types.EventType.SnapshotRequired,
+        thread_id: thread_id.clone(),
+        summary: summary.clone(),
+        ..types.StreamEvent {}
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        let _ = ev_hub_publish_locked(mut st, thread_id.clone(), ev.clone())
+    } })
+    Engine.notify_wake(e)
+}
+
+pub fn Engine.publish_plain(e: Engine, thread_id: str, event: types.StreamEvent) -> types.StreamEvent needs { std.sys.Clock } {
+    let out = Shared.with_mutex(e.state, { mut st => ev_hub_publish_locked(mut st, thread_id, event.clone()) })
+    Engine.notify_wake(e)
+    out
+}
+
+priv fn ev_utf16_units(text: str) -> i64 {
+    let units: i64 = 0
+    for c in text.chars() {
+        if c > 0xFFFFu32 {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+priv fn ev_tool_upsert(mut tools: Vec<types.ActiveTool>, next: types.ActiveTool) {
+    if next.id.is_empty() && next.name.is_empty() {
+        return
+    }
+    for i in 0..tools.len() {
+        let matches = if !next.id.is_empty() {
+            tools[i].id == next.id
+        } else {
+            tools[i].name == next.name && tools[i].status == "running"
+        }
+        if matches {
+            if !next.id.is_empty() {
+                tools[i].id = next.id.clone()
+            }
+            if !next.name.is_empty() {
+                tools[i].name = next.name.clone()
+            }
+            if !next.status.is_empty() {
+                tools[i].status = next.status.clone()
+            }
+            if !next.summary.is_empty() {
+                tools[i].summary = truncate_text(next.summary.clone(), SUMMARY_LIMIT)
+            }
+            if !next.output.is_empty() {
+                tools[i].output = truncate_text(next.output.clone(), SUMMARY_LIMIT)
+            }
+            return
+        }
+    }
+    if next.id.is_empty() && next.status != "running" {
+        return
+    }
+    let added = next.clone()
+    if !added.summary.is_empty() {
+        added.summary = truncate_text(added.summary.clone(), SUMMARY_LIMIT)
+    }
+    if !added.output.is_empty() {
+        added.output = truncate_text(added.output.clone(), SUMMARY_LIMIT)
+    }
+    tools.push(added.clone())
+    if tools.len() > MAX_ACTIVE_TOOLS {
+        let skip = tools.len() - MAX_ACTIVE_TOOLS
+        let kept: Vec<types.ActiveTool> = []
+        for i in skip..tools.len() {
+            kept.push(tools[i].clone())
+        }
+        tools.clear()
+        for item in kept {
+            tools.push(item.clone())
+        }
+    }
+}
+
+priv fn ev_merge_subagent_tools(mut tools: Vec<types.ActiveTool>, incoming: Vec<types.ActiveTool>) {
+    for tool in incoming {
+        ev_tool_upsert(mut tools, tool.clone())
+    }
+    if tools.len() > MAX_ACTIVE_SUBAGENT_TOOLS {
+        let skip = tools.len() - MAX_ACTIVE_SUBAGENT_TOOLS
+        let kept: Vec<types.ActiveTool> = []
+        for i in skip..tools.len() {
+            kept.push(tools[i].clone())
+        }
+        tools.clear()
+        for item in kept {
+            tools.push(item.clone())
+        }
+    }
+}
+
+priv fn ev_subagent_upsert(mut subs: Vec<types.ActiveSubagent>, next: types.ActiveSubagent) {
+    if next.task_id.is_empty() && next.child_thread_id.is_empty() {
+        return
+    }
+    for i in 0..subs.len() {
+        let matches = (!next.task_id.is_empty() && subs[i].task_id == next.task_id)
+            || (!next.child_thread_id.is_empty() && subs[i].child_thread_id == next.child_thread_id)
+        if matches {
+            if !next.child_thread_id.is_empty() {
+                subs[i].child_thread_id = next.child_thread_id.clone()
+            }
+            if !next.title.is_empty() {
+                subs[i].title = next.title.clone()
+            }
+            if !next.status.is_empty() {
+                subs[i].status = next.status.clone()
+            }
+            if !next.summary.is_empty() {
+                subs[i].summary = next.summary.clone()
+            }
+            if subs[i].started_at == 0 {
+                subs[i].started_at = next.started_at
+            }
+            if subs[i].finished_at == 0 {
+                subs[i].finished_at = next.finished_at
+            }
+            if next.native {
+                subs[i].native = true
+            }
+            let merged = subs[i].tools.clone()
+            ev_merge_subagent_tools(mut merged, next.tools.clone())
+            subs[i].tools = merged
+            return
+        }
+    }
+    let created = next.clone()
+    let merged = created.tools.clone()
+    ev_merge_subagent_tools(mut merged, next.tools.clone())
+    created.tools = merged
+    subs.push(created.clone())
+}
+
+priv fn ev_observe(move turn_in: ActiveTurn, event_in: types.StreamEvent) -> (ActiveTurn, types.StreamEvent) {
+    let turn = turn_in
+    let ev = event_in.clone()
+    ev.turn_id = turn.turn_id.clone()
+    match ev.r#type {
+        .TextDelta => {
+            ev.offset = turn.text_units
+            turn.text_units += ev_utf16_units(ev.text.clone())
+            turn.text.push(ev.text.clone())
+        }
+        .ThoughtDelta => {
+            turn.thought.push(ev.text.clone())
+        }
+        .ToolStart | .ToolEnd => {
+            let status = if !ev.status.is_empty() {
+                ev.status.clone()
+            } else if ev.r#type == types.EventType.ToolStart {
+                "running"
+            } else {
+                "done"
+            }
+            let tool = types.ActiveTool {
+                id: ev.tool_id.clone(),
+                name: ev.tool_name.clone(),
+                status,
+                summary: "",
+                output: "",
+            }
+            let detail = first_nonempty3(ev.summary.clone(), ev.error.clone(), ev.text.clone())
+            if ev.r#type == types.EventType.ToolStart {
+                tool.summary = detail
+            } else {
+                tool.output = detail
+            }
+            let updated_tools = turn.tools.clone()
+            ev_tool_upsert(mut updated_tools, tool)
+            turn.tools = updated_tools
+        }
+        .SubagentUpdate => {
+            let task_id = first_nonempty(ev.tool_id.clone(), ev.child_thread_id.clone())
+            let sub = types.ActiveSubagent {
+                started_at: ev.started_at,
+                finished_at: ev.finished_at,
+                task_id,
+                child_thread_id: ev.child_thread_id.clone(),
+                title: ev.tool_name.clone(),
+                status: first_nonempty(ev.status.clone(), "running"),
+                summary: truncate_text(first_nonempty3(ev.summary.clone(), ev.text.clone(), ev.error.clone()), SUBAGENT_LIMIT),
+                native: ev.native,
+                tools: [],
+            }
+            match ev.subagent_tool {
+                .Some(tool) => {
+                    let status = if !tool.status.is_empty() {
+                        tool.status.clone()
+                    } else {
+                        "running"
+                    }
+                    let rows: Vec<types.ActiveTool> = [types.ActiveTool {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        status,
+                        summary: tool.summary.clone(),
+                        output: "",
+                    }]
+                    sub.tools = rows
+                }
+                .None => ()
+            }
+            let updated_subs = turn.subagents.clone()
+            ev_subagent_upsert(mut updated_subs, sub)
+            turn.subagents = updated_subs
+        }
+        _ => ()
+    }
+    (turn.clone(), ev)
+}
+
+pub fn Engine.publish_turn_event(
+    e: Engine,
+    thread_id: str,
+    turn_id: str,
+    event_in: types.StreamEvent,
+) -> types.StreamEvent needs { std.sys.Clock } {
+    let out = Shared.with_mutex(e.state, { mut st => {
+        if st.closed || st.deleted.contains_str(thread_id) {
+            return event_in.clone()
+        }
+        let mut_ev = event_in.clone()
+        mut_ev.thread_id = thread_id.clone()
+        let turn_opt = st.turns.remove(thread_id.clone())
+        match move turn_opt {
+            .Some(turn) => {
+                if turn.turn_id == turn_id {
+                    let pair = ev_observe(move turn, mut_ev.clone())
+                    let updated = pair.0
+                    let observed = pair.1
+                    let published = ev_hub_publish_locked(mut st, thread_id, observed.clone())
+                    updated.seq = published.seq
+                    st.turns.insert(thread_id.clone(), updated.clone())
+                    published
+                } else {
+                    st.turns.insert(thread_id.clone(), turn.clone())
+                    ev_hub_publish_locked(mut st, thread_id, mut_ev.clone())
+                }
+            }
+            .None => ev_hub_publish_locked(mut st, thread_id, mut_ev.clone()),
+        }
+    } })
+    Engine.notify_wake(e)
+    out
+}
+
+pub fn Engine.poll_events(e: Engine, thread_id: str, after_seq: i64, limit: u64) -> EventBatch needs { std.sys.Clock } {
+    Shared.with_mutex(e.state, { mut st => {
+        if st.deleted.contains_str(thread_id.clone()) {
+            // A deleted thread has no hub; do not synthesize snapshot_required
+            // for stale subscribers (it would trigger a 404 detail refetch).
+            return EventBatch {
+                thread_id: thread_id.clone(),
+                latest_seq: after_seq,
+                next_cursor: after_seq,
+            }
+        }
+        let hub = ev_take_hub(mut st, thread_id)
+        let batch = EventBatch {
+            thread_id: thread_id.clone(),
+            latest_seq: hub.next_seq,
+            next_cursor: after_seq,
+        }
+        let latest = hub.next_seq
+        if after_seq > latest {
+            batch.snapshot_required = true
+            ev_put_hub(mut st, thread_id, hub)
+            return batch
+        }
+        let count = hub.ring.len() - hub.ring_head
+        if after_seq > 0 {
+            if count == 0 {
+                if after_seq < latest {
+                    batch.snapshot_required = true
+                }
+                hub.last_activity_ms = now_ms()
+                ev_put_hub(mut st, thread_id, hub)
+                return batch
+            }
+            let first_seq = hub.ring[hub.ring_head].seq
+            if after_seq < first_seq - 1 {
+                batch.snapshot_required = true
+                hub.last_activity_ms = now_ms()
+                ev_put_hub(mut st, thread_id, hub)
+                return batch
+            }
+        }
+        let max_items: u64 = if limit == 0 { 1024 } else { limit }
+        let cursor = after_seq
+        let idx = hub.ring_head
+        while idx < hub.ring.len() {
+            if hub.ring[idx].seq > cursor {
+                if batch.events.len() >= max_items {
+                    batch.has_more = true
+                    break
+                }
+                batch.events.push(hub.ring[idx].event.clone())
+                cursor = hub.ring[idx].seq
+            }
+            idx += 1
+        }
+        batch.next_cursor = cursor
+        hub.last_activity_ms = now_ms()
+        ev_put_hub(mut st, thread_id, hub)
+        batch
+    } })
+}
+
+pub fn Engine.latest_seq(e: Engine, thread_id: str) -> i64 {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.hubs.get_view_str(thread_id) {
+            .Some(h) => h.next_seq,
+            .None => 0,
+        }
+    } })
+}
+
+pub fn Engine.hub_exists(e: Engine, thread_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => st.hubs.contains_str(thread_id) })
+}

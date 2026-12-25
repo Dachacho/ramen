@@ -1,0 +1,1220 @@
+namespace provider_acp
+
+priv fn test_config(script: str, work_dir: str) -> AcpConfig {
+    let cfg = AcpConfig.acp()
+    cfg.binary = "/bin/sh"
+    cfg.args = [script.clone()]
+    cfg.work_dir = work_dir.clone()
+    cfg.drain_wait_ns = 2_000_000_000
+    cfg.read_timeout_ns = 1_000_000
+    cfg.turn_idle_timeout_ns = 2_000_000_000
+    cfg.turn_silent_cap_ns = 3_000_000_000
+    cfg.idle_timeout_ns = 3_600_000_000_000
+    cfg
+}
+
+priv fn claude_test_config(script: str, work_dir: str) -> AcpConfig {
+    let cfg = test_config(script, work_dir)
+    cfg.name = "claude"
+    cfg.kind = .Claude
+    cfg.args = [script.clone()]
+    cfg.no_app_data_dir = true
+    cfg.session_mode = "bypassPermissions"
+    cfg.persistent_sessions = true
+    cfg.no_usage_probe = true
+    cfg
+}
+
+test "acp initialize session new prompt streams updates and permission" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-basic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+log="seen.log"
+printf 'ARGS:%s\n' "$*" >> "$log"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"close":{}}}}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-1","models":{"availableModels":[{"modelId":"m1","name":"Model One"},{"modelId":"m2","name":"Model Two"}],"currentModelId":"m1"}}}'
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","name":"run_command","status":"in_progress","title":"echo hi","args":{"CommandLine":"echo hi","toolSummary":"Echo test"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/request_permission","id":"perm-1","params":{"sessionId":"sess-1","options":[{"optionId":"allow-once","name":"Yes","kind":"allow_once"},{"optionId":"reject","name":"No","kind":"reject_once"}]}}'
+      if IFS= read -r perm; then
+        printf '%s\n' "$perm" >> "$log"
+        case "$perm" in
+          *'"id":"perm-1"'*'"optionId":"allow-once"'*) ;;
+          *) exit 9 ;;
+        esac
+      else
+        exit 8
+      fi
+      printf '%s\n' '{"jsonrpc":"2.0","method":"fs/readTextFile","id":"fs-1","params":{"path":"/x"}}'
+      if IFS= read -r fsr; then
+        printf '%s\n' "$fsr" >> "$log"
+        case "$fsr" in
+          *'"id":"fs-1"'*'-32601'*) ;;
+          *) exit 7 ;;
+        esac
+      else
+        exit 6
+      fi
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","name":"run_command","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Command exited with code 0."}}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" world"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":1200,"size":200000,"cost":{"amount":0.25,"currency":"USD"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5,"cachedReadTokens":3,"cachedWriteTokens":1,"thoughtTokens":2,"totalTokens":21}}}'
+      ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":99,"result":{}}'
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let png_path = std.r#test.TempDir.join(tmp, "a.png")?
+        std.sys.Fs.write(png_path, std.bytes.of_str("PNG?"))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let events: Vec<types.StreamEvent> = []
+        let recover_called = false
+        let params = types.SendParams {
+            thread_id: "t1",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "m2",
+            prompt: "say hi",
+            mcp_url: "http://127.0.0.1:7337/mcp?thread_id=t1",
+            attachments: [types.ImageAttachment { name: "a.png", mime_type: "image/png", path: png_path.clone() }],
+        }
+        let outcome: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => { recover_called = true; .None } }, { => false }, { ev => events.push(ev.clone()) }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let caps = p.capabilities()
+        p.close()?
+        let res = match outcome {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        assert res.session_id == "sess-1"
+        assert !recover_called
+        assert res.final_text == "Hello world"
+        assert res.tool_summaries.len() == 1
+        assert res.tool_summaries[0].contains("Echo test")
+        let mut_saw_thought = false
+        let mut_saw_text = false
+        let mut_saw_tool_start = false
+        let mut_saw_tool_end = false
+        let mut_final_cost: f64 = 0.0
+        for ev in events {
+            if ev.r#type is .ThoughtDelta && ev.text == "thinking" {
+                mut_saw_thought = true
+            }
+            if ev.r#type is .TextDelta && ev.text == "Hello" {
+                mut_saw_text = true
+            }
+            if ev.r#type is .ToolStart && ev.tool_id == "tool-1" && ev.tool_name == "run_command" {
+                mut_saw_tool_start = true
+            }
+            if ev.r#type is .ToolEnd && ev.tool_id == "tool-1" && ev.status == "completed" {
+                mut_saw_tool_end = true
+            }
+            if ev.r#type is .UsageUpdate {
+                match ev.usage {
+                    .Some(u) => {
+                        if u.final {
+                            mut_final_cost = u.cost_usd
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        assert mut_saw_thought && mut_saw_text && mut_saw_tool_start && mut_saw_tool_end
+        assert mut_final_cost == 0.25
+        assert caps.supports_mcp && caps.supports_images && caps.supports_session_load && caps.supports_session_close
+        let seen = std.sys.Fs.read_text(log)?
+        assert seen.contains("ARGS:--app-data-dir .acp-appdata")
+        assert seen.contains("\"method\":\"initialize\"")
+        assert seen.contains("\"readTextFile\":false")
+        assert seen.contains("\"terminal\":false")
+        assert seen.contains("\"version\":\"0.1.0\"")
+        assert seen.contains("\"mcpServers\":[{\"type\":\"http\",\"name\":\"ramen\",\"url\":\"http://127.0.0.1:7337/mcp?thread_id=t1\",\"headers\":[]}]")
+        assert seen.contains("\"method\":\"session/set_model\"")
+        assert seen.contains("\"modelId\":\"m2\"")
+        assert seen.contains("\"type\":\"image\",\"data\":\"UE5HPw==\",\"mimeType\":\"image/png\"")
+        assert seen.contains("\"id\":\"perm-1\"")
+        assert seen.contains("\"optionId\":\"allow-once\"")
+        assert seen.contains("\"id\":\"fs-1\"")
+        assert seen.contains("-32601")
+    }
+}
+
+
+test "acp native subagent tool updates emit child mirror events" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-subagent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-sub","models":{"availableModels":[],"currentModelId":""}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-sub","update":{"sessionUpdate":"tool_call","toolCallId":"invoke-1","name":"invoke_subagent","status":"in_progress","args":{"Role":"Explorer","TypeName":"explore","Prompt":"Map the repo"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-sub","update":{"sessionUpdate":"tool_call_update","toolCallId":"invoke-1","name":"invoke_subagent","status":"completed","content":[{"type":"content","content":{"type":"text","text":"{\"conversationId\":\"123e4567-e89b-12d3-a456-426614174000\"}"}}]}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-sub","update":{"sessionUpdate":"tool_call","toolCallId":"123e4567-e89b-12d3-a456-426614174000:call_1","name":"read_file","status":"in_progress","args":{"Path":"README.md"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-sub","update":{"sessionUpdate":"tool_call_update","toolCallId":"123e4567-e89b-12d3-a456-426614174000:call_1","name":"read_file","status":"completed","content":[{"type":"content","content":{"type":"text","text":"read ok"}}]}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let events: Vec<types.StreamEvent> = []
+        let params = types.SendParams {
+            thread_id: "t-sub",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "delegate",
+            mcp_url: "",
+            attachments: [],
+        }
+        let outcome: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => .None }, { => false }, { ev => events.push(ev.clone()) })?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        p.close()?
+        let res = match outcome {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        assert res.final_text == ""
+        assert res.tool_summaries.len() == 1
+        assert res.tool_summaries[0].contains("read ok")
+        let saw_invoke_card = false
+        let saw_child_tool = false
+        let saw_parent_tool = false
+        for ev in events {
+            if ev.r#type is .ToolStart {
+                saw_parent_tool = true
+            }
+            if ev.r#type is .SubagentUpdate && ev.native {
+                if ev.tool_id == "123e4567-e89b-12d3-a456-426614174000" && ev.tool_name == "Explorer" {
+                    saw_invoke_card = true
+                }
+                match ev.subagent_tool {
+                    .Some(st) => {
+                        if st.id == "call_1" && st.name == "read_file" && st.status == "completed" && st.summary == "read ok" {
+                            saw_child_tool = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        assert saw_invoke_card
+        assert saw_child_tool
+        assert !saw_parent_tool
+    }
+}
+
+test "acp cancel notification and cancelled prompt result" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-cancel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "seen.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-c","models":{"availableModels":[],"currentModelId":""}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-c","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let events: Vec<types.StreamEvent> = []
+        let params = types.SendParams {
+            thread_id: "t-cancel",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "wait",
+            mcp_url: "",
+            attachments: [],
+        }
+        let outcome: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => .None }, { => false }, { ev => events.push(ev.clone()) }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let cancel_outcome: Result<(), types.ProviderError> = try {
+            p.cancel("sess-c")?
+            Result.Ok(())
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        p.close()?
+        let err_kind = match outcome {
+            .Ok(_) => types.ProviderErrorKind.Other,
+            .Err(e) => e.kind,
+        }
+        assert err_kind is .Cancelled
+        match cancel_outcome {
+            .Ok(()) => {}
+            .Err(e) => fail e,
+        }
+        assert events.len() == 1
+        let seen = std.sys.Fs.read_text(log)?
+        assert seen.contains("\"method\":\"session/cancel\"")
+        assert seen.contains("\"sessionId\":\"sess-c\"")
+    }
+}
+
+test "acp idle reap callback scopes to one dead process" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-reap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+n=0
+if [ -f counter ]; then n=$(cat counter); fi
+n=$((n+1))
+printf '%s' "$n" > counter
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s","models":{"availableModels":[],"currentModelId":""}}}\n' "$id" "$n"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}\n' "$n"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        cfg.idle_timeout_ns = 1_000_000_000
+        let p = AcpProvider.new(move cfg)
+        let batches: Vec<Vec<str>> = []
+        let params1 = types.SendParams {
+            thread_id: "t-reap",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "one",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out1: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params1, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r1 = match out1 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r1.session_id == "sess-1"
+        let report1 = p.tick_at(std.perf.now_ns() + 10_000_000_000, { ids => batches.push(ids.clone()) })
+        assert report1.reaped_process
+        assert report1.reaped_sessions.len() == 1
+        assert report1.reaped_sessions[0] == "sess-1"
+        assert batches.len() == 1
+        assert batches[0].len() == 1 && batches[0][0] == "sess-1"
+        let params2 = types.SendParams {
+            thread_id: "t-reap",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "two",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out2: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params2, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r2 = match out2 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r2.session_id == "sess-2"
+        let report2 = p.tick_at(std.perf.now_ns() + 10_000_000_000, { ids => batches.push(ids.clone()) })
+        assert report2.reaped_process
+        assert report2.reaped_sessions.len() == 1
+        assert report2.reaped_sessions[0] == "sess-2"
+        assert batches.len() == 2
+        assert batches[1].len() == 1 && batches[1][0] == "sess-2"
+        p.close()?
+    }
+}
+
+test "claude session load fallback recovers context and applies config options" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-claude-fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+printf 'ARGS:%s\n' "$*" >> "seen.log"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "seen.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      case "$line" in
+        *'"sessionId":"sess-gone"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"Resource not found"}}\n' "$id"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-saved","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"bypassPermissions","name":"Bypass"}]}]}}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"low","name":"Low"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"bypassPermissions","name":"Bypass"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"usage_update","used":100,"size":1000,"cost":{"amount":0.25,"currency":"USD"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = claude_test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let events: Vec<types.StreamEvent> = []
+        let params1 = types.SendParams {
+            thread_id: "t-cl-fb",
+            session_id: "sess-gone",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "haiku#effort=high",
+            prompt: "hi",
+            mcp_url: "http://127.0.0.1:9/mcp",
+            attachments: [],
+        }
+        let out1: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params1, { => .Some("earlier history") }, { => false }, { ev => events.push(ev.clone()) }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r1 = match out1 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r1.session_id == "sess-1"
+        assert r1.final_text == "ok"
+        let saw_final = false
+        let mut_final_cost: f64 = 0.0
+        for ev in events {
+            if ev.r#type is .UsageUpdate {
+                match ev.usage {
+                    .Some(u) => {
+                        if u.final {
+                            saw_final = true
+                            mut_final_cost = u.cost_usd
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        assert saw_final
+        assert mut_final_cost > 0.24 && mut_final_cost < 0.26
+        let params2 = types.SendParams {
+            thread_id: "t-cl-fb",
+            session_id: "sess-saved",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "haiku",
+            prompt: "resume",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out2: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params2, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r2 = match out2 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r2.session_id == "sess-saved"
+        let caps = p.capabilities()
+        p.close()?
+        assert caps.persistent_sessions && caps.supports_session_load
+        let seen = std.sys.Fs.read_text(log)?
+        assert seen.contains("ARGS:\n")
+        assert seen.contains("\"method\":\"session/load\"")
+        assert seen.contains("\"sessionId\":\"sess-gone\"")
+        assert seen.contains("\"sessionId\":\"sess-saved\"")
+        assert seen.contains("earlier history")
+        assert !seen.contains("--app-data-dir")
+        let mode_idx = match find_index(seen, "\"configId\":\"mode\"") { .Some(i) => i, .None => 0 }
+        let model_idx = match find_index(seen, "\"configId\":\"model\"") { .Some(i) => i, .None => 0 }
+        let effort_idx = match find_index(seen, "\"configId\":\"effort\"") { .Some(i) => i, .None => 0 }
+        assert mode_idx > 0 && model_idx > mode_idx && effort_idx > model_idx
+    }
+}
+
+test "claude idle session close then session load resumes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-claude-idle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "seen.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-saved","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"bypassPermissions","name":"Bypass"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-saved","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"high","name":"High"}]},{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{"value":"auto","name":"Auto"},{"value":"bypassPermissions","name":"Bypass"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = claude_test_config(script_path, std.r#test.TempDir.path(tmp))
+        cfg.session_idle_timeout_ns = 1_000_000_000
+        let p = AcpProvider.new(move cfg)
+        let params1 = types.SendParams {
+            thread_id: "t-cl-idle",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "one",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out1: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params1, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r1 = match out1 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r1.session_id == "sess-saved"
+        let report = p.tick_at(std.perf.now_ns() + 10_000_000_000, { ids => { let _ = ids } })
+        assert report.closed_sessions.len() == 1
+        assert report.closed_sessions[0] == "sess-saved"
+        let params2 = types.SendParams {
+            thread_id: "t-cl-idle",
+            session_id: "sess-saved",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "two",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out2: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params2, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let r2 = match out2 {
+            .Ok(r) => r,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert r2.session_id == "sess-saved"
+        p.close()?
+        let seen = std.sys.Fs.read_text(log)?
+        assert seen.contains("\"method\":\"session/close\"")
+        assert seen.contains("\"method\":\"session/load\"")
+        assert seen.contains("\"configId\":\"mode\"")
+        assert seen.contains("\"value\":\"bypassPermissions\"")
+    }
+}
+
+priv fn make_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let set_res: Result<(), std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, 493)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path: err_path } => Result.Err(std.sys.IoError { kind, path: err_path }),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(fd)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { kind, path: err_path } => Result.Err(std.sys.IoError { kind, path: err_path }),
+    }
+    match set_res {
+        .Ok(()) => {}
+        .Err(e) => fail e,
+    }
+    match close_res {
+        .Ok(()) => {}
+        .Err(e) => fail e,
+    }
+}
+
+priv fn count_substring(haystack: str, needle: str) -> u64 {
+    let count: u64 = 0
+    let start: u64 = 0
+    let running = true
+    while running {
+        if start > haystack.len() {
+            running = false
+            continue
+        }
+        let rest: str = haystack[start..haystack.len()]
+        match find_index(rest, needle) {
+            .Some(i) => {
+                count += 1
+                start += i + needle.len()
+            }
+            .None => {
+                running = false
+            }
+        }
+    }
+    count
+}
+
+test "quota parsers match verified wire payloads" {
+    let usage = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.78,"reset_time":"2026-12-12T21:08:51Z"},{"window":"weekly","remaining_fraction":0.08,"reset_time":"2026-12-14T13:41:46Z"}]}]}}}"#
+    let parsed = parse_antigravity_usage(usage, 0)
+    let windows = match parsed {
+        .Ok(w) => w,
+        .Err(msg) => fail types.ProviderError.other(msg),
+    }
+    assert windows.len() == 2
+    assert windows[0].label == "Gemini Models · 5-hour"
+    assert windows[1].label == "Gemini Models · Weekly"
+    assert windows[0].used_percent > 21.9 && windows[0].used_percent < 22.1
+    assert windows[0].remaining_percent > 77.9 && windows[0].remaining_percent < 78.1
+    assert !windows[0].limited
+    let reset = std.time.parse_rfc3339("2026-12-12T21:08:51Z")?
+    assert windows[0].resets_at == reset.ns / 1_000_000
+    let bad = parse_antigravity_usage(r#"{"status":"FAILED"}"#, 0)
+    match bad {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    let meta_quota = parse_antigravity_quota(r#"{"rolling":{"label":"Rolling","usedPercent":25,"limited":false,"resetsAt":1234},"windows":[{"name":"Other","remainingPercent":70}]}"#)
+    assert meta_quota.len() == 2
+    assert meta_quota[0].used_percent == 25.0
+    assert meta_quota[1].used_percent == 30.0
+    let status_params = r#"{"pools":[{"poolId":"plan","state":"available","meters":[{"meterId":"five_hour","label":"5-hour limit","usedPercent":18.9,"resetsAt":"2026-12-15T14:10:00.000Z","status":"ok"},{"meterId":"seven_day","label":"Weekly limit","usedPercent":2.5,"resetsAt":"2026-12-18T21:00:00.000Z"}]},{"poolId":"extra_usage","state":"unavailable","meters":[]}]}"#
+    let claude_windows = parse_quota_status_params(status_params)
+    assert claude_windows.len() == 2
+    assert claude_windows[0].label == "5-hour limit"
+    assert claude_windows[0].used_percent > 18.8 && claude_windows[0].used_percent < 19.0
+    assert !claude_windows[0].limited
+    let reset2 = std.time.parse_rfc3339("2026-12-18T21:00:00.000Z")?
+    assert claude_windows[1].resets_at == reset2.ns / 1_000_000
+    let preturn = parse_quota_status_params(r#"{"pools":[{"poolId":"plan","state":"available","meters":[{"meterId":"five_hour","label":"5-hour limit","resetsAt":"2026-12-15T14:10:00.000Z","status":"ok"}]}]}"#)
+    assert preturn.len() == 0
+    let label = parse_auth_status_label(r#"{"authStatus":{"kind":"account","label":"Claude Pro","account":{"plan":"pro"}}}"#)
+    match label {
+        .Some(l) => assert l == "Claude Pro",
+        .None => assert false,
+    }
+    let no_label = parse_auth_status_label(r#"{"authStatus":{"kind":"unauthenticated"}}"#)
+    assert no_label.is_none()
+}
+
+test "environment sanitization strips credentials and probe overrides" {
+    let vars: Vec<(str, str)> = [
+        ("GEMINI_API_KEY", "secret"),
+        ("GOOGLE_CLOUD_PROJECT", "proj"),
+        ("AGY_ACP_ENABLE_OAUTH", "1"),
+        ("GEMINI_HOME", "/g"),
+        ("RAMEN_TOKEN", "tok"),
+        ("OPENCODE_PASSWORD", "pw"),
+        ("HOME", "/home/me"),
+        ("PATH", "/usr/bin"),
+    ]
+    let usage = usage_env_from(vars)
+    let joined = std.text.join(usage, "\n")
+    assert !joined.contains("GEMINI_API_KEY")
+    assert !joined.contains("GOOGLE_CLOUD_PROJECT")
+    assert !joined.contains("AGY_ACP_ENABLE_OAUTH")
+    assert !joined.contains("GEMINI_HOME")
+    assert !joined.contains("RAMEN_TOKEN")
+    assert !joined.contains("OPENCODE_PASSWORD")
+    assert joined.contains("HOME=/home/me")
+    assert joined.contains("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    let child = child_env_from(vars, "/bin/sh", "/work")
+    let child_joined = std.text.join(child, "\n")
+    assert !child_joined.contains("RAMEN_TOKEN")
+    assert !child_joined.contains("OPENCODE_PASSWORD")
+    assert child_joined.contains("PATH=/bin:/usr/bin")
+    assert child_joined.contains("PWD=/work")
+}
+
+test "binary discovery overrides path and vendored fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-detect")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let bin_dir = std.path.join(base, "bin")
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let agy = std.path.join(bin_dir, "agy")
+        std.sys.Fs.write(agy, std.bytes.of_str("#!/bin/sh\n"))?
+        make_executable(agy)?
+        assert detect_acp_binary_in("/custom/agy", bin_dir, "") == "/custom/agy"
+        assert detect_acp_binary_in("", bin_dir, "") == agy
+        let claude_agent = std.path.join(bin_dir, "claude-agent-acp")
+        let claude_code = std.path.join(bin_dir, "claude-code-acp")
+        std.sys.Fs.write(claude_agent, std.bytes.of_str("#!/bin/sh\n"))?
+        std.sys.Fs.write(claude_code, std.bytes.of_str("#!/bin/sh\n"))?
+        make_executable(claude_agent)?
+        make_executable(claude_code)?
+        assert detect_claude_binary_in("", bin_dir, "") == claude_agent
+        assert detect_claude_binary_in("off", bin_dir, "") == ""
+        assert detect_claude_binary_in("OFF", bin_dir, "") == ""
+        assert detect_claude_binary_in("/custom/claude", bin_dir, "") == "/custom/claude"
+        let home = std.path.join(base, "home")
+        let versions = std.path.join(home, ".t3/tools/antigravity-acp/darwin-arm64/versions")
+        let vendored = std.path.join(std.path.join(versions, "v1"), "antigravity")
+        std.sys.Fs.make_dir_all(std.path.join(versions, "v1"))?
+        std.sys.Fs.write(vendored, std.bytes.of_str("#!/bin/sh\n"))?
+        make_executable(vendored)?
+        assert detect_acp_binary_in("", "", home) == vendored
+    }
+}
+
+test "acp quota probe runs usage json caches result and exposes passive quota" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let usage_script = r#"#!/bin/sh
+n=0
+if [ -f probe_count ]; then n=$(cat probe_count); fi
+n=$((n+1))
+printf '%s' "$n" > probe_count
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.78,"reset_time":"2099-12-12T21:08:51Z"},{"window":"weekly","remaining_fraction":0.08,"reset_time":"2099-12-14T13:41:46Z"}]}]}}}'
+"#
+        let usage_path = std.r#test.TempDir.join(tmp, "usage")?
+        std.sys.Fs.write(usage_path, std.bytes.of_str(usage_script))?
+        let cfg = test_config("/unused", std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        assert p.passive_quota().is_none()
+        let q_res: Result<Option<types.QuotaSnapshot>, types.ProviderError> = try {
+            Result.Ok(p.quota()?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let q = match q_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        match q {
+            .Some(snap) => {
+                assert snap.provider is .Acp
+                assert snap.source == "live"
+                assert snap.windows.len() == 2
+                assert snap.windows[0].label == "Gemini Models · 5-hour"
+                assert snap.windows[1].label == "Gemini Models · Weekly"
+            }
+            .None => assert false,
+        }
+        let cached = p.passive_quota()
+        match cached {
+            .Some(snap) => assert snap.windows.len() == 2,
+            .None => assert false,
+        }
+        let q2_res: Result<Option<types.QuotaSnapshot>, types.ProviderError> = try {
+            Result.Ok(p.quota()?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let q2 = match q2_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert q2.is_some()
+        p.close()?
+        let count_path = std.r#test.TempDir.join(tmp, "probe_count")?
+        let count = std.sys.Fs.read_text(count_path)?
+        assert count.trim() == "1"
+    }
+}
+
+test "acp models caches per process closes probe and records tier" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "seen.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-probe","models":{"availableModels":[{"modelId":"m1","name":"Model One"},{"modelId":"m2","name":"Model Two"}],"currentModelId":"m1"},"_meta":{"antigravity":{"tier":{"name":"Google AI Pro","id":"g1-pro-tier","upgradeUri":"https://antigravity.google/g1-upgrade"}}}}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let first: Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+            Result.Ok(p.models(std.r#test.TempDir.path(tmp))?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let models = match first {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert models.len() == 2
+        assert models[0].id == "m1" && models[0].label == "Model One"
+        assert models[1].id == "m2" && models[1].label == "Model Two"
+        assert models[0].provider is .Acp
+        let second: Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+            Result.Ok(p.models(std.r#test.TempDir.path(tmp))?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let models2 = match second {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert models2.len() == 2
+        let tier = p.tier()
+        let passive = p.passive_quota()
+        let caps = p.capabilities()
+        p.close()?
+        assert caps.supports_mcp && caps.supports_images && caps.supports_session_load && caps.supports_session_close
+        match tier {
+            .Some(t) => assert t.name == "Google AI Pro" && t.id == "g1-pro-tier",
+            .None => assert false,
+        }
+        match passive {
+            .Some(snap) => {
+                assert snap.plan == "Google AI Pro"
+                assert snap.source == "tier"
+            }
+            .None => assert false,
+        }
+        let seen = std.sys.Fs.read_text(log)?
+        assert count_substring(seen, "\"method\":\"session/new\"") == 1
+        assert count_substring(seen, "\"method\":\"session/close\"") == 1
+    }
+}
+
+test "claude models come from config options with effort variants" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-claude-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = std.r#test.TempDir.join(tmp, "seen.log")?
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "seen.log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-cl-models","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"haiku","name":"Haiku"}]},{"id":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = claude_test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let first: Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+            Result.Ok(p.models(std.r#test.TempDir.path(tmp))?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        let models = match first {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        assert models.len() == 2
+        assert models[0].id == "default"
+        assert models[1].id == "haiku"
+        assert models[0].provider is .Claude
+        assert models[0].reasoning_efforts.len() == 2
+        assert models[0].reasoning_efforts[0] == "low" && models[0].reasoning_efforts[1] == "high"
+        let second: Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+            Result.Ok(p.models(std.r#test.TempDir.path(tmp))?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        match second {
+            .Ok(v) => assert v.len() == 2,
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        p.close()?
+        let seen = std.sys.Fs.read_text(log)?
+        assert count_substring(seen, "\"method\":\"session/new\"") == 1
+        assert count_substring(seen, "\"method\":\"session/close\"") == 1
+    }
+}
+
+test "absolute app data dir is rejected before spawn" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-appdata")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cfg = test_config("/unused", std.r#test.TempDir.path(tmp))
+        cfg.app_data_dir = "/abs/appdata"
+        let p = AcpProvider.new(move cfg)
+        let res: Result<Vec<types.ModelInfo>, types.ProviderError> = try {
+            Result.Ok(p.models(std.r#test.TempDir.path(tmp))?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        p.close()?
+        match res {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind is .Protocol
+                assert e.message.contains("--app-data-dir must be relative")
+            }
+        }
+    }
+}
+
+test "claude quota notifications populate plan and windows" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-claude-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-q","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"_auth/status_update","params":{"authStatus":{"kind":"account","label":"Claude Pro","account":{"plan":"pro"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"quota/status_update","params":{"pools":[{"poolId":"plan","state":"available","meters":[{"meterId":"five_hour","label":"5-hour limit","usedPercent":18.9,"resetsAt":"2099-12-15T14:10:00.000Z","status":"ok"},{"meterId":"seven_day","label":"Weekly limit","usedPercent":2.5,"resetsAt":"2099-12-18T21:00:00.000Z"}]},{"poolId":"extra_usage","state":"unavailable","meters":[]}]}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = claude_test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let params = types.SendParams {
+            thread_id: "t-cl-q",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "hi",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        match out {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = try {
+                    let _ = p.close()?
+                    true
+                } catch {
+                    types.ProviderError { .. } => false
+                }
+                fail e
+            }
+        }
+        let passive = p.passive_quota()
+        let tier = p.tier()
+        p.close()?
+        match tier {
+            .Some(t) => assert t.name == "Claude Pro",
+            .None => assert false,
+        }
+        match passive {
+            .Some(snap) => {
+                assert snap.plan == "Claude Pro"
+                assert snap.source == "live"
+                assert snap.windows.len() == 2
+                assert snap.windows[0].label == "5-hour limit"
+                assert snap.windows[1].label == "Weekly limit"
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "busy handler suspends turn idle timeout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-b","models":{"availableModels":[],"currentModelId":""}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        cfg.turn_idle_timeout_ns = 1_000_000
+        let p = AcpProvider.new(move cfg)
+        let busy_calls: u64 = 0
+        let params = types.SendParams {
+            thread_id: "t-busy",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "never",
+            mcp_url: "",
+            attachments: [],
+        }
+        let out: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => .None }, { => {
+                busy_calls += 1
+                busy_calls < 4
+            } }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        p.close()?
+        match out {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind is .Timeout
+                assert busy_calls >= 4
+            }
+        }
+    }
+}
+
+test "acp rejects attachments when initialize omits image capability" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("acp-noimg")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = std.r#test.TempDir.join(tmp, "agent.sh")?
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-i","models":{"availableModels":[],"currentModelId":""}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        std.sys.Fs.write(script_path, std.bytes.of_str(script))?
+        let png_path = std.r#test.TempDir.join(tmp, "a.png")?
+        std.sys.Fs.write(png_path, std.bytes.of_str("PNG?"))?
+        let cfg = test_config(script_path, std.r#test.TempDir.path(tmp))
+        let p = AcpProvider.new(move cfg)
+        let params = types.SendParams {
+            thread_id: "t-noimg",
+            session_id: "",
+            cwd: std.r#test.TempDir.path(tmp),
+            model: "",
+            prompt: "pic",
+            mcp_url: "",
+            attachments: [types.ImageAttachment { name: "a.png", mime_type: "image/png", path: png_path.clone() }],
+        }
+        let out: Result<types.SendResult, types.ProviderError> = try {
+            Result.Ok(p.send(params, { => .None }, { => false }, { ev => { let _ = ev } }) ?)
+        } catch {
+            types.ProviderError { kind, message } => Result.Err(types.ProviderError { kind, message }),
+        }
+        p.close()?
+        match out {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind is .Unsupported
+                assert e.message.contains("image attachments")
+            }
+        }
+    }
+}

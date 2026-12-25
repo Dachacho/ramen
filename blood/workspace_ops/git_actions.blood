@@ -1,0 +1,421 @@
+namespace workspace_ops
+
+pub const GH_VIEW_TIMEOUT_NS: u64 = 2_000_000_000
+pub const GH_NETWORK_TIMEOUT_NS: u64 = 30_000_000_000
+
+priv fn find_i64(text: str) -> i64 {
+    std.text.parse_i64(text.trim()) ?? 0
+}
+
+pub fn git_dirty(cwd: str) -> bool needs { std.sys.Process } fails { Error } {
+    let out = git_run(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])?
+    !out.is_empty()
+}
+
+pub fn gh_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("gh", .BinaryOnly) is .Some(_)
+}
+
+priv fn run_tool(program: str, args: Vec<str>, dir: str, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !dir.is_empty() {
+        std.sys.in_dir(mut cmd, dir)
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        e => fail Error { kind: .Other, message: "$program: $e" },
+    }
+}
+
+priv fn parse_pr_url(output: str) -> Option<str> {
+    let fields = output.split_whitespace()
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let field = fields.get(i) ?? ""
+        let rest = if field.starts_with("https://") {
+            slice_owned(field, 8, field.len())
+        } else if field.starts_with("http://") {
+            slice_owned(field, 7, field.len())
+        } else {
+            continue
+        }
+        let host_end: u64 = match find_any_char(rest, '/', '?', '#') {
+            .Some(v) => v,
+            .None => rest.len(),
+        }
+        if host_end > 0 {
+            return .Some(field)
+        }
+    }
+    .None
+}
+
+priv fn find_any_char(s: str, a: u8, b: u8, c: u8) -> Option<u64> {
+    let i = 0
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn gh_pr(dir: str, timeout_ns: u64, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let full: Vec<str> = ["pr"]
+    for a in args {
+        full.push(a.clone())
+    }
+    let out = run_tool("gh", full, dir, timeout_ns)?
+    let code = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -(number.to_i32()),
+        .Unknown => -1,
+    }
+    if code != 0 || out.timed_out {
+        fail Error { kind: .Other, message: "gh pr: ${out.stderr.trim()}" }
+    }
+    match parse_pr_url(out.stdout) {
+        .Some(url) => url,
+        .None => fail Error { kind: .Conflict, message: "GitHub CLI returned no PR URL" },
+    }
+}
+
+pub fn gh_pr_view(cwd: str) -> Option<str> needs { std.sys.Process } {
+    let out = try {
+        run_tool("gh", ["pr", "view", "--json", "url", "-q", ".url"], cwd, GH_VIEW_TIMEOUT_NS)?
+    } catch {
+        Error { .. } => return .None,
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number: _ } => -1,
+        .Unknown => -1,
+    }
+    if code != 0 || out.timed_out {
+        return .None
+    }
+    parse_pr_url(out.stdout)
+}
+
+/// Builds the thread-level Git status summary.
+pub fn git_status(
+    cwd: str,
+    is_worktree: bool,
+    worktree_repo: Option<str>,
+    worktree_branch: Option<str>,
+    worktree_base: Option<str>,
+) -> types.GitStatus needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let dirty_res: std.Option<bool> = try {
+        std.Option.Some(git_dirty(cwd)?)
+    } catch {
+        Error { .. } => std.Option.None,
+    }
+    let dirty = match dirty_res {
+        .Some(v) => v,
+        .None => return types.GitStatus { is_git: false },
+    }
+    let branch = current_branch(cwd)
+    let base = base_branch(cwd, worktree_repo, worktree_branch)
+    let remote = git_run(cwd, ["remote"]) ?? ""
+    let has_gh = gh_available()
+    let ahead_text = try {
+        git_run(cwd, ["rev-list", "--count", "@{u}..HEAD"])?
+    } catch {
+        Error { message: _, .. } => {
+            let mut_ref = base.clone()
+            let branch_override = match worktree_branch {
+                .Some(_) => true,
+                .None => false,
+            }
+            if branch_override {
+                if worktree_base is .Some(b) {
+                    if !b.is_empty() {
+                        mut_ref = b.clone()
+                    }
+                }
+                if !mut_ref.is_empty() {
+                    git_run(cwd, ["rev-list", "--count", "$mut_ref..HEAD"]) ?? "0"
+                } else {
+                    "0"
+                }
+            } else {
+                "0"
+            }
+        },
+    }
+    let ahead = find_i64(ahead_text)
+    let mut_status = types.GitStatus {
+        is_git: true,
+        branch: branch.clone(),
+        base_branch: base,
+        is_worktree,
+        dirty,
+        ahead,
+        has_remote: !remote.trim().is_empty(),
+        has_gh,
+    }
+    if dirty {
+        let diff_res = try {
+            git_diff_files(cwd, false)?
+        } catch {
+            Error { .. } => GitDiffResult { files: [], truncated: true },
+        }
+        if !diff_res.truncated {
+            let added = 0
+            let deleted = 0
+            for f in diff_res.files {
+                added += f.added
+                deleted += f.deleted
+            }
+            mut_status.scope = .Some(types.GitScope { files: diff_res.files.len().to_i64(), added, deleted })
+        }
+        let msg = suggest_commit_deterministic(cwd, mut_status.base_branch.clone())
+        if !msg.is_empty() {
+            mut_status.suggested_message = msg
+        }
+    }
+    if has_gh && mut_status.has_remote && !branch.is_empty() && branch != mut_status.base_branch {
+        if gh_pr_view(cwd) is .Some(link) {
+            mut_status.pr_url = link
+        }
+    }
+    mut_status
+}
+
+pub fn commit_changes(cwd: str, message: str) -> () needs { std.sys.Process } fails { Error } {
+    let _ = git_run(cwd, ["add", "-A"])?
+    let _ = git_run(cwd, ["commit", "-m", message.clone()])?
+}
+
+pub fn push_head(cwd: str) -> () needs { std.sys.Process } fails { Error } {
+    let _ = git_run(cwd, ["push", "-u", "origin", "HEAD"])?
+}
+
+/// Commits dirty changes; blank messages use deterministic suggestions.
+pub fn git_commit_action(cwd: str, message: str, push: bool, base: str) -> types.GitActionResult needs { std.sys.Process } fails { Error } {
+    let dirty = try {
+        git_dirty(cwd)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    if !dirty {
+        fail Error { kind: .Invalid, message: "No changes to commit" }
+    }
+    let mut_msg = message.trim()
+    if mut_msg.is_empty() {
+        mut_msg = suggest_commit_deterministic(cwd, base)
+    }
+    try {
+        commit_changes(cwd, mut_msg)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    let hash = try {
+        git_run(cwd, ["rev-parse", "--short", "HEAD"])?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    let short_hash = hash.trim()
+    if push {
+        try {
+            push_head(cwd)?
+        } catch {
+            e => fail Error { kind: .Conflict, message: "Committed $short_hash locally. Push failed: ${e.message}" },
+        }
+    }
+    types.GitActionResult {
+        ok: true,
+        action: "commit",
+        commit: short_hash,
+        message: mut_msg,
+        pushed: push,
+    }
+}
+
+pub fn git_push_action(cwd: str) -> types.GitActionResult needs { std.sys.Process } fails { Error } {
+    let branch = current_branch(cwd)
+    try {
+        push_head(cwd)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    types.GitActionResult { ok: true, action: "push", branch, pushed: true }
+}
+
+@derive(Eq, Show)
+pub struct PullRequestInput {
+    pub title: str = "",
+    pub body: str = "",
+    pub base: str = "",
+}
+
+pub fn git_pr_action(cwd: str, input: PullRequestInput) -> types.GitActionResult needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    if !gh_available() {
+        fail Error { kind: .Invalid, message: "Install GitHub CLI (gh) to create a PR" }
+    }
+    let branch = current_branch(cwd)
+    if branch.is_empty() {
+        fail Error { kind: .Invalid, message: "Check out a branch before creating a PR" }
+    }
+    let dirty = try {
+        git_dirty(cwd)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    if dirty {
+        fail Error { kind: .Conflict, message: "Commit local changes before creating a PR" }
+    }
+    let mut_base = input.base.trim()
+    if mut_base.is_empty() {
+        mut_base = base_branch(cwd, .None, .None)
+    }
+    let mut_title = input.title.trim()
+    let mut_body = input.body.trim()
+    if mut_title.is_empty() || mut_body.is_empty() {
+        let suggested = suggest_pr_deterministic(cwd, mut_base)
+        if mut_title.is_empty() {
+            mut_title = suggested.title
+        }
+        if mut_body.is_empty() {
+            mut_body = suggested.body
+        }
+    }
+    let args: Vec<str> = ["create", "--title", mut_title.clone(), "--body", mut_body.clone()]
+    if !mut_base.is_empty() {
+        args.push("--base")
+        args.push(mut_base)
+    }
+    try {
+        push_head(cwd)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    let link = try {
+        gh_pr(cwd, GH_NETWORK_TIMEOUT_NS, args)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    types.GitActionResult {
+        ok: true,
+        action: "pr",
+        url: link,
+        title: mut_title,
+        body: mut_body,
+        branch,
+    }
+}
+
+priv fn rollback_merge(repo: str, squash: bool, branch: str, target: str, initial: str) -> Error needs { std.sys.Process } {
+    let message = initial.clone()
+    let unmerged = git_run(repo, ["ls-files", "--unmerged"]) ?? ""
+    if !unmerged.trim().is_empty() {
+        message = "Merge conflict between $branch and $target. Resolve the conflicts in the worktree before retrying."
+    }
+    if squash {
+        try {
+            let _ = git_run(repo, ["reset", "--merge"])?
+        } catch {
+            e => message = "$message. Cleanup failed: ${e.message}",
+        }
+    } else {
+        try {
+            let _ = git_run(repo, ["merge", "--abort"])?
+        } catch {
+            e => message = "$message. Cleanup failed: ${e.message}",
+        }
+    }
+    Error { kind: .Conflict, message }
+}
+
+@derive(Eq, Show)
+pub struct MergeOptions {
+    pub squash: bool = false,
+    pub commit_first: bool = false,
+    pub message: str = "",
+}
+
+/// Merges the current worktree branch into the main checkout (optionally squash).
+pub fn git_merge_action(cwd: str, repo: str, options: MergeOptions) -> types.GitActionResult needs { std.sys.Process } fails { Error } {
+    if repo.trim().is_empty() {
+        fail Error { kind: .Invalid, message: "Merge requires a worktree thread" }
+    }
+    let branch = current_branch(cwd)
+    let target = current_branch(repo)
+    if branch.is_empty() || target.is_empty() {
+        fail Error { kind: .Conflict, message: "Both checkouts must be on a branch" }
+    }
+    let mut_msg = options.message.trim()
+    let worktree_dirty = try {
+        git_dirty(cwd)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    if worktree_dirty {
+        if !options.commit_first {
+            fail Error { kind: .Conflict, message: "Worktree has uncommitted changes" }
+        }
+        let commit_msg = if mut_msg.is_empty() {
+            suggest_commit_deterministic(cwd, target)
+        } else {
+            mut_msg
+        }
+        mut_msg = commit_msg
+        try {
+            commit_changes(cwd, mut_msg)?
+        } catch {
+            e => fail Error { kind: .Conflict, message: e.message },
+        }
+    }
+    let repo_dirty = try {
+        git_dirty(repo)?
+    } catch {
+        e => fail Error { kind: .Conflict, message: e.message },
+    }
+    if repo_dirty {
+        fail Error { kind: .Conflict, message: "Main repository has uncommitted changes" }
+    }
+    let mode = if options.squash { "--squash" } else { "--no-edit" }
+    let failed = false
+    let failure = ""
+    try {
+        let _ = git_run(repo, ["merge", mode, "--", branch.clone()])?
+    } catch {
+        e => {
+            failed = true
+            failure = "Merge failed: ${e.message}"
+        },
+    }
+    if !failed && options.squash {
+        if mut_msg.is_empty() {
+            mut_msg = suggest_commit_deterministic(cwd, target)
+        }
+        try {
+            let _ = git_run(repo, ["commit", "-m", mut_msg.clone()])?
+        } catch {
+            e => {
+                failed = true
+                failure = "Merge failed: ${e.message}"
+            },
+        }
+    }
+    if failed {
+        fail rollback_merge(repo, options.squash, branch, target, failure)
+    }
+    types.GitActionResult {
+        ok: true,
+        action: "merge",
+        message: mut_msg,
+        target_branch: target,
+        merged_branch: branch,
+    }
+}

@@ -1,0 +1,291 @@
+namespace app
+
+// Modal layer: ask_question prompt card, Mobile Pairing modal with native QR
+// rendering, and the image lightbox.
+
+priv fn md_text(mut v: ui.View<Msg>, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn md_mono(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn md_btn(mut v: ui.View<Msg>, p: Palette, bg: ui.Color, fg: ui.Color, hot: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hot),
+        pressed_opacity: .Some(0.72),
+        radius: 8.0,
+        pad: ui.Insets.xy(11.0, 6.0),
+        font: th_font(12.0, ui.FACE_MEDIUM),
+        color: .Some(fg),
+        animate: true,
+    })
+}
+
+priv fn md_field_style(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.bg),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+        color: .Some(p.text),
+        pad: ui.Insets.xy(8.0, 5.0),
+    })
+}
+
+pub fn has_overlay(s: State) -> bool {
+    s.drawer_open || s.modal != .NoModal || current_question(s).is_some()
+}
+
+pub fn modal_layer_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.modal == .NoModal && current_question(s).is_none() {
+        if s.drawer_open && floating_drawer(v, s) {
+            let pad = ui.Insets { left: 16.0, top: 54.0, right: 16.0, bottom: 16.0, specified: true }
+            v.col("drawer-layer", ui.Box { w: .Fill, h: .Fill, align: .End, pad, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                dr_panel(mut v, p, s, true)
+            }
+        }
+        return
+    }
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.with_alpha(p.bg, 0.72)),
+        overlay: true,
+        blocks_input: true,
+    })
+    v.col("modal-layer", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop,
+        pad: ui.Insets.all(24.0),
+    }) { mut v =>
+        match current_question(s) {
+            .Some(q) => md_question_card(mut v, p, s, q),
+            .None => {
+                match s.modal {
+                    .MobilePairing => md_mobile_card(mut v, p, s),
+                    .Lightbox => md_lightbox_card(mut v, p, s),
+                    .NoModal => ()
+                }
+            }
+        }
+    }
+}
+
+priv fn md_question_card(mut v: ui.View<Msg>, p: Palette, s: State, q: types.PendingQuestion) {
+    let card = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: RADIUS_POPOVER,
+        border_w: 1.0,
+        border: .Some(p.line_strong),
+        pad: ui.Insets.all(18.0),
+    })
+    v.col("question-card", ui.Box { w: .Fixed(560.0), h: .Hug, gap: 9.0, style: card }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .QuestionSubmit)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .QuestionCancel)
+        let total = q.questions.len()
+        let cur = if s.question_index < total { s.question_index } else { 0 };
+        v.row("qhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let progress = if total > 1 { "Question ${cur + 1} of ${total}" } else { "Question" }
+            v.text("progress", progress, mono(mut v, 12.0, p.dim))
+            v.spacer("flex", .Fill, .Hug)
+            icon_action(mut v, p, "cancel", .Close, "Cancel question", .QuestionCancel)
+        }
+        if total == 0 {
+            v.text("empty", "No questions.", md_text(mut v, 12.0, ui.FACE_REGULAR, p.dim))
+            return
+        }
+        let question = q.questions[cur].clone()
+        let draft = if cur < s.question_answers.len() { s.question_answers[cur].clone() } else { QuestionAnswerDraft {} }
+        v.text("prompt", question.question.clone(), md_text(mut v, 18.0, ui.FACE_MEDIUM, p.text))
+        if question.is_multi_select {
+            v.text("multi", "Select one or more options.", md_text(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+        }
+        for oi in 0..question.options.len() {
+            let opt = question.options[oi].clone()
+            let picked = draft.selected.contains(opt.clone())
+            let bg = if picked { p.accent } else { p.surface2 }
+            let fg = if picked { p.accent_ink } else { p.text }
+            let label = "${oi + 1}. ${opt}"
+            let st = v.style(ui.Style {
+                bg: .Some(bg),
+                hover_bg: .Some(if picked { p.accent } else { p.surface }),
+                radius: 9.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+                font: th_font(12.5, if picked { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }),
+                color: .Some(fg),
+            })
+            v.button_box("opt-${oi}", label, .Fill, .Hug, st, .QuestionPickOption(oi))
+        }
+        let other_spec = ui.FieldSpec {
+            w: .Fill,
+            h: .Fixed(34.0),
+            font: .Some(th_font(12.5, ui.FACE_REGULAR)),
+            style: md_field_style(mut v, p),
+        }
+        v.field("question-other", "Other answer…", draft.other.clone(), other_spec, { move text => .QuestionOtherChanged(move text) })
+        v.row("qactions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let btn = md_btn(mut v, p, p.surface2, p.dim, p.surface)
+            if cur > 0 {
+                v.button_styled("prev", "← Back", btn, .QuestionPrev)
+            }
+            v.spacer("flex", .Fill, .Hug)
+            if cur + 1 < total {
+                v.button_styled("next", "Next →", btn, .QuestionNext)
+            } else {
+                v.button_styled("submit", "Submit answer", md_btn(mut v, p, p.accent, p.accent_ink, p.dim), .QuestionSubmit)
+            }
+        }
+    }
+}
+
+priv fn md_mobile_card(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let card = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: RADIUS_POPOVER,
+        border_w: 1.0,
+        border: .Some(p.line_strong),
+        pad: ui.Insets.all(18.0),
+    })
+    v.col("mobile-card", ui.Box { w: .Fixed(560.0), h: .Hug, gap: 9.0, style: card }) { mut v =>
+        v.row("mhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            glyph(mut v, "phone", .Phone, 18.0, p.dim)
+            v.text("title", "Mobile pairing", mono(mut v, 14.0, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            icon_action(mut v, p, "close", .Close, "Close", .CloseModal)
+        }
+        v.row("modes", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let ts_on = s.mobile.enabled && s.mobile.mode == types.MobileMode.Tailscale
+            let lan_on = s.mobile.enabled && s.mobile.mode == types.MobileMode.Lan
+            v.button_styled("tailscale", "Tailscale", md_btn(mut v, p, if ts_on { p.accent } else { p.surface2 }, if ts_on { p.accent_ink } else { p.dim }, p.surface), .EnableMobile(types.MobileMode.Tailscale))
+            v.button_styled("lan", "LAN", md_btn(mut v, p, if lan_on { p.accent } else { p.surface2 }, if lan_on { p.accent_ink } else { p.dim }, p.surface), .EnableMobile(types.MobileMode.Lan))
+            v.button_styled("off", "Off", md_btn(mut v, p, if !s.mobile.enabled { p.accent } else { p.surface2 }, if !s.mobile.enabled { p.accent_ink } else { p.dim }, p.surface), .DisableMobile)
+        }
+        if s.mobile.enabled {
+            if !s.mobile.url.trim().is_empty() {
+                v.text("url", s.mobile.url.clone(), md_mono(mut v, 11.0, p.sage))
+            }
+        } else {
+            v.text("off-state", "Mobile access is off.", md_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+        }
+        if !s.mobile.error.trim().is_empty() {
+            v.text("error", s.mobile.error.clone(), md_text(mut v, 11.5, ui.FACE_MEDIUM, p.danger))
+        }
+        let ts = s.mobile.tailscale.clone()
+        let ts_state = if !ts.installed { "not installed" } else if !ts.running { "not running" } else if ts.error.is_empty() { "connected" } else { "error" }
+        let ts_line = "Tailscale · ${ts_state}"
+        if !ts.dns_name.trim().is_empty() {
+            ts_line = "${ts_line} · ${ts.dns_name}"
+        }
+        if !ts.error.trim().is_empty() {
+            ts_line = "${ts_line} · ${ts.error}"
+        }
+        v.text("tailscale-info", ts_line, md_text(mut v, 11.0, ui.FACE_REGULAR, p.dim))
+        let lan = s.mobile.lan.clone()
+        if lan.available && !lan.ip.trim().is_empty() {
+            v.text("lan-info", "LAN ${lan.ip} · unencrypted on your local network", md_text(mut v, 11.0, ui.FACE_MEDIUM, p.warn))
+        }
+        rule(mut v, p, "split")
+        let panel = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+        v.col("pair-area", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: panel }) { mut v =>
+            match s.mobile.pairing {
+                .Some(pair) => {
+                    let grid = qr_grid_for_pairing(s.mobile.clone())
+                    md_qr_grid(mut v, p, grid)
+                    if !pair.code.trim().is_empty() {
+                        v.text("code", "Pairing code ${pair.code}", md_mono(mut v, 12.0, p.text))
+                    }
+                    if !pair.pair_url.trim().is_empty() {
+                        v.text("pair-url", pair.pair_url.clone(), md_mono(mut v, 10.0, p.faint))
+                    }
+                    v.row("pair-actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        let btn = md_btn(mut v, p, p.surface2, p.dim, p.surface)
+                        v.button_styled("new-code", "New code", btn, .PairMobile)
+                        v.button_styled("copy-url", "Copy URL", btn, .CopyText(pair.pair_url.clone()))
+                        v.button_styled("sign-out-all", "Sign out all", md_btn(mut v, p, p.surface2, p.danger, p.surface), .RotateMobileToken)
+                    }
+                }
+                .None => {
+                    v.text("no-pair", "Enable Tailscale or LAN to generate a pairing code.", md_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+                }
+            }
+        }
+        v.text("note", "Signing out all devices rotates the mobile token.", md_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+    }
+}
+
+priv fn md_qr_grid(mut v: ui.View<Msg>, p: Palette, g: QrGrid) {
+    if g.size == 0 {
+        return
+    }
+    let px: f32 = g.size.to_f32() * if v.vp().h < 700.0 { 3.0 } else { 5.0 }
+    let cell: f32 = px / g.size.to_f32()
+    let light = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)), radius: 0.0 })
+    let dark = v.style(ui.Style { bg: .Some(ui.Color.srgb(17u8, 17u8, 19u8, 1.0)), radius: 0.0 })
+    v.col("qr", ui.Box { w: .Fixed(px), h: .Fixed(px), gap: 0.0, style: light }) { mut v =>
+        for r in 0..g.size {
+            v.row("qrrow-${r}", ui.Box { w: .Fixed(px), h: .Fixed(cell), gap: 0.0 }) { mut v =>
+                for c in 0..g.size {
+                    let is_dark = g.cells[r * g.size + c] != 0
+                    if is_dark {
+                        v.rect("d-${c}", ui.Box { w: .Fixed(cell), h: .Fixed(cell), style: dark })
+                    } else {
+                        v.rect("l-${c}", ui.Box { w: .Fixed(cell), h: .Fixed(cell), style: light })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn md_lightbox_card(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let card = v.style(ui.Style {
+        bg: .Some(p.surface),
+        radius: RADIUS_POPOVER,
+        border_w: 1.0,
+        border: .Some(p.line_strong),
+        pad: ui.Insets.all(16.0),
+    })
+    let item = match s.lightbox {
+        .Some(it) => it.clone(),
+        .None => LightboxItem { url: "", name: "image" }
+    }
+    let frame = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        radius: 12.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    v.col("lightbox-card", ui.Box { w: .Fixed(640.0), h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("lhead", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let name = if item.name.trim().is_empty() { "Image" } else { item.name.clone() }
+            v.text("name", name, md_text(mut v, 13.5, ui.FACE_SEMIBOLD, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("close", "×", md_btn(mut v, p, p.surface2, p.dim, p.surface), .CloseLightbox)
+        }
+        v.col("lframe", ui.Box {
+            w: .Fixed(608.0),
+            h: .Fixed(360.0),
+            gap: 8.0,
+            align: .Center,
+            justify: .Center,
+            style: frame,
+        }) { mut v =>
+            glyph(mut v, "glyph", .Image, 42.0, p.faint)
+            v.text("hint", "Image preview", md_text(mut v, 12.0, ui.FACE_REGULAR, p.dim))
+            if !item.url.trim().is_empty() {
+                v.text("url", item.url.clone(), md_mono(mut v, 10.5, p.faint))
+            }
+        }
+        v.row("lactions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if !item.url.trim().is_empty() {
+                v.button_styled("copy", "Copy URL", md_btn(mut v, p, p.surface2, p.dim, p.surface), .CopyText(item.url.clone()))
+            }
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("close-btn", "Close", md_btn(mut v, p, p.surface2, p.text, p.surface), .CloseLightbox)
+        }
+    }
+}

@@ -1,0 +1,114 @@
+namespace types
+
+/// Commands sent from the native `app` layer to `engine`. This enum is the
+/// only input boundary between UI and core.
+@derive(Eq, Show)
+pub enum EngineCommand {
+    Subscribe { thread_id: str }
+    Unsubscribe { thread_id: str }
+    ListThreads
+    GetThread { thread_id: str }
+    GetMessagePage { thread_id: str, before_seq: i64 }
+    CreateThread {
+        title: str
+        cwd: str
+        provider: ProviderKind
+        model: str
+        create_worktree: bool
+        branch: str
+        parent_thread_id: str
+    }
+    UpdateThread {
+        thread_id: str
+        title: Option<str>
+        provider: Option<ProviderKind>
+        model: Option<str>
+        resolved: Option<bool>
+    }
+    DeleteThread { thread_id: str }
+    SendMessage {
+        thread_id: str
+        content: str
+        provider: Option<ProviderKind>
+        model: Option<str>
+        mentions: Vec<ModelMention>
+        attachments: Vec<AttachmentInput>
+        redirect_turn_id: str
+    }
+    EditMessage {
+        thread_id: str
+        message_id: str
+        content: str
+        provider: Option<ProviderKind>
+        model: Option<str>
+        mentions: Vec<ModelMention>
+        attachments: Vec<AttachmentInput>
+        revert: bool
+        checkpoint_id: str
+    }
+    CancelTurn { thread_id: str }
+    AnswerQuestion { thread_id: str, question_id: str, reply: QuestionReply }
+    GetQueue { thread_id: str }
+    ReorderQueue { thread_id: str, before: Vec<str>, ids: Vec<str> }
+    EditQueueItem {
+        thread_id: str
+        item_id: str
+        content: str
+        provider: Option<ProviderKind>
+        model: Option<str>
+    }
+    DeleteQueueItem { thread_id: str, item_id: str }
+    ClearQueue { thread_id: str }
+    SendQueueItemNow { thread_id: str, item_id: str }
+    ResumeQueue { thread_id: str }
+    GetCheckpoint { thread_id: str }
+    RevertCheckpoint { thread_id: str, checkpoint_id: str }
+    GetDiffSummary { thread_id: str }
+    GetDiffFiles { thread_id: str }
+    QueryGitStatus { thread_id: str }
+    SuggestGit { thread_id: str, kind: str, base: str }
+    CommitGit { thread_id: str, message: str, push: bool }
+    PushGit { thread_id: str }
+    CreateGitPr { thread_id: str, title: str, body: str, base: str }
+    MergeGit { thread_id: str }
+    GetModels { cwd: str }
+    GetPrefs
+    UpdatePrefs { patch: PrefsPatch }
+    GetHandoffPreview { thread_id: str, provider: Option<ProviderKind> }
+    GetUsage { refresh: bool }
+    GetCommands { thread_id: str, cwd: str, provider: Option<ProviderKind> }
+    GetProjects
+    GetMobileStatus
+    EnableMobile { mode: MobileMode }
+    DisableMobile
+    PairMobile
+    RotateMobileToken
+    Shutdown
+}
+
+/// Events sent from `engine` to the native `app` layer. This enum is the only
+/// output boundary between core and UI.
+@derive(Eq, Show)
+pub enum EngineEvent {
+    ThreadList { threads: Vec<ThreadSummary> }
+    Thread { detail: ThreadDetail }
+    MessagePage { thread_id: str, messages: Vec<Message>, has_more: bool }
+    ThreadChanged { thread: Thread }
+    ThreadDeleted { thread_id: str }
+    Stream { event: StreamEvent }
+    Queue { thread_id: str, state: QueueState }
+    Checkpoint { thread_id: str, checkpoint: Option<CheckpointSummary> }
+    DiffSummary { thread_id: str, summary: DiffSummary }
+    DiffFiles { thread_id: str, response: DiffResponse }
+    Git { thread_id: str, status: GitStatus }
+    GitAction { thread_id: str, result: GitActionResult }
+    Models { models: Vec<ModelInfo>, fallback: bool, fallback_providers: Vec<str> }
+    Prefs { prefs: Prefs }
+    Handoff { thread_id: str, preview: HandoffPreview }
+    Usage { providers: Vec<ProviderUsageEntry> }
+    Commands { thread_id: str, commands: Vec<CommandInfo> }
+    Projects { projects: Vec<ProjectEntry> }
+    Mobile { status: MobileStatus }
+    Error { context: str, message: str }
+    ShutdownComplete
+}

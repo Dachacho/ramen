@@ -1,0 +1,369 @@
+namespace provider_acp
+
+pub fn clamp_percent(percent: f64) -> f64 {
+    if percent.is_nan() || percent < 0.0 {
+        return 0.0
+    }
+    if percent > 100.0 {
+        return 100.0
+    }
+    percent
+}
+
+pub fn quota_window_from_percent(label: str, percent: f64, limited: bool, resets_at: i64) -> types.QuotaWindow {
+    let used = clamp_percent(percent)
+    types.QuotaWindow {
+        label: label.clone(),
+        used_percent: used,
+        remaining_percent: 100.0 - used,
+        limited,
+        resets_at,
+    }
+}
+
+priv fn rfc3339_ms(value: str) -> i64 {
+    let text = value.trim()
+    if text.is_empty() {
+        return 0
+    }
+    let ts: Option<std.time.Timestamp> = try {
+        .Some(std.time.parse_rfc3339(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match ts {
+        .Some(t) => t.ns / 1_000_000,
+        .None => 0,
+    }
+}
+
+priv fn usage_window_name(bucket: std.json.Cursor) -> (str, u64) {
+    let window = c_str_or(bucket, "window", "")
+    if window == "5h" {
+        return ("5-hour", 0)
+    }
+    if window == "weekly" {
+        return ("Weekly", 1)
+    }
+    if window == "monthly" {
+        return ("Monthly", 2)
+    }
+    let name = c_str_or(bucket, "name", "")
+    if !name.trim().is_empty() {
+        return (name.trim(), 3)
+    }
+    let id = c_str_or(bucket, "id", "")
+    if !id.trim().is_empty() {
+        return (id.trim(), 3)
+    }
+    ("Quota", 3)
+}
+
+priv fn parse_usage_groups(groups: std.json.Cursor, now_ms: i64) -> Vec<(u64, types.QuotaWindow)> {
+    let ranked: Vec<(u64, types.QuotaWindow)> = []
+    let cursor = groups
+    let running = true
+    while running {
+        let next: Option<std.json.Cursor> = try {
+            cursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next {
+            .None => {
+                running = false
+            }
+            .Some(group) => {
+                let prefix_raw = c_str_or(group, "name", "")
+                let prefix = if prefix_raw.trim().is_empty() { "Antigravity" } else { prefix_raw.trim() }
+                let buckets_opt = c_opt_field(group, "buckets")
+                match buckets_opt {
+                    .None => {}
+                    .Some(buckets) => {
+                        let bcursor = buckets
+                        let brun = true
+                        while brun {
+                            let bnext: Option<std.json.Cursor> = try {
+                                bcursor.next_elem()?
+                            } catch {
+                                std.json.Bad { .. } => .None,
+                            }
+                            match bnext {
+                                .None => {
+                                    brun = false
+                                }
+                                .Some(bucket) => {
+                                    let rem_opt = c_opt_f64(bucket, "remaining_fraction")
+                                    match rem_opt {
+                                        .None => {}
+                                        .Some(raw_rem) => {
+                                            if raw_rem.is_nan() {
+                                                continue
+                                            }
+                                            let rem = if raw_rem < 0.0 {
+                                                0.0
+                                            } else if raw_rem > 1.0 {
+                                                1.0
+                                            } else {
+                                                raw_rem
+                                            }
+                                            let (wname, rank) = usage_window_name(bucket)
+                                            let reset_raw = c_str_or(bucket, "reset_time", "")
+                                            let mut_reset = rfc3339_ms(reset_raw)
+                                            if now_ms > 0 && mut_reset > 0 && mut_reset <= now_ms {
+                                                mut_reset = 0
+                                            }
+                                            let label = "$prefix · $wname"
+                                            let window = quota_window_from_percent(label, (1.0 - rem) * 100.0, rem <= 0.0, mut_reset)
+                                            ranked.push((rank, window))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ranked
+}
+
+/// Parse `agy usage --json` output into normalized quota windows. Returns an
+/// error string on malformed payloads or a non-SUCCESS status.
+pub fn parse_antigravity_usage(raw: str, now_ms: i64) -> Result<Vec<types.QuotaWindow>, str> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return Result.Err("acp: decode usage probe: empty output")
+    }
+    let root = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return Result.Err("acp: decode usage probe: not an object")
+    }
+    let status = c_str_or(root, "status", "")
+    if status != "SUCCESS" {
+        return Result.Err("acp: usage probe status \"$status\"")
+    }
+    let command = c_opt_field(root, "command")
+    let data: Option<std.json.Cursor> = match command {
+        .Some(cc) => c_opt_field(cc, "data"),
+        .None => .None,
+    }
+    let groups: Option<std.json.Cursor> = match data {
+        .Some(dc) => c_opt_field(dc, "groups"),
+        .None => .None,
+    }
+    let ranked = match groups {
+        .Some(gc) => parse_usage_groups(gc, now_ms),
+        .None => [],
+    }
+    let windows: Vec<types.QuotaWindow> = []
+    for r in 0..4 {
+        for item in ranked {
+            if item.0 == r {
+                windows.push(item.1.clone())
+            }
+        }
+    }
+    if windows.len() == 0 {
+        return Result.Err("acp: usage probe returned no usable windows")
+    }
+    Result.Ok(windows)
+}
+
+priv fn parse_flexible_quota_window(obj: std.json.Cursor, fallback_label: str) -> Option<types.QuotaWindow> {
+    let label_raw = c_str_or(obj, "label", "")
+    let name_raw = c_str_or(obj, "name", "")
+    let label = if !label_raw.trim().is_empty() {
+        label_raw.trim()
+    } else if !name_raw.trim().is_empty() {
+        name_raw.trim()
+    } else {
+        fallback_label.clone()
+    }
+    let used_opt = c_opt_f64(obj, "usedPercent")
+    let used: Option<f64> = match used_opt {
+        .Some(v) => .Some(v),
+        .None => {
+            let percent_opt = c_opt_f64(obj, "percent")
+            match percent_opt {
+                .Some(v) => .Some(v),
+                .None => {
+                    let remaining_opt = c_opt_f64(obj, "remainingPercent")
+                    match remaining_opt {
+                        .Some(v) => .Some(100.0 - v),
+                        .None => .None,
+                    }
+                }
+            }
+        }
+    }
+    let percent = match used {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let limited = c_opt_bool(obj, "limited") ?? false
+    let resets = c_opt_i64(obj, "resetsAt") ?? 0
+    .Some(quota_window_from_percent(label, percent, limited, resets))
+}
+
+/// Parse a future `_meta.antigravity.quota` object (rolling / weekly / monthly
+/// or a generic windows array) leniently.
+pub fn parse_antigravity_quota(raw: str) -> Vec<types.QuotaWindow> {
+    let text = raw.trim()
+    if text.is_empty() || text == "null" {
+        return []
+    }
+    let root = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return []
+    }
+    let out: Vec<types.QuotaWindow> = []
+    for pair in [("rolling", "Rolling"), ("weekly", "Weekly"), ("monthly", "Monthly")] {
+        let (key, label) = pair
+        match c_opt_field(root, key) {
+            .None => {}
+            .Some(obj) => {
+                if parse_flexible_quota_window(obj, label) is .Some(w) {
+                    out.push(w)
+                }
+            }
+        }
+    }
+    match c_opt_field(root, "windows") {
+        .None => {}
+        .Some(arr) => {
+            let cursor = arr
+            let running = true
+            let index: u64 = 0
+            while running {
+                let next: Option<std.json.Cursor> = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match next {
+                    .None => {
+                        running = false
+                    }
+                    .Some(obj) => {
+                        index += 1
+                        let label = "Window $index"
+                        if parse_flexible_quota_window(obj, label) is .Some(w) {
+                            out.push(w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse Claude's `quota/status_update` params into meters. Pools marked
+/// unavailable and meters without a percentage are ignored.
+pub fn parse_quota_status_params(params_raw: str) -> Vec<types.QuotaWindow> {
+    let text = params_raw.trim()
+    if text.is_empty() {
+        return []
+    }
+    let root = std.json.Cursor.new(text)
+    let pools = match c_opt_field(root, "pools") {
+        .Some(p) => p,
+        .None => return [],
+    }
+    let out: Vec<types.QuotaWindow> = []
+    let pcursor = pools
+    let prun = true
+    while prun {
+        let pnext: Option<std.json.Cursor> = try {
+            pcursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match pnext {
+            .None => {
+                prun = false
+            }
+            .Some(pool) => {
+                let state = c_str_or(pool, "state", "")
+                if state == "unavailable" {
+                    continue
+                }
+                let meters = match c_opt_field(pool, "meters") {
+                    .Some(m) => m,
+                    .None => {
+                        continue
+                    }
+                }
+                let mcursor = meters
+                let mrun = true
+                while mrun {
+                    let mnext: Option<std.json.Cursor> = try {
+                        mcursor.next_elem()?
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    match mnext {
+                        .None => {
+                            mrun = false
+                        }
+                        .Some(meter) => {
+                            let label_raw = c_str_or(meter, "label", "")
+                            let label = label_raw.trim()
+                            if label.is_empty() {
+                                continue
+                            }
+                            let used_opt = c_opt_f64(meter, "usedPercent")
+                            let used = match used_opt {
+                                .Some(v) => v,
+                                .None => {
+                                    continue
+                                }
+                            }
+                            let resets_raw = c_str_or(meter, "resetsAt", "")
+                            let resets = rfc3339_ms(resets_raw)
+                            let status = c_str_or(meter, "status", "")
+                            let limited = !status.is_empty() && status != "ok" && status != "allowed"
+                            out.push(quota_window_from_percent(label, used, limited, resets))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract only the plan label from Claude's `_auth/status_update` payload;
+/// account identity fields are deliberately ignored.
+pub fn parse_auth_status_label(params_raw: str) -> Option<str> {
+    let text = params_raw.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let root = std.json.Cursor.new(text)
+    let auth = match c_opt_field(root, "authStatus") {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let kind = c_str_or(auth, "kind", "")
+    if kind != "account" {
+        return .None
+    }
+    let label = c_str_or(auth, "label", "")
+    if label.trim().is_empty() {
+        return .None
+    }
+    .Some(label.trim())
+}

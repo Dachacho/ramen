@@ -1,0 +1,77 @@
+namespace types
+
+test "checkpoint record uses Go untagged field names" {
+    let record = CheckpointRecord {
+        id: "cp_1",
+        seq: 5,
+        state: "abc123",
+        changes: Option.Some([CheckpointChange {
+            path: "src/a.blood",
+            before: CheckpointFile { hash: "h1", mode: 420 },
+            after: CheckpointFile { hash: "h2", mode: 493 },
+        }]),
+        undo: false,
+        pending: true,
+        notice: "",
+        skipped: 2,
+    }
+    let expected = r#"{"ID":"cp_1","Seq":5,"State":"abc123","Changes":[{"Path":"src/a.blood","Before":{"Hash":"h1","Mode":420},"After":{"Hash":"h2","Mode":493}}],"Undo":false,"Pending":true,"Notice":"","Skipped":2}"#
+    assert std.json.encode(record) == expected
+    assert std.json.decode<CheckpointRecord>(expected)? == record
+}
+
+test "checkpoint record decodes Go null changes" {
+    let wire = r#"{"ID":"cp_2","Seq":1,"State":"s","Changes":null,"Undo":false,"Pending":false,"Notice":"","Skipped":0}"#
+    let record = std.json.decode<CheckpointRecord>(wire)?
+    assert record.changes is .None
+    assert record.id == "cp_2"
+    assert record.pending == false
+}
+
+test "checkpoint summary matches Go map shape" {
+    let summary = CheckpointSummary {
+        id: "cp_1",
+        seq: 5,
+        count: 2,
+        paths: ["a.txt", "b.txt"],
+        undo: false,
+        pending: false,
+        notice: "",
+        excluded: true,
+    }
+    let expected = r#"{"id":"cp_1","seq":5,"count":2,"paths":["a.txt","b.txt"],"undo":false,"pending":false,"notice":"","excluded":true}"#
+    assert std.json.encode(summary) == expected
+    assert std.json.decode<CheckpointSummary>(expected)? == summary
+}
+
+test "diff summary, file, and response shapes" {
+    let summary = DiffSummary { added: 10, deleted: 3, truncated: false }
+    assert std.json.encode(summary) == r#"{"added":10,"deleted":3,"truncated":false}"#
+    assert std.json.decode<DiffSummary>(r#"{"added":10,"deleted":3,"truncated":false}"#)? == summary
+
+    let file = DiffFile {
+        path: "src/a.blood",
+        previous: "src/old.blood",
+        added: 4,
+        deleted: 1,
+        binary: false,
+        untracked: true,
+        patch: "@@ -1 +1 @@",
+    }
+    let file_json = std.json.encode(file)
+    assert file_json.contains("\"previous\":\"src/old.blood\"")
+    assert file_json.contains("\"untracked\":true")
+    assert file_json.contains("\"patch\":\"@@ -1 +1 @@\"")
+    assert std.json.decode<DiffFile>(file_json)? == file
+
+    let response = DiffResponse { files: [file], truncated: true }
+    let response_json = std.json.encode(response)
+    assert response_json.contains("\"files\":[{\"path\":\"src/a.blood\"")
+    assert std.json.decode<DiffResponse>(response_json)? == response
+
+    let bare = std.json.decode<DiffFile>(r#"{"path":"x","added":0,"deleted":0}"#)?
+    assert bare.previous == ""
+    assert bare.patch == ""
+    assert bare.binary == false
+    assert bare.untracked == false
+}

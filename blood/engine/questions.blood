@@ -1,0 +1,382 @@
+namespace engine
+
+pub fn valid_question_answer(res: types.QuestionReply) -> bool {
+    if res.cancelled {
+        return true
+    }
+    if res.answers.len() == 0 {
+        return false
+    }
+    for answer in res.answers {
+        if answer.question.trim().is_empty() {
+            return false
+        }
+        let mut_chosen = !answer.other.trim().is_empty()
+        for opt in answer.selected {
+            if !opt.trim().is_empty() {
+                mut_chosen = true
+                break
+            }
+        }
+        if !mut_chosen {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ensure_question_thread(s: store.Store, thread_id: str) needs { sql.Db } fails { EngineError } {
+    try {
+        let _ = s.get_thread(thread_id.clone())?
+    } catch {
+        store.Error.NotFound => fail EngineError.invalid("thread not found: $thread_id"),
+        err => fail map_store_error(err),
+    }
+}
+
+pub fn question_publish_resolved(e: Engine, thread_id: str, qid: str) needs { std.sys.Clock } {
+    let ev = types.StreamEvent {
+        r#type: types.EventType.QuestionResolved,
+        thread_id: thread_id.clone(),
+        tool_id: qid.clone(),
+        ..types.StreamEvent {}
+    }
+    let _ = Engine.publish_plain(e, thread_id.clone(), ev)
+}
+
+priv fn question_forward_provider(
+    e: Engine,
+    kind: types.ProviderKind,
+    thread_id: str,
+    question_id: str,
+    reply: types.QuestionReply,
+) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let mock = Shared.with_mutex(e.state, { mut st => st.mock_enabled })
+    if mock {
+        Shared.with_mutex(e.state, { mut st => st.mock.answered.push(question_id.clone()) })
+        return
+    }
+    if kind != types.ProviderKind.Opencode {
+        fail EngineError.Unavailable { message: "provider does not support interactive questions" }
+    }
+    match e.providers.opencode {
+        .Some(op) => {
+            let s = Engine.store_handle(e)
+            let pair = s.get_provider_session(thread_id.clone(), kind) ?? ("", 0i64)
+            let session_id = pair.0.clone()
+            let handle = provider_opencode.OpenCodeProvider.share(op)
+            let outcome: Result<(), types.ProviderError> = try {
+                handle.answer_question(session_id, question_id.clone(), reply.clone())?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            handle.release()
+            match outcome {
+                .Ok(()) => (),
+                .Err(err) => fail map_provider_error(err),
+            }
+        }
+        .None => fail EngineError.Unavailable { message: "opencode provider unavailable" },
+    }
+}
+
+pub fn Engine.open_mcp_question(
+    e: Engine,
+    thread_id: str,
+    questions: Vec<types.QuestionItem>,
+) -> types.PendingQuestion needs { std.sys.Clock, sql.Db } fails { EngineError } {
+    if thread_id.trim().is_empty() {
+        fail EngineError.invalid("parentThreadId is required")
+    }
+    if questions.len() == 0 {
+        fail EngineError.invalid("at least one question is required")
+    }
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    let s = Engine.store_handle(e)
+    ensure_question_thread(s.clone(), thread_id.clone())?
+    let qitems: Vec<types.QuestionItem> = []
+    for q in questions {
+        let opts: Vec<str> = []
+        for opt in q.options {
+            opts.push(opt.clone())
+        }
+        qitems.push(types.QuestionItem {
+            question: q.question.clone(),
+            options: opts,
+            is_multi_select: q.is_multi_select,
+        })
+    }
+    let qid = Engine.next_id(e, "q")
+    let now = now_ms()
+    let pq = types.PendingQuestion {
+        id: qid.clone(),
+        thread_id: thread_id.clone(),
+        questions: qitems.clone(),
+        created_at: now,
+    }
+    let superseded: Option<str> = Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            fail EngineError.Closed
+        }
+        if st.deleted.contains_str(thread_id.clone()) {
+            fail EngineError.conflict("thread was deleted")
+        }
+        let old_id = match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(old) => old.question.id.clone(),
+            .None => "",
+        }
+        st.questions.insert(thread_id.clone(), QuestionState {
+            question: pq.clone(),
+            resolved: false,
+            cancelled: false,
+            reply: types.QuestionReply {},
+            provider_backed: false,
+            provider_kind: types.ProviderKind.Opencode,
+            waiters: 1i64,
+        })
+        if old_id.is_empty() {
+            .None
+        } else {
+            .Some(old_id)
+        }
+    } })
+    match superseded {
+        .Some(old) => {
+            if old != qid {
+                question_publish_resolved(e, thread_id.clone(), old)
+            }
+        }
+        .None => ()
+    }
+    let ev = types.StreamEvent {
+        r#type: types.EventType.Question,
+        thread_id: thread_id.clone(),
+        question: .Some(pq.clone()),
+        ..types.StreamEvent {}
+    }
+    let _ = Engine.publish_plain(e, thread_id.clone(), ev)
+    pq
+}
+
+pub fn Engine.take_question_reply(e: Engine, thread_id: str, question_id: str) -> Option<types.QuestionReply> needs { std.sys.Clock } {
+    let taken: Option<types.QuestionReply> = Shared.with_mutex(e.state, { mut st => {
+        match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(q) => {
+                if q.question.id == question_id && q.resolved {
+                    let _ = st.questions.remove(thread_id.clone())
+                    .Some(q.reply.clone())
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    } })
+    match taken {
+        .Some(reply) => {
+            question_publish_resolved(e, thread_id.clone(), question_id.clone())
+            .Some(reply)
+        }
+        .None => .None,
+    }
+}
+
+pub enum AnswerClaim {
+    Missing
+    Provider { q: QuestionState }
+    McpPending
+    McpRemoved
+}
+
+pub fn Engine.answer_question(
+    e: Engine,
+    thread_id: str,
+    question_id: str,
+    reply: types.QuestionReply,
+) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    if !valid_question_answer(reply.clone()) {
+        fail EngineError.invalid("an answer or cancellation is required")
+    }
+    let claim: AnswerClaim = Shared.with_mutex(e.state, { mut st => {
+        match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(q) => {
+                if q.question.id != question_id || q.resolved {
+                    AnswerClaim.Missing
+                } else if q.provider_backed {
+                    let _ = st.questions.remove(thread_id.clone())
+                    AnswerClaim.Provider { q: q.clone() }
+                } else {
+                    let mut_q = q.clone()
+                    mut_q.resolved = true
+                    mut_q.reply = reply.clone()
+                    if q.waiters <= 0 {
+                        let _ = st.questions.remove(thread_id.clone())
+                        AnswerClaim.McpRemoved
+                    } else {
+                        st.questions.insert(thread_id.clone(), move mut_q)
+                        AnswerClaim.McpPending
+                    }
+                }
+            }
+            .None => AnswerClaim.Missing,
+        }
+    } })
+    match claim {
+        .Missing => fail EngineError.invalid("question not found"),
+        .McpPending => (),
+        .McpRemoved => question_publish_resolved(e, thread_id.clone(), question_id.clone()),
+        .Provider { q } => {
+            match (try {
+                question_forward_provider(e, q.provider_kind, thread_id.clone(), question_id.clone(), reply.clone())?
+            }) {
+                .Ok(()) => question_publish_resolved(e, thread_id.clone(), question_id.clone()),
+                .Err(err) => {
+                    Shared.with_mutex(e.state, { mut st => {
+                        if !st.closed && !st.deleted.contains_str(thread_id.clone()) && !st.questions.contains_str(thread_id.clone()) {
+                            st.questions.insert(thread_id.clone(), q.clone())
+                        }
+                    } })
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+pub fn turn_register_provider_question(
+    e: Engine,
+    thread_id: str,
+    provider_kind: types.ProviderKind,
+    pq_in: types.PendingQuestion,
+) needs { std.sys.Clock } {
+    let pq = pq_in.clone()
+    let mut_pq = pq.clone()
+    mut_pq.thread_id = thread_id.clone()
+    let old = Shared.with_mutex(e.state, { mut st => {
+        if st.closed || st.deleted.contains_str(thread_id.clone()) {
+            return ""
+        }
+        let old_id = match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(old) => old.question.id.clone(),
+            .None => "",
+        }
+        st.questions.insert(thread_id.clone(), QuestionState {
+            question: mut_pq.clone(),
+            resolved: false,
+            cancelled: false,
+            reply: types.QuestionReply {},
+            provider_backed: true,
+            provider_kind,
+            waiters: 1i64,
+        })
+        old_id
+    } })
+    if !old.is_empty() && old != pq.id {
+        question_publish_resolved(e, thread_id.clone(), old)
+    }
+}
+
+pub fn turn_resolve_provider_question(e: Engine, thread_id: str, qid: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(q) => {
+                if q.question.id == qid {
+                    let _ = st.questions.remove(thread_id.clone())
+                }
+            }
+            .None => ()
+        }
+    } })
+}
+
+pub fn turn_cancel_question(e: Engine, thread_id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let captured: Option<QuestionState> = Shared.with_mutex(e.state, { mut st => {
+        match st.questions.get_cloned_str(thread_id.clone()) {
+            .Some(q) => {
+                if q.provider_backed {
+                    let _ = st.questions.remove(thread_id.clone())
+                    .Some(q.clone())
+                } else {
+                    let mut_q = q.clone()
+                    mut_q.resolved = true
+                    mut_q.cancelled = true
+                    mut_q.reply = types.QuestionReply { answers: [], cancelled: true }
+                    if q.waiters <= 0 {
+                        let _ = st.questions.remove(thread_id.clone())
+                        st.questions.insert(thread_id.clone(), move mut_q)
+                    } else {
+                        st.questions.insert(thread_id.clone(), move mut_q)
+                    }
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    } })
+    match captured {
+        .Some(q) => {
+            let cancelled_reply = types.QuestionReply { answers: [], cancelled: true }
+            let _ = question_forward_provider(e, q.provider_kind, thread_id.clone(), q.question.id.clone(), cancelled_reply) ?? ()
+            question_publish_resolved(e, thread_id.clone(), q.question.id.clone())
+        }
+        .None => ()
+    }
+}
+
+pub fn Engine.ask_question_mcp(
+    e: Engine,
+    thread_id: str,
+    questions: Vec<types.QuestionItem>,
+) -> types.QuestionReply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db }
+    fails { EngineError } {
+    let pq = Engine.open_mcp_question(e, thread_id.clone(), questions.clone())?
+    let limit = Shared.with_mutex(e.state, { mut st => st.question_wait_limit_ms })
+    let poll_ms = Shared.with_mutex(e.state, { mut st => st.wait_poll_ms })
+    let deadline = now_ms() + limit
+    loop {
+        match Engine.take_question_reply(e, thread_id, pq.id) {
+            .Some(reply) => return reply,
+            .None => ()
+        }
+        let still_pending = Shared.with_mutex(e.state, { mut st => {
+            match st.questions.get_cloned_str(thread_id.clone()) {
+                .Some(q) => q.question.id == pq.id,
+                .None => false,
+            }
+        } })
+        if !still_pending {
+            return types.QuestionReply { answers: [], cancelled: true }
+        }
+        if Engine.is_closed(e) {
+            let _ = Engine.take_question_reply(e, thread_id.clone(), pq.id.clone())
+            fail EngineError.Closed
+        }
+        if limit <= 0 || now_ms() >= deadline {
+            let cancelled = types.QuestionReply { answers: [], cancelled: true }
+            Shared.with_mutex(e.state, { mut st => {
+                match st.questions.get_cloned_str(thread_id.clone()) {
+                    .Some(q) => {
+                        if q.question.id == pq.id && !q.resolved {
+                            let _ = st.questions.remove(thread_id.clone())
+                        }
+                    }
+                    .None => ()
+                }
+            } })
+            question_publish_resolved(e, thread_id.clone(), pq.id.clone())
+            return cancelled
+        }
+        if poll_ms > 0 {
+            let _ = std.tasks.sleep(std.time.millis(poll_ms)) ?? ()
+        } else {
+            let _ = std.tasks.sleep(std.time.millis(1i64)) ?? ()
+        }
+    }
+}

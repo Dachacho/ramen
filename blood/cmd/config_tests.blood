@@ -1,0 +1,274 @@
+namespace cmd
+
+const TEST_HOME: str = "/Users/tester"
+const TEST_DB: str = "/Users/tester/.local/share/ramen/state.db"
+
+priv fn parse_empty() -> Config {
+    let args: Vec<str> = []
+    let vars: Vec<(str, str)> = []
+    parse_config_from(args, vars, TEST_HOME, TEST_DB) ?? Config { db: TEST_DB.clone(), ..Config {} }
+}
+
+test "defaults match SPEC.md section 1" {
+    let cfg = parse_empty()
+    assert cfg.addr == "127.0.0.1:7337"
+    assert cfg.db == TEST_DB
+    assert cfg.opencode_url == "http://127.0.0.1:4096"
+    assert cfg.opencode_password.is_empty()
+    assert cfg.auto_opencode
+    assert cfg.acp_bin.is_empty()
+    assert cfg.acp_idle_timeout_ns == 600_000_000_000u64
+    assert cfg.claude_bin.is_empty()
+    assert cfg.codex_bin.is_empty()
+    assert cfg.token.is_empty()
+    assert !cfg.no_auth
+    assert cfg.mobile == "off"
+    assert !cfg.mobile_explicit
+    assert !cfg.headless
+    assert cfg.project_roots.len() == 0u64
+    assert !cfg.show_version && !cfg.show_help
+}
+
+test "RAMEN env names win and ACP_CONNECTOR fallbacks apply only when unset" {
+    let args: Vec<str> = []
+    let vars: Vec<(str, str)> = [
+        ("RAMEN_ADDR", "127.0.0.1:1111"),
+        ("ACP_CONNECTOR_ADDR", "127.0.0.1:2222"),
+        ("ACP_CONNECTOR_DB", "/legacy/state.db"),
+        ("ACP_CONNECTOR_TOKEN", "legacy-token-value-1234"),
+        ("ACP_CONNECTOR_NO_AUTH", "true"),
+        ("ACP_CONNECTOR_AUTO_OPENCODE", "false"),
+        ("OPENCODE_URL", "http://127.0.0.1:9999/"),
+        ("OPENCODE_PASSWORD", "pw"),
+        ("ACP_BIN", "/bin/agy"),
+        ("CLAUDE_ACP_BIN", "off"),
+        ("CODEX_BIN", "/bin/codex"),
+        ("ACP_CONNECTOR_MOBILE", "TailScale"),
+    ]
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert cfg.addr == "127.0.0.1:1111"
+    assert cfg.db == "/legacy/state.db"
+    assert cfg.token == "legacy-token-value-1234"
+    assert cfg.no_auth
+    assert !cfg.auto_opencode
+    assert cfg.opencode_url == "http://127.0.0.1:9999"
+    assert cfg.opencode_password == "pw"
+    assert cfg.acp_bin == "/bin/agy"
+    assert cfg.claude_bin == "off"
+    assert cfg.codex_bin == "/bin/codex"
+    assert cfg.mobile == "tailscale"
+    assert cfg.mobile_explicit
+}
+
+test "an explicitly set empty RAMEN env is not overridden by ACP_CONNECTOR" {
+    let args: Vec<str> = []
+    let vars: Vec<(str, str)> = [
+        ("RAMEN_ADDR", ""),
+        ("ACP_CONNECTOR_ADDR", "127.0.0.1:2222"),
+        ("RAMEN_DB", "   "),
+        ("ACP_CONNECTOR_DB", "/legacy/state.db"),
+        ("RAMEN_TOKEN", ""),
+        ("ACP_CONNECTOR_TOKEN", "legacy-token-value-1234"),
+        ("RAMEN_MOBILE", ""),
+        ("ACP_CONNECTOR_MOBILE", "lan"),
+        ("RAMEN_AUTO_OPENCODE", "not-a-bool"),
+    ]
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert cfg.addr == "127.0.0.1:7337"
+    assert cfg.db == TEST_DB
+    assert cfg.token.is_empty()
+    assert cfg.mobile == "off"
+    assert !cfg.mobile_explicit
+    assert cfg.auto_opencode
+}
+
+test "env booleans accept Go-style values and fall back on invalid text" {
+    let args: Vec<str> = []
+    for (raw, want) in [("1", true), ("true", true), ("TRUE", true), ("0", false), ("false", false), ("False", false)] {
+        let vars: Vec<(str, str)> = [("RAMEN_NO_AUTH", raw.clone())]
+        let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+        assert cfg.no_auth == want
+    }
+    let vars: Vec<(str, str)> = [("RAMEN_NO_AUTH", "maybe")]
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert !cfg.no_auth
+}
+
+test "flags override env and normalize values" {
+    let args: Vec<str> = [
+        "--addr", "0.0.0.0:9000",
+        "--db", "~/data/state.db",
+        "--opencode-url", "http://localhost:1234///",
+        "--opencode-password", "secret-pw",
+        "--auto-opencode=false",
+        "--acp-bin", " /bin/agy ",
+        "--acp-idle-timeout", "30s",
+        "--claude-bin", "off",
+        "--codex-bin", "/bin/codex",
+        "--token", "  fixed-token-123456  ",
+        "--mobile", "LAN",
+        "--static-root", "~/web",
+        "--project-root", "~/proj-a",
+        "proj-b",
+    ]
+    let vars: Vec<(str, str)> = [
+        ("RAMEN_TOKEN", "env-token"),
+        ("RAMEN_MOBILE", "tailscale"),
+        ("RAMEN_ADDR", "127.0.0.1:1111"),
+    ]
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert cfg.addr == "0.0.0.0:9000"
+    assert cfg.db == "/Users/tester/data/state.db"
+    assert cfg.opencode_url == "http://localhost:1234"
+    assert cfg.opencode_password == "secret-pw"
+    assert !cfg.auto_opencode
+    assert cfg.acp_bin == "/bin/agy"
+    assert cfg.acp_idle_timeout_ns == 30_000_000_000u64
+    assert cfg.claude_bin == "off"
+    assert cfg.codex_bin == "/bin/codex"
+    assert cfg.token == "fixed-token-123456"
+    assert cfg.mobile == "lan"
+    assert cfg.mobile_explicit
+    assert cfg.static_root == "/Users/tester/web"
+    assert cfg.project_roots.len() == 2u64
+    assert cfg.project_roots[0] == "/Users/tester/proj-a"
+    assert cfg.project_roots[1] == "proj-b"
+    assert cfg.secret_flags.contains("token")
+    assert cfg.secret_flags.contains("opencode-password")
+}
+
+test "single-dash flags, equals syntax and terminators match Go flag conventions" {
+    let args: Vec<str> = [
+        "-headless",
+        "-project-root=/tmp/one",
+        "-no-auth=false",
+        "--",
+        "--not-a-flag",
+        "/tmp/two",
+    ]
+    let vars: Vec<(str, str)> = []
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert cfg.headless
+    assert !cfg.no_auth
+    assert cfg.project_roots.len() == 3u64
+    assert cfg.project_roots[0] == "/tmp/one"
+    assert cfg.project_roots[1] == "--not-a-flag"
+    assert cfg.project_roots[2] == "/tmp/two"
+}
+
+test "help version preview smoke and zero idle timeout" {
+    let args: Vec<str> = ["--help", "--version", "--preview", "--smoke", "--capture", "shots/p", "--acp-idle-timeout", "0"]
+    let vars: Vec<(str, str)> = []
+    let cfg = parse_config_from(args, vars, TEST_HOME, TEST_DB)?
+    assert cfg.show_help && cfg.show_version
+    assert cfg.preview && cfg.smoke
+    assert cfg.capture_prefix == "shots/p"
+    assert cfg.acp_idle_timeout_ns == 600_000_000_000u64
+    assert version_line().starts_with("ramen ")
+    assert HELP_TEXT.contains("--addr")
+    assert HELP_TEXT.contains("RAMEN_TOKEN")
+}
+
+test "invalid flags and values return readable failures" {
+    let vars: Vec<(str, str)> = []
+    let bad_flag: Vec<str> = ["--nope"]
+    match (try parse_config_from(bad_flag, vars, TEST_HOME, TEST_DB)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("flag provided but not defined"),
+    }
+    let missing: Vec<str> = ["--addr"]
+    match (try parse_config_from(missing, vars, TEST_HOME, TEST_DB)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("needs an argument"),
+    }
+    let bad_dur: Vec<str> = ["--acp-idle-timeout", "soon"]
+    match (try parse_config_from(bad_dur, vars, TEST_HOME, TEST_DB)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("invalid value"),
+    }
+    let bad_bool: Vec<str> = ["--no-auth=maybe"]
+    match (try parse_config_from(bad_bool, vars, TEST_HOME, TEST_DB)) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("invalid boolean value"),
+    }
+}
+
+test "duration parser handles Go duration units" {
+    assert parse_duration_ns("10m") == .Some(600_000_000_000i64)
+    assert parse_duration_ns("500ms") == .Some(500_000_000i64)
+    assert parse_duration_ns("1h30m") == .Some(5_400_000_000_000i64)
+    assert parse_duration_ns("15s") == .Some(15_000_000_000i64)
+    assert parse_duration_ns("42us") == .Some(42_000i64)
+    assert parse_duration_ns("7ns") == .Some(7i64)
+    assert parse_duration_ns("0") == .Some(0i64)
+    assert parse_duration_ns("-5s") == .Some(-5_000_000_000i64)
+    assert parse_duration_ns("10") == .None
+    assert parse_duration_ns("") == .None
+    assert parse_duration_ns("soon") == .None
+    assert parse_duration_ns("1.5s") == .None
+}
+
+test "loopback detection and auth rules" {
+    assert is_loopback_listen_addr("127.0.0.1:7337")
+    assert is_loopback_listen_addr("127.8.9.10:1")
+    assert is_loopback_listen_addr("localhost:7337")
+    assert is_loopback_listen_addr("[::1]:7337")
+    assert !is_loopback_listen_addr("0.0.0.0:7337")
+    assert !is_loopback_listen_addr(":7337")
+    assert !is_loopback_listen_addr("192.168.1.20:7337")
+    assert !is_loopback_listen_addr("example.com:7337")
+    assert listen_host("127.0.0.1:7337") == "127.0.0.1"
+    assert listen_host("[::1]:7337") == "::1"
+    assert listen_port("127.0.0.1:7337") == 7337u16
+    assert listen_port("127.0.0.1:0") == 0u16
+
+    let loopback = Config { addr: "127.0.0.1:7337", no_auth: true, ..Config {} }
+    assert check_listen_auth(loopback) is .Ok(_)
+
+    let no_auth_remote = Config { addr: "0.0.0.0:7337", no_auth: true, ..Config {} }
+    match check_listen_auth(no_auth_remote) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("--no-auth is only allowed"),
+    }
+
+    let no_token_remote = Config { addr: "0.0.0.0:7337", ..Config {} }
+    match check_listen_auth(no_token_remote) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("without a token"),
+    }
+
+    let short_remote = Config { addr: "0.0.0.0:7337", token: "short", ..Config {} }
+    match check_listen_auth(short_remote) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.message.contains("too short"),
+    }
+
+    let strong_remote = Config { addr: "0.0.0.0:7337", token: "0123456789abcdef", ..Config {} }
+    assert check_listen_auth(strong_remote) is .Ok(_)
+}
+
+test "open URL and MCP base URL formatting" {
+    let loop_cfg = Config { addr: "127.0.0.1:7337", token: "abc", ..Config {} }
+    assert open_url(loop_cfg) == "http://127.0.0.1:7337/#token=abc"
+    let remote = Config { addr: "0.0.0.0:7337", token: "abc", ..Config {} }
+    assert open_url(remote) == "http://0.0.0.0:7337/"
+    assert mcp_base_url("0.0.0.0:7337", 8080u16) == "http://127.0.0.1:8080"
+    assert mcp_base_url("127.0.0.1:0", 8080u16) == "http://127.0.0.1:8080"
+    assert claude_disabled_value("off")
+    assert claude_disabled_value("None")
+    assert claude_disabled_value("0")
+    assert claude_disabled_value("false")
+    assert !claude_disabled_value("")
+    assert !claude_disabled_value("/bin/claude-agent-acp")
+}
+
+test "token_explicit distinguishes auto-generated loopback token from explicit config" {
+    let default_cfg = parse_config_from([], [], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert !default_cfg.token_explicit
+
+    let env_cfg = parse_config_from([], [("RAMEN_TOKEN", "0123456789abcdef")], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert env_cfg.token_explicit
+
+    let flag_cfg = parse_config_from(["--token", "0123456789abcdef"], [], "/tmp", "/tmp/state.db") catch { _ => Config {} }
+    assert flag_cfg.token_explicit
+}

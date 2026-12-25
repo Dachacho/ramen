@@ -1,0 +1,436 @@
+namespace engine
+
+pub fn Engine.get_handoff_preview(
+    e: Engine,
+    thread_id: str,
+    provider: Option<types.ProviderKind>,
+) -> types.HandoffPreview needs { sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let kind = match provider {
+        .Some(k) => k,
+        .None => thread.active_provider,
+    }
+    let report = try {
+        s.preview_delta_handoff(thread_id.clone(), kind, HANDOFF_DEFAULT_CHARS)?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    types.HandoffPreview {
+        provider: kind,
+        active_provider: thread.active_provider,
+        handoff: report,
+    }
+}
+
+priv fn dispatch_error(e: Engine, context: str, message: str) {
+    Engine.push_app_event(e, types.EngineEvent.Error { context: context.clone(), message: message.clone() })
+}
+
+priv fn dispatch_engine_error(e: Engine, context: str, err: EngineError) {
+    dispatch_error(e, context, err.message())
+}
+
+pub fn Engine.shutdown(e: Engine) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let s = Engine.store_handle(e)
+    let first_res = Shared.with_mutex(e.state, { mut st => {
+        if st.shutdown_complete {
+            let empty: Vec<str> = []; return (false, empty)
+        }
+        st.closed = true
+        let now = now_ms()
+        let turn_keys: Vec<str> = []
+        for k in st.turns.keys_view() {
+            turn_keys.push(k.clone())
+        }
+        let pending_threads: Vec<str> = []
+        for id in turn_keys {
+            match st.turns.get_cloned_str(id.clone()) {
+                .Some(turn) => {
+                    if !turn.started {
+                        let _ = st.turns.remove(id.clone())
+                        pending_threads.push(id.clone())
+                    } else {
+                        let mut_t = turn.clone()
+                        mut_t.cancelled = true
+                        st.turns.insert(id.clone(), move mut_t)
+                    }
+                }
+                .None => ()
+            }
+        }
+        st.jobs = []
+        let task_keys: Vec<str> = []
+        for k in st.tasks.keys_view() {
+            task_keys.push(k.clone())
+        }
+        for key in task_keys {
+            match st.tasks.get_cloned_str(key.clone()) {
+                .Some(t) => {
+                    if t.status == "running" {
+                        let mut_t = t.clone()
+                        mut_t.status = "cancelled"
+                        mut_t.finished_at = now
+                        mut_t.no_wake = true
+                        mut_t.delivered = true
+                        mut_t.summary = "cancelled"
+                        st.tasks.insert(key.clone(), move mut_t)
+                    }
+                }
+                .None => ()
+            }
+        }
+        let q_keys: Vec<str> = []
+        for k in st.questions.keys_view() {
+            q_keys.push(k.clone())
+        }
+        for key in q_keys {
+            match st.questions.get_cloned_str(key.clone()) {
+                .Some(q) => {
+                    if q.provider_backed {
+                        let _ = st.questions.remove(key.clone())
+                    } else {
+                        let mut_q = q.clone()
+                        mut_q.resolved = true
+                        mut_q.cancelled = true
+                        mut_q.reply = types.QuestionReply { answers: [], cancelled: true }
+                        if q.waiters <= 0 {
+                            let _ = st.questions.remove(key.clone())
+                        } else {
+                            st.questions.insert(key.clone(), move mut_q)
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        (true, pending_threads)
+    } })
+    if !first_res.0 {
+        return
+    }
+    for pid in first_res.1 {
+        engine_set_thread_status(s, pid, store.STATUS_IDLE)
+    }
+    let active_infos: Vec<(str, str, types.ProviderKind)> = Shared.with_mutex(e.state, { mut st => {
+        let out: Vec<(str, str, types.ProviderKind)> = []
+        for k in st.turns.keys_view() {
+            match st.turns.get_cloned_str(k.clone()) {
+                .Some(t) => out.push((k.clone(), t.turn_id.clone(), t.provider)),
+                .None => ()
+            }
+        }
+        out
+    } })
+    for info in active_infos.clone() {
+        turn_cancel_provider_for(e, info.0.clone(), info.2, info.1.clone())
+    }
+    let cancel_ms = Shared.with_mutex(e.state, { mut st => st.cancel_wait_ms })
+    let poll_ms = Shared.with_mutex(e.state, { mut st => st.wait_poll_ms })
+    let deadline = now_ms() + cancel_ms
+    loop {
+        let remaining = Shared.with_mutex(e.state, { mut st => st.turns.len() > 0 })
+        if !remaining || now_ms() >= deadline || poll_ms <= 0 {
+            break
+        }
+        let _ = std.tasks.sleep(std.time.millis(poll_ms)) ?? ()
+    }
+    let leftover: Vec<str> = Shared.with_mutex(e.state, { mut st => {
+        let out: Vec<str> = []
+        for k in st.turns.keys_view() {
+            out.push(k.clone())
+        }
+        for id in out.clone() {
+            let _ = st.turns.remove(id.clone())
+        }
+        out
+    } })
+    for id in leftover {
+        engine_set_thread_status(s, id, store.STATUS_IDLE)
+    }
+    let threads_running = s.list_threads() ?? []
+    for t in threads_running {
+        if t.status == store.STATUS_RUNNING {
+            engine_set_thread_status(s, t.id, store.STATUS_IDLE)
+        }
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        mobile.Manager.close(mut st.mobile)
+        st.shutdown_complete = true
+    } })
+    Engine.push_app_event(e, types.EngineEvent.ShutdownComplete)
+}
+
+pub fn Engine.dispatch_command(e: Engine, cmd: types.EngineCommand) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    match cmd {
+        .Subscribe { thread_id } => {
+            match (try { Engine.thread_detail(e, thread_id.clone())? }) {
+                .Ok(detail) => Engine.push_app_event(e, types.EngineEvent.Thread { detail: detail.clone() }),
+                .Err(err) => dispatch_engine_error(e, "subscribe", err),
+            }
+        }
+        .Unsubscribe { thread_id } => {
+            let _ = thread_id
+        }
+        .ListThreads => {
+            match (try { Engine.list_threads(e)? }) {
+                .Ok(threads) => Engine.push_app_event(e, types.EngineEvent.ThreadList { threads: threads.clone() }),
+                .Err(err) => dispatch_engine_error(e, "list_threads", err),
+            }
+        }
+        .GetThread { thread_id } => {
+            match (try { Engine.thread_detail(e, thread_id.clone())? }) {
+                .Ok(detail) => Engine.push_app_event(e, types.EngineEvent.Thread { detail: detail.clone() }),
+                .Err(err) => dispatch_engine_error(e, "get_thread", err),
+            }
+        }
+        .GetMessagePage { thread_id, before_seq } => {
+            match (try { Engine.message_page(e, thread_id.clone(), before_seq)? }) {
+                .Ok(pair) => Engine.push_app_event(e, types.EngineEvent.MessagePage { thread_id: thread_id.clone(), messages: pair.0.clone(), has_more: pair.1 }),
+                .Err(err) => dispatch_engine_error(e, "get_message_page", err),
+            }
+        }
+        .CreateThread { title, cwd, provider, model, create_worktree, branch, parent_thread_id } => {
+            let input = CreateThreadInput {
+                title: title.clone(),
+                cwd: cwd.clone(),
+                provider: .Some(provider),
+                model: model.clone(),
+                create_worktree,
+                branch: branch.clone(),
+                parent_thread_id: parent_thread_id.clone(),
+            }
+            match (try { Engine.create_thread(e, input.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "create_thread", err),
+            }
+        }
+        .UpdateThread { thread_id, title, provider, model, resolved } => {
+            let patch = UpdateThreadInput { title: title.clone(), provider, model: model.clone(), resolved, status: .None }
+            match (try { Engine.update_thread(e, thread_id.clone(), patch.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "update_thread", err),
+            }
+        }
+        .DeleteThread { thread_id } => {
+            match (try { Engine.delete_thread(e, thread_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "delete_thread", err),
+            }
+        }
+        .SendMessage { thread_id, content, provider, model, mentions, attachments, redirect_turn_id } => {
+            let input = SendMessageInput {
+                thread_id: thread_id.clone(),
+                content: content.clone(),
+                provider,
+                model: model.clone(),
+                mentions: mentions.clone(),
+                attachments: attachments.clone(),
+                redirect_turn_id: redirect_turn_id.clone(),
+            }
+            let _ = match (try { Engine.send_message(e, input.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "send_message", err),
+            }
+        }
+        .EditMessage { thread_id, message_id, content, provider, model, mentions, attachments, revert, checkpoint_id } => {
+            let input = EditMessageInput {
+                thread_id: thread_id.clone(),
+                message_id: message_id.clone(),
+                content: content.clone(),
+                provider,
+                model: model.clone(),
+                mentions: mentions.clone(),
+                attachments: attachments.clone(),
+                revert,
+                checkpoint_id: checkpoint_id.clone(),
+            }
+            let _ = match (try { Engine.edit_message(e, input.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "edit_message", err),
+            }
+        }
+        .CancelTurn { thread_id } => {
+            let _ = match (try { Engine.cancel_turn(e, thread_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "cancel_turn", err),
+            }
+        }
+        .AnswerQuestion { thread_id, question_id, reply } => {
+            let _ = match (try { Engine.answer_question(e, thread_id.clone(), question_id.clone(), reply.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "answer_question", err),
+            }
+        }
+        .GetQueue { thread_id } => {
+            match (try { Engine.get_queue(e, thread_id.clone())? }) {
+                .Ok(state) => Engine.push_app_event(e, types.EngineEvent.Queue { thread_id: thread_id.clone(), state: state.clone() }),
+                .Err(err) => dispatch_engine_error(e, "get_queue", err),
+            }
+        }
+        .ReorderQueue { thread_id, before, ids } => {
+            let _ = match (try { Engine.reorder_queue(e, thread_id.clone(), before.clone(), ids.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "reorder_queue", err),
+            }
+        }
+        .EditQueueItem { thread_id, item_id, content, provider, model } => {
+            let _ = match (try { Engine.edit_queue_item(e, thread_id.clone(), item_id.clone(), content.clone(), provider, model.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "edit_queue_item", err),
+            }
+        }
+        .DeleteQueueItem { thread_id, item_id } => {
+            let _ = match (try { Engine.delete_queue_item(e, thread_id.clone(), item_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "delete_queue_item", err),
+            }
+        }
+        .ClearQueue { thread_id } => {
+            let _ = match (try { Engine.clear_queue(e, thread_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "clear_queue", err),
+            }
+        }
+        .SendQueueItemNow { thread_id, item_id } => {
+            let _ = match (try { Engine.send_queue_item_now(e, thread_id.clone(), item_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "send_queue_item_now", err),
+            }
+        }
+        .ResumeQueue { thread_id } => {
+            let _ = match (try { Engine.resume_queue(e, thread_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "resume_queue", err),
+            }
+        }
+        .GetCheckpoint { thread_id } => {
+            let cp = Engine.get_checkpoint(e, thread_id.clone())
+            Engine.push_app_event(e, types.EngineEvent.Checkpoint { thread_id: thread_id.clone(), checkpoint: cp.clone() })
+        }
+        .RevertCheckpoint { thread_id, checkpoint_id } => {
+            let _ = match (try { Engine.revert_checkpoint(e, thread_id.clone(), checkpoint_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "revert_checkpoint", err),
+            }
+        }
+        .GetDiffSummary { thread_id } => {
+            match (try { Engine.diff_summary(e, thread_id.clone())? }) {
+                .Ok(summary) => Engine.push_app_event(e, types.EngineEvent.DiffSummary { thread_id: thread_id.clone(), summary: summary }),
+                .Err(err) => dispatch_engine_error(e, "diff_summary", err),
+            }
+        }
+        .GetDiffFiles { thread_id } => {
+            match (try { Engine.diff_files(e, thread_id.clone())? }) {
+                .Ok(response) => Engine.push_app_event(e, types.EngineEvent.DiffFiles { thread_id: thread_id.clone(), response: response.clone() }),
+                .Err(err) => dispatch_engine_error(e, "diff_files", err),
+            }
+        }
+        .QueryGitStatus { thread_id } => {
+            match (try { Engine.git_status(e, thread_id.clone())? }) {
+                .Ok(status) => Engine.push_app_event(e, types.EngineEvent.Git { thread_id: thread_id.clone(), status: status.clone() }),
+                .Err(err) => dispatch_engine_error(e, "git_status", err),
+            }
+        }
+        .SuggestGit { thread_id, kind, base } => {
+            match (try { Engine.suggest_git(e, thread_id.clone(), kind.clone(), base.clone())? }) {
+                .Ok(result) => Engine.push_app_event(e, types.EngineEvent.GitAction { thread_id: thread_id.clone(), result: result.clone() }),
+                .Err(err) => dispatch_engine_error(e, "suggest_git", err),
+            }
+        }
+        .CommitGit { thread_id, message, push } => {
+            let _ = match (try { Engine.commit_git(e, thread_id.clone(), message.clone(), push)? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "commit_git", err),
+            }
+        }
+        .PushGit { thread_id } => {
+            let _ = match (try { Engine.push_git(e, thread_id.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "push_git", err),
+            }
+        }
+        .CreateGitPr { thread_id, title, body, base } => {
+            let _ = match (try { Engine.create_git_pr(e, thread_id.clone(), title.clone(), body.clone(), base.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "create_git_pr", err),
+            }
+        }
+        .MergeGit { thread_id } => {
+            let _ = match (try { Engine.merge_git(e, thread_id.clone(), false, false, "")? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "merge_git", err),
+            }
+        }
+        .GetModels { cwd } => {
+            let result = Engine.get_models(e, cwd.clone())
+            Engine.push_app_event(e, types.EngineEvent.Models { models: result.0.clone(), fallback: result.1, fallback_providers: result.2.clone() })
+        }
+        .GetPrefs => {
+            match (try { Engine.get_prefs(e)? }) {
+                .Ok(prefs) => Engine.push_app_event(e, types.EngineEvent.Prefs { prefs: prefs.clone() }),
+                .Err(err) => dispatch_engine_error(e, "get_prefs", err),
+            }
+        }
+        .UpdatePrefs { patch } => {
+            let _ = match (try { Engine.update_prefs(e, patch.clone())? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "update_prefs", err),
+            }
+        }
+        .GetHandoffPreview { thread_id, provider } => {
+            match (try { Engine.get_handoff_preview(e, thread_id.clone(), provider)? }) {
+                .Ok(preview) => Engine.push_app_event(e, types.EngineEvent.Handoff { thread_id: thread_id.clone(), preview: preview.clone() }),
+                .Err(err) => dispatch_engine_error(e, "handoff_preview", err),
+            }
+        }
+        .GetUsage { refresh } => {
+            match (try { Engine.get_usage(e, refresh)? }) {
+                .Ok(providers) => Engine.push_app_event(e, types.EngineEvent.Usage { providers: providers.clone() }),
+                .Err(err) => dispatch_engine_error(e, "usage", err),
+            }
+        }
+        .GetCommands { thread_id, cwd, provider } => {
+            let commands = Engine.get_commands(e, thread_id.clone(), cwd.clone(), provider)
+            Engine.push_app_event(e, types.EngineEvent.Commands { thread_id: thread_id.clone(), commands: commands.clone() })
+        }
+        .GetProjects => {
+            match (try { Engine.list_projects(e)? }) {
+                .Ok(projects) => Engine.push_app_event(e, types.EngineEvent.Projects { projects: projects.clone() }),
+                .Err(err) => dispatch_engine_error(e, "projects", err),
+            }
+        }
+        .GetMobileStatus => {
+            let status = Engine.get_mobile_status(e)
+            let _ = status
+        }
+        .EnableMobile { mode } => {
+            let _ = match (try { Engine.enable_mobile(e, mode)? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "enable_mobile", err),
+            }
+        }
+        .DisableMobile => {
+            let _ = Engine.disable_mobile(e)
+        }
+        .PairMobile => {
+            let _ = match (try { Engine.pair_mobile(e)? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "pair_mobile", err),
+            }
+        }
+        .RotateMobileToken => {
+            let _ = match (try { Engine.rotate_mobile_token(e, true)? }) {
+                .Ok(_) => (),
+                .Err(err) => dispatch_engine_error(e, "rotate_mobile_token", err),
+            }
+        }
+        .Shutdown => {
+            Engine.shutdown(e)
+        }
+    }
+}

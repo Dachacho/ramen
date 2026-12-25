@@ -1,0 +1,495 @@
+namespace app
+
+// EngineEvent -> State reducer tests. Pure: no engine, services or clocks.
+
+priv fn ctst_thread(id: str, title: str, updated: i64) -> types.Thread {
+    types.Thread {
+        id: id.clone(),
+        title: title.clone(),
+        cwd: "/dev/repo",
+        active_provider: types.ProviderKind.Opencode,
+        active_model: "opencode-go/deepseek-v4.1-flash",
+        status: "idle",
+        created_at: updated - 1000,
+        updated_at: updated,
+    }
+}
+
+priv fn ctst_summary(thread: types.Thread) -> types.ThreadSummary {
+    types.ThreadSummary { thread: thread.clone(), pending_question: .None }
+}
+
+priv fn ctst_msg(id: str, seq: i64, role: types.MessageRole, content: str) -> types.Message {
+    types.Message { id: id.clone(), thread_id: "th1", seq, role, content: content.clone() }
+}
+
+test "ThreadList selects the first open thread and keeps an existing selection" {
+    let s = State {}
+    let a = ctst_thread("th1", "One", 100)
+    let b = ctst_thread("th2", "Two", 200)
+    apply_engine_event(mut s, types.EngineEvent.ThreadList { threads: [ctst_summary(a.clone()), ctst_summary(b.clone())] })
+    assert s.selected_thread_id == "th1"
+    assert s.outbox.len() == 4
+    match s.outbox[0] { .Subscribe { thread_id } => assert thread_id == "th1", _ => assert false }
+    assert s.thread is .Some(t) && t.title == "One"
+    s.outbox.clear()
+
+    let keep = State {}
+    keep.selected_thread_id = "th2"
+    apply_engine_event(mut keep, types.EngineEvent.ThreadList { threads: [ctst_summary(a), ctst_summary(b)] })
+    assert keep.selected_thread_id == "th2"
+    assert keep.outbox.len() == 0
+
+    let empty = State {}
+    apply_engine_event(mut empty, types.EngineEvent.ThreadList { threads: [] })
+    assert empty.selected_thread_id.is_empty() && empty.outbox.len() == 0
+}
+
+test "Thread detail hydrates messages children live snapshot checkpoint queue question and usage" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.now_ms = 500
+    let th = ctst_thread("th1", "Ramen rewrite", 400)
+    let child = ctst_thread("child1", "Child task", 410)
+    let q = types.PendingQuestion {
+        id: "q1",
+        thread_id: "th1",
+        questions: [types.QuestionItem { question: "Pick", options: ["A", "B"], is_multi_select: false }],
+    }
+    let snap = types.ActiveTurnSnapshot {
+        mirrored: false,
+        text: "streamed",
+        thought: "thinking",
+        tools: [types.ActiveTool { id: "t1", name: "shell", status: "running", summary: "ls" }],
+        subagents: [types.ActiveSubagent { task_id: "task1", child_thread_id: "child1", title: "Child task", status: "running" }],
+        provider: .Some(types.ProviderKind.Acp),
+        model: "gemini-4-neon-high",
+        turn_id: "turn1",
+        seq: 9,
+        started_at: 300,
+    }
+    let detail = types.ThreadDetail {
+        thread: th.clone(),
+        messages: [
+            ctst_msg("m1", 10, types.MessageRole.User, "hello"),
+            ctst_msg("m2", 11, types.MessageRole.Assistant, "world"),
+        ],
+        has_more: true,
+        children: [child.clone()],
+        active_turn: .Some(snap),
+        checkpoint: .Some(types.CheckpointSummary { id: "cp1", seq: 10, count: 1, paths: ["a.blood"], undo: false, pending: false, notice: "", excluded: false }),
+        pending_question: .Some(q),
+        queue: [types.QueueItem { id: "qitem1", content: "later" }],
+        queue_paused: true,
+        usage: .Some(types.UsageInfo { total_tokens: 1234, context_used: 100, context_size: 200 }),
+        worktree_missing: true,
+    }
+    apply_engine_event(mut s, types.EngineEvent.Thread { detail: detail.clone() })
+    assert s.detail_loaded && s.selected_thread_id == "th1"
+    assert s.thread is .Some(t) && t.title == "Ramen rewrite"
+    assert s.selected_provider == types.ProviderKind.Opencode && s.selected_model == "opencode-go/deepseek-v4.1-flash"
+    assert s.messages.len() == 2 && s.messages[1].content == "world"
+    assert s.has_more && s.children.len() == 1 && s.worktree_missing
+    assert s.checkpoint is .Some(cp) && cp.id == "cp1"
+    assert current_question(s) is .Some(qq) && qq.id == "q1"
+    assert s.question_answers.len() == 1
+    let qs = queue_for(s, "th1")
+    assert qs.items.len() == 1 && qs.paused
+    assert s.usage_info is .Some(u) && u.total_tokens == 1234
+    let live = match live_turn_for(s, "th1") { .Some(l) => l, .None => LiveTurn {} }
+    assert live.running && live.turn_id == "turn1" && live.text == "streamed" && live.thought == "thinking"
+    assert live.provider == .Some(types.ProviderKind.Acp) && live.model == "gemini-4-neon-high"
+    assert live.tools.len() == 1 && live.subagents.len() == 1 && live.seq == 9 && live.started_at == 300
+
+    // Child detail is stored separately for the subagent drawer.
+    s.selected_subagent = "child1"
+    let child_detail = types.ThreadDetail {
+        thread: child.clone(),
+        messages: [ctst_msg("cm1", 1, types.MessageRole.User, "child")],
+        has_more: false,
+        ..types.ThreadDetail {}
+    }
+    apply_engine_event(mut s, types.EngineEvent.Thread { detail: child_detail.clone() })
+    assert s.subagent_detail is .Some(cd) && cd.thread.id == "child1" && cd.messages.len() == 1
+    assert s.selected_thread_id == "th1"
+
+    // A fresh detail without an active turn clears the streaming cache.
+    let idle = detail.clone()
+    idle.active_turn = .None
+    idle.pending_question = .None
+    apply_engine_event(mut s, types.EngineEvent.Thread { detail: idle })
+    assert live_turn_for(s, "th1") is .None
+    assert current_question(s) is .None
+}
+
+test "MessagePage prepends older history and clears loading" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.messages = [
+        ctst_msg("m10", 10, types.MessageRole.User, "ten"),
+        ctst_msg("m11", 11, types.MessageRole.Assistant, "eleven"),
+    ]
+    s.has_more = true
+    update(mut s, Msg.LoadEarlier)
+    assert s.loading_earlier
+    match s.outbox[0] {
+        .GetMessagePage { thread_id, before_seq } => assert thread_id == "th1" && before_seq == 10,
+        _ => assert false,
+    }
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.MessagePage {
+        thread_id: "th1",
+        messages: [
+            ctst_msg("m8", 8, types.MessageRole.User, "eight"),
+            ctst_msg("m9", 9, types.MessageRole.Assistant, "nine"),
+        ],
+        has_more: false,
+    })
+    assert s.messages.len() == 4 && s.messages[0].seq == 8 && s.messages[3].seq == 11
+    assert !s.has_more && !s.loading_earlier
+    update(mut s, Msg.LoadEarlier)
+    assert s.outbox.len() == 0
+
+    // MessagePage for the child transcript updates subagent_detail.
+    s.selected_subagent = "child1"
+    s.subagent_detail = .Some(types.ThreadDetail {
+        thread: ctst_thread("child1", "Child", 1),
+        messages: [ctst_msg("cm5", 5, types.MessageRole.User, "five")],
+        has_more: true,
+        ..types.ThreadDetail {}
+    })
+    apply_engine_event(mut s, types.EngineEvent.MessagePage {
+        thread_id: "child1",
+        messages: [ctst_msg("cm4", 4, types.MessageRole.User, "four")],
+        has_more: false,
+    })
+    assert s.subagent_detail is .Some(cd) && cd.messages.len() == 2 && !cd.has_more
+}
+
+test "ThreadChanged updates summaries and children while ThreadDeleted falls back" {
+    let s = State {}
+    let a = ctst_thread("th1", "One", 100)
+    let b = ctst_thread("th2", "Two", 200)
+    s.threads = [ctst_summary(a.clone()), ctst_summary(b.clone())]
+    s.selected_thread_id = "th1"
+    s.thread = .Some(a.clone())
+
+    let renamed = a.clone()
+    renamed.title = "One renamed"
+    renamed.resolved = true
+    renamed.updated_at = 999
+    apply_engine_event(mut s, types.EngineEvent.ThreadChanged { thread: renamed })
+    assert s.thread is .Some(t) && t.title == "One renamed"
+    assert s.threads[0].thread.title == "One renamed" && s.threads[0].thread.resolved
+
+    let child = ctst_thread("child1", "Child", 500)
+    child.parent_thread_id = .Some("th1")
+    s.children = [child.clone()]
+    let child2 = child.clone()
+    child2.title = "Child updated"
+    apply_engine_event(mut s, types.EngineEvent.ThreadChanged { thread: child2 })
+    assert s.children[0].title == "Child updated"
+    assert s.threads.len() == 2
+
+    // Stream cache, queue and question entries are cleaned up on delete.
+    s.live_turns = [LiveTurn { thread_id: "th1", running: true, started_at: 1 }]
+    s.queues = [ThreadQueue { thread_id: "th1", state: types.QueueState { items: [types.QueueItem { id: "q" }], paused: false } }]
+    s.pending_questions = [types.PendingQuestion { id: "q1", thread_id: "th1", questions: [types.QuestionItem { question: "?", options: ["A"] }] }]
+    apply_engine_event(mut s, types.EngineEvent.ThreadDeleted { thread_id: "th1" })
+    assert s.selected_thread_id == "th2"
+    assert s.thread is .Some(t) && t.id == "th2"
+    assert live_turn_for(s, "th1") is .None
+    assert queue_for(s, "th1").items.len() == 0
+    assert pending_question_for(s, "th1") is .None
+    assert s.threads.len() == 1
+
+    // Deleting the last thread returns to a draft.
+    apply_engine_event(mut s, types.EngineEvent.ThreadDeleted { thread_id: "th2" })
+    assert s.drafting && s.selected_thread_id.is_empty() && s.threads.len() == 0
+}
+
+test "stream events apply user echo, deltas, tools, subagents, usage and terminal state" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.threads = [ctst_summary(ctst_thread("th1", "One", 100))]
+    s.thread = .Some(ctst_thread("th1", "One", 100))
+    s.now_ms = 1000
+
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.UserMessage,
+        thread_id: "th1",
+        turn_id: "turn1",
+        tool_id: "um1",
+        text: "hello",
+        attachments: [types.AttachmentMeta { id: "a1", name: "a.png", mime_type: "image/png", url: "/u" }],
+        ..types.StreamEvent {}
+    } })
+    assert s.messages.len() == 1 && s.messages[0].role == types.MessageRole.User && s.messages[0].attachments.len() == 1
+    assert live_turn_for(s, "th1") is .Some(live) && live.turn_id == "turn1" && live.running
+
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.TextDelta, thread_id: "th1", turn_id: "turn1", text: "Hel", offset: 0,
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.TextDelta, thread_id: "th1", turn_id: "turn1", text: "lo", offset: 3,
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.TextDelta, thread_id: "th1", turn_id: "turn1", text: "lo", offset: 3,
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.ThoughtDelta, thread_id: "th1", turn_id: "turn1", text: "hmm",
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.ToolStart, thread_id: "th1", turn_id: "turn1", tool_id: "t1", tool_name: "read_file",
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.ToolEnd, thread_id: "th1", turn_id: "turn1", tool_id: "t1", tool_name: "read_file", status: "done", summary: "42 lines",
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.SubagentUpdate, thread_id: "th1", turn_id: "turn1", tool_id: "task1", child_thread_id: "child1", tool_name: "Explore", status: "running", summary: "working", started_at: 700,
+        subagent_tool: .Some(types.SubagentToolUpdate { id: "st1", name: "grep", status: "running", summary: "x" }),
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.ChildSession, thread_id: "th1", tool_id: "task2", child_thread_id: "child2", tool_name: "Native child",
+        ..types.StreamEvent {}
+    } })
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.UsageUpdate, thread_id: "th1", usage: .Some(types.UsageInfo { total_tokens: 55, context_used: 10, context_size: 100 }),
+        ..types.StreamEvent {}
+    } })
+    let live = match live_turn_for(s, "th1") { .Some(l) => l, .None => LiveTurn {} }
+    assert live.text == "Hello" && live.thought == "hmm"
+    assert live.tools.len() == 1 && live.tools[0].status == "done" && live.tools[0].output == "42 lines"
+    assert live.subagents.len() == 2
+    assert live.subagents[0].task_id == "task1" && live.subagents[0].child_thread_id == "child1" && live.subagents[0].tools.len() == 1
+    assert live.subagents[1].child_thread_id == "child2"
+    assert live.usage is .Some(u) && u.total_tokens == 55
+    assert s.usage_info is .Some(u2) && u2.total_tokens == 55
+
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.Done, thread_id: "th1", turn_id: "turn1", status: "done",
+        ..types.StreamEvent {}
+    } })
+    assert live_turn_for(s, "th1") is .Some(done) && !done.running && done.status == "done"
+    assert s.outbox.len() == 2
+    match s.outbox[0] { .GetThread { thread_id } => assert thread_id == "th1", _ => assert false }
+    match s.outbox[1] { .GetCheckpoint { thread_id } => assert thread_id == "th1", _ => assert false }
+
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.Error, thread_id: "th1", turn_id: "turn2", error: "boom",
+        ..types.StreamEvent {}
+    } })
+    assert live_turn_for(s, "th1") is .Some(err) && !err.running && err.error == "boom"
+    assert s.toast == "boom"
+    assert s.outbox.len() == 1 && s.outbox[0] is .GetThread { .. }
+}
+
+test "stream snapshot, question, queue and background terminal events" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.threads = [ctst_summary(ctst_thread("th1", "One", 100)), ctst_summary(ctst_thread("th2", "Two", 90))]
+    s.live_turns = [LiveTurn { thread_id: "th1", running: true, started_at: 1 }]
+
+    // Question arrives and resolves.
+    let q = types.PendingQuestion { id: "q1", thread_id: "th1", questions: [types.QuestionItem { question: "Pick", options: ["X"] }] };
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.Question, thread_id: "th1", question: .Some(q),
+        ..types.StreamEvent {}
+    } })
+    assert current_question(s) is .Some(qq) && qq.id == "q1"
+    assert s.threads[0].pending_question is .Some(_)
+    assert s.question_answers.len() == 1
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.QuestionResolved, thread_id: "th1", tool_id: "q1",
+        ..types.StreamEvent {}
+    } })
+    assert current_question(s) is .None
+    assert s.threads[0].pending_question is .None
+    assert s.question_answers.len() == 0
+
+    // Queue update event.
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.QueueUpdated, thread_id: "th1", queue: .Some(types.QueueState { items: [types.QueueItem { id: "i1", content: "q" }], paused: true }),
+        ..types.StreamEvent {}
+    } })
+    let qs = queue_for(s, "th1")
+    assert qs.items.len() == 1 && qs.paused
+
+    // SnapshotRequired clears live cache and refreshes.
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.SnapshotRequired, thread_id: "th1", summary: "edit",
+        ..types.StreamEvent {}
+    } })
+    assert live_turn_for(s, "th1") is .None
+    assert s.outbox.len() == 1 && s.outbox[0] is .GetThread { .. }
+
+    // Background thread streams into its own live cache and refreshes the list on terminal.
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.TextDelta, thread_id: "th2", turn_id: "t2", text: "bg",
+        ..types.StreamEvent {}
+    } })
+    assert live_turn_for(s, "th2") is .Some(bg) && bg.text == "bg" && bg.running
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.Done, thread_id: "th2", turn_id: "t2", status: "done",
+        ..types.StreamEvent {}
+    } })
+    assert live_turn_for(s, "th2") is .Some(bg2) && !bg2.running
+    assert s.outbox.len() == 1 && s.outbox[0] is .ListThreads
+
+    // ThreadUpdated event refreshes the selected thread.
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.Stream { event: types.StreamEvent {
+        r#type: types.EventType.ThreadUpdated, thread_id: "th1", summary: "Renamed",
+        ..types.StreamEvent {}
+    } })
+    assert s.outbox.len() == 1 && s.outbox[0] is .GetThread { .. }
+}
+
+test "models, prefs, handoff, usage, commands, projects, mobile and errors reduce into state" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.thread = .Some(ctst_thread("th1", "One", 100))
+    apply_engine_event(mut s, types.EngineEvent.Models {
+        models: [
+            types.ModelInfo { provider: types.ProviderKind.Acp, id: "gemini-4-neon-high", label: "Gemini" },
+            types.ModelInfo { provider: types.ProviderKind.Opencode, id: "flash", label: "Flash" },
+        ],
+        fallback: true,
+        fallback_providers: ["codex"],
+    })
+    assert s.models.len() == 2 && s.models_loaded && s.models_fallback
+    assert s.fallback_providers == ["codex"]
+    assert s.selected_provider == types.ProviderKind.Acp && s.selected_model == "gemini-4-neon-high"
+
+    apply_engine_event(mut s, types.EngineEvent.Prefs { prefs: types.Prefs {
+        pinned_models: ["acp::gemini-4-neon-high"],
+        default_delegate_provider: "opencode",
+        default_delegate_model: "flash",
+        git_provider: "",
+        git_model: "",
+    } })
+    assert s.pinned_models == ["acp::gemini-4-neon-high"]
+    assert s.prefs.default_delegate_provider == "opencode"
+
+    apply_engine_event(mut s, types.EngineEvent.Handoff {
+        thread_id: "th1",
+        preview: types.HandoffPreview { provider: types.ProviderKind.Opencode, active_provider: types.ProviderKind.Acp, handoff: types.HandoffReport { total: 2, included: 2, approx_tokens: 20, ..types.HandoffReport {} } },
+    })
+    assert s.handoff is .Some(h) && h.handoff.included == 2
+    apply_engine_event(mut s, types.EngineEvent.Handoff {
+        thread_id: "other",
+        preview: types.HandoffPreview { provider: types.ProviderKind.Acp },
+    })
+    assert s.handoff is .Some(h2) && h2.provider == types.ProviderKind.Opencode
+
+    apply_engine_event(mut s, types.EngineEvent.Usage { providers: [
+        types.ProviderUsageEntry { name: types.ProviderKind.Acp, summary: types.ProviderUsage { today: types.UsageBucket { turns: 2, total_tokens: 50 } } },
+    ] })
+    assert s.usage.len() == 1 && s.usage[0].summary.today.turns == 2
+
+    apply_engine_event(mut s, types.EngineEvent.Commands { thread_id: "th1", commands: [
+        types.CommandInfo { name: "plan", description: "Plan", kind: "acp" },
+    ] })
+    assert s.commands.len() == 1 && s.commands[0].name == "plan"
+    apply_engine_event(mut s, types.EngineEvent.Commands { thread_id: "other", commands: [] })
+    assert s.commands.len() == 1
+
+    apply_engine_event(mut s, types.EngineEvent.Projects { projects: [
+        types.ProjectEntry { path: "/dev/repo", name: "repo", recent: true, is_git: true },
+    ] })
+    assert s.projects.len() == 1
+
+    apply_engine_event(mut s, types.EngineEvent.Mobile { status: types.MobileStatus { enabled: true, mode: types.MobileMode.Lan, url: "http://x", ..types.MobileStatus {} } })
+    assert s.mobile_loaded && s.mobile.enabled && s.mobile.mode == types.MobileMode.Lan
+
+    apply_engine_event(mut s, types.EngineEvent.Error { context: "send_message", message: "bad" })
+    assert s.error == "send_message" && s.toast.contains("bad")
+    apply_engine_event(mut s, types.EngineEvent.ShutdownComplete)
+    assert s.quit_requested
+}
+
+test "checkpoint, diff, git and git actions update the drawers state" {
+    let s = State {}
+    s.selected_thread_id = "th1"
+    s.now_ms = 1000
+    s.pending_questions = [types.PendingQuestion { id: "old", thread_id: "th1", questions: [] }]
+    apply_engine_event(mut s, types.EngineEvent.Checkpoint {
+        thread_id: "th1",
+        checkpoint: .Some(types.CheckpointSummary { id: "cp1", seq: 2, count: 2, paths: ["a"], ..types.CheckpointSummary {} }),
+    })
+    assert s.checkpoint is .Some(cp) && cp.id == "cp1" && !s.checkpoint_dismissed
+
+    apply_engine_event(mut s, types.EngineEvent.DiffSummary { thread_id: "th1", summary: types.DiffSummary { added: 10, deleted: 3, truncated: false } })
+    assert s.diff_summary is .Some(sum) && sum.added == 10
+    apply_engine_event(mut s, types.EngineEvent.DiffFiles { thread_id: "th1", response: types.DiffResponse {
+        files: [types.DiffFile { path: "a.blood", added: 2, deleted: 1, patch: "+x\n-y\n" }],
+        truncated: true,
+    } })
+    assert s.diff_loaded && s.diff_truncated && s.diff_files.len() == 1
+    assert s.mention_files == ["a.blood"]
+
+    apply_engine_event(mut s, types.EngineEvent.Git { thread_id: "th1", status: types.GitStatus {
+        is_git: true, branch: "feat/x", base_branch: "main", dirty: true, suggested_message: "feat: x",
+        ..types.GitStatus {}
+    } })
+    assert s.git_status is .Some(st) && st.dirty
+    assert s.git_base == "main" && s.git_message == "feat: x"
+
+    s.outbox.clear()
+    apply_engine_event(mut s, types.EngineEvent.GitAction { thread_id: "th1", result: types.GitActionResult { ok: true, action: "suggest_pr", title: "PR title", body: "PR body" } })
+    assert s.git_title == "PR title" && s.git_body == "PR body"
+    assert s.outbox.len() == 0
+    apply_engine_event(mut s, types.EngineEvent.GitAction { thread_id: "th1", result: types.GitActionResult { ok: true, action: "suggest_commit", message: "fix: y" } })
+    assert s.git_message == "fix: y" && s.outbox.len() == 0
+    apply_engine_event(mut s, types.EngineEvent.GitAction { thread_id: "th1", result: types.GitActionResult { ok: true, action: "commit", commit: "abc" } })
+    assert s.outbox.len() == 3
+    match s.outbox[0] { .GetDiffSummary { .. } => (), _ => assert false }
+    match s.outbox[1] { .GetDiffFiles { .. } => (), _ => assert false }
+    match s.outbox[2] { .QueryGitStatus { .. } => (), _ => assert false }
+
+    apply_engine_event(mut s, types.EngineEvent.Queue { thread_id: "th1", state: types.QueueState { items: [], paused: true } })
+    assert queue_for(s, "th1").paused
+    apply_engine_event(mut s, types.EngineEvent.Checkpoint { thread_id: "other", checkpoint: .None })
+    assert s.checkpoint is .Some(_)
+}
+
+test "apply_text_delta handles offset replay, gaps and utf16 surrogate units" {
+    assert apply_text_delta("", "hi", 0) == "hi"
+    assert apply_text_delta("hi", "!", 2) == "hi!"
+    assert apply_text_delta("hi!", "!", 2) == "hi!"
+    assert apply_text_delta("hi", "world", 10) == "hiworld"
+    assert apply_text_delta("x", "", 0) == "x"
+    let emoji = "😀"
+    let one = apply_text_delta("", emoji, 0)
+    assert one == "😀"
+    let two = apply_text_delta(one, "a", 2)
+    assert two == "😀a"
+}
+
+test "selection changes clear stale thread-local UI and request commands" {
+    let s = State {}
+    s.drafting = true
+    s.composer_text = "draft text"
+    s.attachments = [PendingAttachment { id: "a1", name: "a.png", mime_type: "image/png", data: "x" }]
+    s.editing = .Some(EditDraft { message_id: "m1", content: "old" })
+    s.drawer_open = true
+    s.modal = .MobilePairing
+    s.model_picker_open = true
+    s.pending_questions = [types.PendingQuestion { id: "q1", thread_id: "old", questions: [] }]
+    update(mut s, Msg.SelectThread("th1"))
+    assert !s.drafting && s.selected_thread_id == "th1"
+    assert s.composer_text.is_empty() && s.attachments.len() == 0 && s.editing is .None
+    assert s.model_picker_open == false && s.modal == ModalKind.NoModal
+    assert s.detail_loaded == false && s.messages.len() == 0
+}

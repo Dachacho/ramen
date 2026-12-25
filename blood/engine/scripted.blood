@@ -1,0 +1,475 @@
+namespace engine
+
+// Dev-only deterministic "scripted" provider used by the Playwright E2E
+// harness (gated by EngineOptions.scripted_enabled / --e2e-scripted). It
+// mirrors the prompt triggers from e2e/server/main.go so the existing browser
+// specs can exercise the real Blood HTTP/SSE/engine stack without external
+// agent CLIs.
+
+priv const SCRIPTED_TOKEN_DELAY_MS: i64 = 15
+
+priv fn scripted_after_prefix(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) {
+        text[prefix.len()..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+priv fn scripted_user_prompt(raw: str) -> str {
+    let tag = "</context_handoff>"
+    let trimmed = match (try { std.text.rfind(raw, tag)? }) {
+        .Ok(idx) => raw[idx + tag.len()..raw.len()].clone(),
+        .Err(_) => raw.clone(),
+    }
+    trimmed.trim().clone()
+}
+
+priv fn scripted_turn_cancelled(e: Engine, thread_id: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            return true
+        }
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(t) => t.cancelled,
+            .None => true,
+        }
+    } })
+}
+
+priv fn scripted_pause(ms: i64) needs { std.tasks.Tasks } {
+    let _ = std.tasks.sleep(std.time.millis(ms)) ?? ()
+}
+
+priv fn scripted_hold_released(e: Engine, key: str) -> bool {
+    Shared.with_mutex(e.state, { mut st => contains_str(st.scripted_released.clone(), key.clone()) })
+}
+
+priv fn scripted_session_id(e: Engine, current: str) -> str {
+    let trimmed = current.trim().clone()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    Shared.with_mutex(e.state, { mut st => {
+        st.next_id += 1
+        let out = "mock-session-"
+        std.text.push_u64(mut out, st.next_id)
+        out
+    } })
+}
+
+priv fn scripted_stream(
+    e: Engine,
+    thread_id: str,
+    tokens: Vec<str>,
+    emit: (types.StreamEvent) -> (),
+) -> str needs { std.tasks.Tasks } fails { types.ProviderError } {
+    let out = ""
+    for tok in tokens {
+        if scripted_turn_cancelled(e, thread_id) {
+            fail types.ProviderError.new(.Cancelled, "cancelled")
+        }
+        scripted_pause(SCRIPTED_TOKEN_DELAY_MS)
+        if scripted_turn_cancelled(e, thread_id) {
+            fail types.ProviderError.new(.Cancelled, "cancelled")
+        }
+        emit(types.StreamEvent {
+            r#type: types.EventType.TextDelta,
+            thread_id: thread_id.clone(),
+            text: tok.clone(),
+            ..types.StreamEvent {}
+        })
+        out.push(tok)
+    }
+    out
+}
+
+priv fn scripted_wait_hold(
+    e: Engine,
+    thread_id: str,
+    key: str,
+) needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } fails { types.ProviderError } {
+    while !scripted_hold_released(e, key) {
+        if scripted_turn_cancelled(e, thread_id) {
+            fail types.ProviderError.new(.Cancelled, "cancelled")
+        }
+        // Let queued work on other threads run while this turn is parked.
+        if Engine.run_next_job(e) {
+            continue
+        }
+        scripted_pause(4)
+    }
+}
+
+priv fn scripted_task_add_waiter(e: Engine, task_id: str) {
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(t) => {
+                let mut_t = t.clone()
+                mut_t.waiters += 1
+                st.tasks.insert(task_id.clone(), move mut_t)
+            }
+            .None => ()
+        }
+    } })
+}
+
+/// Waits for a delegated task inside the scripted provider without blocking
+/// the engine's single worker: the child turn job is executed inline while
+/// the parent turn waits, then the task is retired exactly like wait_tasks.
+priv fn scripted_wait_task(
+    e: Engine,
+    parent_thread_id: str,
+    task_id: str,
+) -> DelegateStatus
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } {
+    scripted_task_add_waiter(e, task_id.clone())
+    let limit = Shared.with_mutex(e.state, { mut st => st.task_wait_limit_ms })
+    let deadline = now_ms() + limit
+    let mut_timed_out = false
+    loop {
+        let status_now: Option<str> = Shared.with_mutex(e.state, { mut st => {
+            match st.tasks.get_cloned_str(task_id.clone()) {
+                .Some(t) => Option.Some(t.status.clone()),
+                .None => Option<str>.None,
+            }
+        } })
+        match status_now {
+            .Some(s) => if s != "running" { break },
+            .None => break,
+        }
+        if Engine.is_closed(e) {
+            break
+        }
+        if limit > 0 && now_ms() >= deadline {
+            mut_timed_out = true
+            break
+        }
+        if Engine.run_next_job(e) {
+            continue
+        }
+        scripted_pause(2)
+    }
+    let _ = parent_thread_id
+    Shared.with_mutex(e.state, { mut st => {
+        match st.tasks.get_cloned_str(task_id.clone()) {
+            .Some(task) => {
+                let mut_t = task.clone()
+                if mut_t.waiters > 0 {
+                    mut_t.waiters -= 1
+                }
+                let terminal = task.status != "running"
+                if terminal {
+                    mut_t.delivered = true
+                }
+                let status = DelegateStatus {
+                    task_id: task.id.clone(),
+                    child_thread_id: task.child_thread_id.clone(),
+                    status: task.status.clone(),
+                    summary: task.summary.clone(),
+                    error: task.error.clone(),
+                    provider: Option.Some(task.provider),
+                    model: task.model.clone(),
+                    wait_timed_out: mut_timed_out && !terminal,
+                    next: if !terminal { WAKE_NEXT.clone() } else { "" },
+                }
+                st.tasks.insert(task_id.clone(), move mut_t)
+                status
+            }
+            .None => DelegateStatus {
+                task_id: task_id.clone(),
+                status: "error",
+                error: "task not found",
+                ..DelegateStatus {}
+            },
+        }
+    } })
+}
+
+priv fn scripted_ask(
+    e: Engine,
+    thread_id: str,
+    question: str,
+) -> types.QuestionReply
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } fails { types.ProviderError } {
+    let item = types.QuestionItem {
+        question: question.clone(),
+        options: ["Alpha", "Beta"],
+        is_multi_select: false,
+    }
+    let res: Result<types.QuestionReply, EngineError> = try {
+        Result.Ok(Engine.ask_question_mcp(e, thread_id.clone(), [item])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(reply) => reply,
+        .Err(err) => fail types.ProviderError.other(err.message()),
+    }
+}
+
+priv fn scripted_delegate(
+    e: Engine,
+    thread_id: str,
+    provider: types.ProviderKind,
+    cwd: str,
+    title: str,
+    child_prompt: str,
+    wait: bool,
+) -> DelegateStatus
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } fails { types.ProviderError } {
+    let req = DelegateRequest {
+        parent_thread_id: thread_id.clone(),
+        title: title.clone(),
+        task: child_prompt.clone(),
+        provider: provider.wire(),
+        model: "mock-model",
+        cwd: cwd.clone(),
+        wait: false,
+    }
+    let res: Result<DelegateStatus, EngineError> = try {
+        Result.Ok(Engine.delegate_task(e, req)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let status = match res {
+        .Ok(v) => v,
+        .Err(err) => fail types.ProviderError.other(err.message()),
+    }
+    if !wait {
+        return status
+    }
+    scripted_wait_task(e, thread_id.clone(), status.task_id)
+}
+
+pub fn scripted_send(
+    e: Engine,
+    provider: types.ProviderKind,
+    params: types.SendParams,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net,
+        std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db,
+    } fails { types.ProviderError } {
+    let thread_id = params.thread_id.clone()
+    let session_id = scripted_session_id(e, params.session_id.clone())
+    let prompt = scripted_user_prompt(params.prompt.clone())
+
+    if prompt.starts_with("SLOW:") {
+        let out = scripted_stream(e, thread_id.clone(), ["Working ", "slowly ", "on ", "it"], emit)?
+        let _ = out
+        while !scripted_turn_cancelled(e, thread_id) {
+            // Keep the single engine worker responsive to other threads.
+            if Engine.run_next_job(e) {
+                continue
+            }
+            scripted_pause(4)
+        }
+        fail types.ProviderError.new(.Cancelled, "cancelled")
+    }
+
+    if prompt.starts_with("HOLD_ERROR:") || prompt.starts_with("HOLD:") {
+        let is_error = prompt.starts_with("HOLD_ERROR:")
+        let raw_key = if is_error {
+            scripted_after_prefix(prompt.clone(), "HOLD_ERROR:")
+        } else {
+            scripted_after_prefix(prompt.clone(), "HOLD:")
+        }
+        let key = raw_key.trim().clone()
+        let mut_out = scripted_stream(e, thread_id.clone(), ["Holding ", key.clone()], emit)?
+        scripted_wait_hold(e, thread_id.clone(), key.clone())?
+        if is_error {
+            fail types.ProviderError.other("simulated boom")
+        }
+        let tail = scripted_stream(e, thread_id.clone(), [" released"], emit)?
+        mut_out.push(tail)
+        return types.SendResult { session_id, final_text: mut_out, tool_summaries: [] }
+    }
+
+    if prompt.starts_with("ASK:") {
+        let q0 = scripted_after_prefix(prompt.clone(), "ASK:").trim().clone()
+        let question = if q0.is_empty() { "Pick an option" } else { q0 }
+        let reply = scripted_ask(e, thread_id.clone(), question)?
+        if reply.cancelled {
+            let out = scripted_stream(e, thread_id.clone(), ["Question cancelled"], emit)?
+            return types.SendResult { session_id, final_text: out, tool_summaries: [] }
+        }
+        let choice = ""
+        if reply.answers.len() > 0 {
+            let ans = reply.answers[0].clone()
+            if ans.selected.len() > 0 {
+                let first = true
+                for sel in ans.selected {
+                    if !first {
+                        choice.push(", ")
+                    }
+                    choice.push(sel)
+                    first = false
+                }
+            } else {
+                choice.push(ans.other.clone())
+            }
+        }
+        let out = scripted_stream(e, thread_id.clone(), ["Answered: ", choice], emit)?
+        return types.SendResult { session_id, final_text: out, tool_summaries: [] }
+    }
+
+    if prompt.starts_with("ERROR:") {
+        let m0 = scripted_after_prefix(prompt.clone(), "ERROR:").trim().clone()
+        let message = if m0.is_empty() { "mock provider failure" } else { m0 }
+        let _ = scripted_stream(e, thread_id.clone(), ["Starting "], emit)?
+        fail types.ProviderError.other(message)
+    }
+
+    if prompt.starts_with("TOOLFAIL:") {
+        let d0 = scripted_after_prefix(prompt.clone(), "TOOLFAIL:").trim().clone()
+        let detail = if d0.is_empty() { "rg missing" } else { d0 }
+        emit(types.StreamEvent {
+            r#type: types.EventType.ToolStart,
+            thread_id: thread_id.clone(),
+            tool_id: "call-fail",
+            tool_name: "bash",
+            status: "running",
+            summary: detail.clone(),
+            ..types.StreamEvent {}
+        })
+        emit(types.StreamEvent {
+            r#type: types.EventType.ToolEnd,
+            thread_id: thread_id.clone(),
+            tool_id: "call-fail",
+            tool_name: "bash",
+            status: "failed",
+            summary: "exit status 1",
+            ..types.StreamEvent {}
+        })
+        let out = scripted_stream(e, thread_id.clone(), ["Recovered ", "after ", "the tool error."], emit)?
+        let summary = "bash: "
+        summary.push(detail)
+        return types.SendResult {
+            session_id,
+            final_text: out,
+            tool_summaries: [summary],
+        }
+    }
+
+    if prompt.starts_with("DELEGATE:") {
+        let task = scripted_after_prefix(prompt.clone(), "DELEGATE:").trim().clone()
+        emit(types.StreamEvent {
+            r#type: types.EventType.ToolStart,
+            thread_id: thread_id.clone(),
+            tool_id: "call-delegate",
+            tool_name: "delegate_task",
+            status: "running",
+            ..types.StreamEvent {}
+        })
+        let child_prompt = "CHILD:"
+        child_prompt.push(task.clone())
+        let mut_prompt = child_prompt
+        let mut_prefix = ""
+        if task.starts_with("HOLD:") {
+            mut_prompt = task.clone()
+            mut_prefix = scripted_stream(e, thread_id.clone(), ["Before delegation. "], emit)?
+        }
+        let del_res: Result<DelegateStatus, types.ProviderError> = try {
+            Result.Ok(scripted_delegate(
+                e,
+                thread_id.clone(),
+                provider,
+                params.cwd.clone(),
+                "Mock subagent",
+                mut_prompt.clone(),
+                true,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let status = match del_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                emit(types.StreamEvent {
+                    r#type: types.EventType.ToolEnd,
+                    thread_id: thread_id.clone(),
+                    tool_id: "call-delegate",
+                    tool_name: "delegate_task",
+                    status: "failed",
+                    summary: err.message.clone(),
+                    ..types.StreamEvent {}
+                })
+                fail err
+            },
+        }
+        emit(types.StreamEvent {
+            r#type: types.EventType.ToolEnd,
+            thread_id: thread_id.clone(),
+            tool_id: "call-delegate",
+            tool_name: "delegate_task",
+            status: "completed",
+            summary: status.status.clone(),
+            ..types.StreamEvent {}
+        })
+        let after = scripted_stream(
+            e,
+            thread_id.clone(),
+            ["Delegation ", "finished: ", status.status.clone()],
+            emit,
+        )?
+        let out = mut_prefix
+        out.push(after)
+        let summary = "delegate_task: "
+        summary.push(status.status.clone())
+        return types.SendResult {
+            session_id,
+            final_text: out,
+            tool_summaries: [summary],
+        }
+    }
+
+    if prompt.contains("[subagent results]") {
+        let out = scripted_stream(e, thread_id.clone(), ["Got ", "subagent ", "results."], emit)?
+        return types.SendResult { session_id, final_text: out, tool_summaries: [] }
+    }
+
+    if prompt.starts_with("ASYNC:") {
+        let task = scripted_after_prefix(prompt.clone(), "ASYNC:").trim().clone()
+        let child_prompt = "CHILD:"
+        child_prompt.push(task)
+        let status = scripted_delegate(
+            e,
+            thread_id.clone(),
+            provider,
+            params.cwd.clone(),
+            "Async subagent",
+            child_prompt,
+            false,
+        )?
+        let out = scripted_stream(
+            e,
+            thread_id.clone(),
+            ["Dispatched ", status.task_id.clone(), "; ending turn."],
+            emit,
+        )?
+        return types.SendResult { session_id, final_text: out, tool_summaries: [] }
+    }
+
+    if prompt.starts_with("CHILD:") {
+        let task = scripted_after_prefix(prompt.clone(), "CHILD:").trim().clone()
+        let out = scripted_stream(e, thread_id.clone(), ["Child ", "handled: ", task], emit)?
+        return types.SendResult { session_id, final_text: out, tool_summaries: [] }
+    }
+
+    let out = scripted_stream(e, thread_id.clone(), ["Echo: ", prompt], emit)?
+    types.SendResult { session_id, final_text: out, tool_summaries: [] }
+}

@@ -1,0 +1,726 @@
+namespace provider_codex
+
+priv fn mock_template(dir: str, models_json: str, quota_json: str, turn_body: str, interrupt_body: str) -> str {
+    let s = r#"#!/bin/sh
+REQUESTS="@@DIR@@/requests"
+read_request() { IFS= read -r request || exit 0; printf '%s\n' "$request" >> "$REQUESTS"; }
+reply() {
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{"id":%s,"result":%s}\n' "$id" "$1"
+}
+reply_error() {
+  id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{"id":%s,"error":{"code":-32600,"message":%s}}\n' "$id" "$1"
+}
+read_request
+reply '{}'
+read_request
+read_request
+reply '{"account":{"type":"chatgpt"}}'
+while read_request; do
+  case "$request" in
+    *'"method":"thread/resume"'*)
+      if [ -f "@@DIR@@/missing" ]; then
+        reply_error "\"no rollout found for thread id s\""
+      elif [ -f "@@DIR@@/resume-other" ]; then
+        reply_error "\"thread busy in another client\""
+      else
+        reply '{"thread":{"id":"s"}}'
+      fi;;
+    *'"method":"thread/start"'*)
+      reply '{"thread":{"id":"s"}}';;
+    *'"method":"turn/start"'*)
+      reply '{"turn":{"id":"t"}}'
+@@TURN@@
+      if [ -f "@@DIR@@/stay" ]; then continue; fi
+      exit 0;;
+    *'"method":"model/list"'*)
+      reply '@@MODELS@@'
+      exit 0;;
+    *'"method":"account/rateLimits/read"'*)
+      reply '@@QUOTA@@'
+      exit 0;;
+    *'"method":"turn/interrupt"'*)
+@@INTERRUPT@@
+      ;;
+  esac
+done
+"#
+    s = s.replace("@@DIR@@", dir)
+    s = s.replace("@@MODELS@@", models_json)
+    s = s.replace("@@QUOTA@@", quota_json)
+    s = s.replace("@@TURN@@", turn_body)
+    s = s.replace("@@INTERRUPT@@", interrupt_body)
+    s
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, content)?
+}
+
+priv fn write_mock(td: std.test.TempDir, name: str, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = td.join(name)?
+    std.sys.write_text(path, script)?
+    let chmod_cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod_cmd, "+x")
+    std.sys.arg(mut chmod_cmd, path)
+    let _ = std.sys.Process.run_status(chmod_cmd)?
+    path
+}
+
+priv fn read_requests(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(dir, "requests"))?
+}
+
+priv fn clear_requests(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, "requests"), "")?
+}
+
+priv fn line_containing(text: str, needle: str) -> str {
+    for line in text.split("\n") {
+        if line.contains(needle) { return line.clone() }
+    }
+    ""
+}
+
+priv fn occurrences(text: str, needle: str) -> u64 {
+    let parts = text.split(needle)
+    if parts.len() == 0 { 0 } else { parts.len() - 1 }
+}
+
+// ── Pure protocol tests ─────────────────────────────────────────────────────
+
+test "provider metadata and unsupported operations" {
+    let p = CodexProvider.new("codex")
+    assert p.kind() == types.ProviderKind.Codex
+    let caps = p.capabilities()
+    assert caps.supports_mcp && caps.persistent_sessions && caps.supports_images
+    assert !caps.supports_session_load && !caps.supports_session_close
+    assert p.passive_quota() is .None
+    p.cancel("s")?
+    let watched = try {
+        let _ = p.watch_session("s", "thr", "m", { e => let _ = e })?
+        false
+    } catch {
+        types.ProviderError { kind, message: _ } => kind == types.ProviderErrorKind.Unsupported,
+    }
+    assert watched
+    let answered = try {
+        p.answer_question("s", "q", types.QuestionReply {})?
+        false
+    } catch {
+        types.ProviderError { kind, message: _ } => kind == types.ProviderErrorKind.Unsupported,
+    }
+    assert answered
+    p.close()?
+}
+
+test "model selection and version selection helpers" {
+    let a = parse_model_selection("test#effort=ultra")
+    assert a.model == "test" && a.effort == "ultra"
+    let b = parse_model_selection("test#effort=low")
+    assert b.model == "test" && b.effort == "low"
+    let c = parse_model_selection("test")
+    assert c.model == "test" && c.effort == ""
+    let d = parse_model_selection("default")
+    assert d.model == "default" && d.effort == ""
+    let e = parse_model_selection("model#effort=x#y")
+    assert e.model == "model" && e.effort == "x#y"
+
+    assert parse_codex_version("codex-cli 0.177.4\n") == [0u64, 177u64, 4u64]
+    assert parse_codex_version("codex-cli 0.164.0") == [0u64, 164u64, 0u64]
+    assert parse_codex_version("nonsense") == []
+    assert version_newer([0u64, 177u64, 4u64], [0u64, 164u64, 0u64])
+    assert !version_newer([0u64, 164u64, 0u64], [0u64, 177u64, 4u64])
+
+    assert choose_codex_binary("/override", "/path", "/bundle", [0u64], [9u64]) == "/override"
+    assert choose_codex_binary("", "/path", "/bundle", [0u64, 164u64], [0u64, 177u64]) == "/bundle"
+    assert choose_codex_binary("", "/path", "/bundle", [0u64, 177u64], [0u64, 164u64]) == "/path"
+    assert choose_codex_binary("", "/path", "/bundle", [0u64, 164u64], [0u64, 164u64]) == "/path"
+    assert choose_codex_binary("", "", "/bundle", [], [0u64]) == "/bundle"
+
+    assert is_missing_session_message("no rollout found for thread id abc")
+    assert is_missing_session_message("Codex thread/resume: NO ROLLOUT FOUND FOR THREAD ID x")
+    assert !is_missing_session_message("invalid session id")
+    assert !is_missing_session_message("thread busy in another client")
+    assert !is_missing_session_message("does not exist")
+}
+
+test "tool display normalization matches protocol" {
+    let cases: Vec<(str, str, str)> = [
+        (
+            r#"{"type":"commandExecution","command":"/bin/zsh -lc 'git status && ls'"}"#,
+            "run_command",
+            "git status && ls",
+        ),
+        (
+            r#"{"type":"commandExecution","command":"/bin/sh -c 'pwd'"}"#,
+            "run_command",
+            "pwd",
+        ),
+        (
+            r#"{"type":"commandExecution","command":"/bin/zsh -lc 'echo '\\''hi'\\'''"}"#,
+            "run_command",
+            "echo 'hi'",
+        ),
+        (r#"{"type":"commandExecution","command":"ls -la"}"#, "run_command", "ls -la"),
+        (
+            r#"{"type":"commandExecution","commandActions":[{"type":"read","path":"/tmp/a"}]}"#,
+            "run_command",
+            "/tmp/a",
+        ),
+        (
+            r#"{"type":"fileChange","changes":[{"path":"a.go"},{"path":"b.go"},{"path":"a.go"},{"path":""}]}"#,
+            "edit_file",
+            "a.go, b.go",
+        ),
+        (r#"{"type":"fileChange"}"#, "edit_file", "Edit files"),
+        (r#"{"type":"mcpToolCall","server":"fs","tool":"read"}"#, "call_mcp_tool", "fs/read"),
+        (r#"{"type":"mcpToolCall","tool":"lookup"}"#, "call_mcp_tool", "lookup"),
+        (r#"{"type":"mcpToolCall","server":"srv"}"#, "call_mcp_tool", "srv"),
+        (r#"{"type":"webSearch","query":"golang tests"}"#, "web_search", "golang tests"),
+        (
+            r#"{"type":"webSearch","action":{"query":"from action","url":"https://ignored"}}"#,
+            "web_search",
+            "from action",
+        ),
+        (
+            r#"{"type":"webSearch","action":{"url":"https://example.com"}}"#,
+            "web_search",
+            "https://example.com",
+        ),
+        (r#"{"type":"webSearch"}"#, "web_search", "Web search"),
+    ]
+    for case in move cases {
+        let (raw, want_name, want_summary) = case
+        let doc = std.json.Doc.parse(raw)?
+        let (name, summary) = tool_display(doc.root())
+        assert name == want_name
+        assert summary == want_summary
+    }
+}
+
+test "quota window parsing and rate limit fallback" {
+    assert window_label(0) == "Rolling"
+    assert window_label(300) == "5h"
+    assert window_label(10080) == "7d"
+    assert window_label(90) == "90m"
+    assert window_label(60) == "1h"
+
+    let result = r#"{"rateLimits":{"planType":"plus","primary":{"usedPercent":93,"windowDurationMins":300,"resetsAt":1797207697},"secondary":{"usedPercent":15,"windowDurationMins":10080,"resetsAt":1797794497}}}"#
+    let quota = parse_rate_limits_read(result, 1234) ?? types.QuotaSnapshot {}
+    assert quota.provider == types.ProviderKind.Codex
+    assert quota.plan == "plus"
+    assert quota.source == "live"
+    assert quota.fetched_at == 1234
+    assert quota.windows.len() == 2
+    assert quota.windows[0].label == "5h"
+    assert quota.windows[0].used_percent == 93.0
+    assert quota.windows[0].remaining_percent == 7.0
+    assert !quota.windows[0].limited
+    assert quota.windows[0].resets_at == 1797207697000
+    assert quota.windows[1].label == "7d"
+
+    let limited = quota_window(RateWindow { used_percent: 140.0, window_duration_mins: 60, resets_at: 0 })
+    assert limited.used_percent == 100.0 && limited.remaining_percent == 0.0 && limited.limited
+    assert limited.resets_at == 0
+
+    let fallback = r#"{"rateLimits":{},"rateLimitsByLimitId":{"zeta":{"planType":"zeta-plan","primary":{"usedPercent":5,"windowDurationMins":60,"resetsAt":1}},"codex":{"planType":"codex-plan","primary":{"usedPercent":25,"windowDurationMins":300,"resetsAt":2}}}}"#
+    let chosen = parse_rate_limits_read(fallback, 99) ?? types.QuotaSnapshot {}
+    assert chosen.plan == "codex-plan"
+    assert chosen.windows[0].label == "5h"
+    assert chosen.windows[0].used_percent == 25.0
+
+    let sorted = r#"{"rateLimits":{},"rateLimitsByLimitId":{"zeta":{"planType":"z","primary":{"usedPercent":5,"windowDurationMins":60}},"alpha":{"planType":"a","primary":{"usedPercent":6,"windowDurationMins":60}}}}"#
+    let first = parse_rate_limits_read(sorted, 1) ?? types.QuotaSnapshot {}
+    assert first.plan == "a"
+
+    assert parse_rate_limits_read(r#"{"rateLimits":{}}"#, 1) is .None
+}
+
+test "usage parse and tool display event payloads are pure" {
+    let doc = std.json.Doc.parse(r#"{"tokenUsage":{"last":{"totalTokens":10,"inputTokens":7,"outputTokens":3},"total":{"totalTokens":120,"inputTokens":80,"outputTokens":40,"cachedInputTokens":5,"cacheWriteInputTokens":2,"reasoningOutputTokens":4},"modelContextWindow":475000}}"#)?
+    let parsed = parse_usage_update(doc.root())
+    assert parsed.last.total_tokens == 10
+    assert parsed.total.total_tokens == 120
+    assert parsed.total.cache_write_input_tokens == 2
+    assert parsed.total.reasoning_output_tokens == 4
+    assert parsed.context_window == 475000
+}
+
+// ── Mock process tests ──────────────────────────────────────────────────────
+
+test "mock codex streams turn, tools, reasoning, usage and quota" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-stream")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let turn_body = r#"echo '{"method":"item/started","params":{"threadId":"s","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"ls -la"}}}'
+echo '{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"ls -la","status":"completed"}}}'
+echo '{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"s","turnId":"t","itemId":"r","summaryIndex":0,"delta":"checking"}}'
+echo '{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"reasoning","id":"r","summary":["checking"]}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"OK"}}'
+echo '{"method":"item/completed","params":{"threadId":"s","turnId":"t","item":{"type":"agentMessage","id":"a","text":"OK"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"totalTokens":10},"total":{"totalTokens":120},"modelContextWindow":475000}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"threadId":"s","turnId":"t","tokenUsage":{"last":{"totalTokens":15},"total":{"totalTokens":135},"modelContextWindow":475000}}}'
+echo '{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"plus","primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":1797207697}}}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
+"#
+        let script = mock_template(dir, r#"{"data":[]}"#, r#"{"rateLimits":{}}"#, turn_body, "")
+        let binary = write_mock(td, "codex", script)?
+        clear_requests(dir)?
+        let p = CodexProvider.new(binary)
+        let events: Vec<types.StreamEvent> = []
+        let params = types.SendParams {
+            thread_id: "thr_1"
+            cwd: dir.clone()
+            model: "gpt-test#effort=high"
+            prompt: "hello"
+            mcp_url: "http://127.0.0.1:7337/mcp"
+            attachments: [types.ImageAttachment { name: "pic.png", mime_type: "image/png", path: "/tmp/pic.png" }]
+        }
+        let result = p.send(params, { => .None }, { => false }, { e => events.push(e.clone()) })?
+        assert result.session_id == "s"
+        assert result.final_text == "OK"
+        assert result.tool_summaries.len() == 1 && result.tool_summaries[0] == "run_command: ls -la"
+
+        let saw_start = false
+        let saw_end = false
+        let saw_thought = false
+        let saw_text = false
+        let usage_count: u64 = 0
+        let final_count: u64 = 0
+        let final_total: i64 = 0
+        let final_context: i64 = 0
+        let final_size: i64 = 0
+        let final_provider = false
+        for i in 0..events.len() {
+            let ev = events[i].clone()
+            assert ev.thread_id == "thr_1"
+            match ev.r#type {
+                types.EventType.ToolStart => {
+                    assert ev.tool_id == "cmd" && ev.tool_name == "run_command"
+                    assert ev.summary == "ls -la" && ev.status == "running"
+                    saw_start = true
+                }
+                types.EventType.ToolEnd => {
+                    assert ev.tool_id == "cmd" && ev.tool_name == "run_command"
+                    assert ev.summary == "ls -la" && ev.status == "completed"
+                    saw_end = true
+                }
+                types.EventType.ThoughtDelta => {
+                    assert ev.text == "checking"
+                    saw_thought = true
+                }
+                types.EventType.TextDelta => {
+                    assert ev.text == "OK"
+                    saw_text = true
+                }
+                types.EventType.UsageUpdate => {
+                    usage_count += 1
+                    match ev.usage {
+                        .Some(usage) => {
+                            assert usage.provider == Option.Some(types.ProviderKind.Codex)
+                            assert usage.context_size == 475000
+                            if usage.final {
+                                final_count += 1
+                                final_total = usage.total_tokens
+                                final_context = usage.context_used
+                                final_size = usage.context_size
+                                final_provider = usage.provider == Option.Some(types.ProviderKind.Codex)
+                            } else {
+                                assert usage.total_tokens > 0
+                            }
+                        }
+                        .None => assert false,
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert saw_start && saw_end && saw_thought && saw_text
+        assert usage_count == 3
+        assert final_count == 1
+        assert final_total == 25
+        assert final_context == 15
+        assert final_size == 475000
+        assert final_provider
+
+        let quota = p.passive_quota() ?? types.QuotaSnapshot {}
+        assert quota.provider == types.ProviderKind.Codex
+        assert quota.plan == "plus"
+        assert quota.windows.len() == 1
+        assert quota.windows[0].label == "5h"
+        assert quota.windows[0].used_percent == 42.0
+        assert quota.windows[0].remaining_percent == 58.0
+        assert quota.windows[0].resets_at == 1797207697000
+
+        let reqs = read_requests(dir)?
+        let thread_req = line_containing(reqs, "\"method\":\"thread/start\"")
+        assert thread_req.contains("\"sandbox\":\"workspace-write\"")
+        assert thread_req.contains("\"approvalPolicy\":\"never\"")
+        assert thread_req.contains("\"model\":\"gpt-test\"")
+        assert thread_req.contains("\"config\":{\"mcp_servers\":{\"ramen\":{\"url\":\"http://127.0.0.1:7337/mcp\"}}}")
+        assert thread_req.contains("\"cwd\":\"${dir}\"")
+        let turn_req = line_containing(reqs, "\"method\":\"turn/start\"")
+        assert turn_req.contains("\"effort\":\"high\"")
+        assert turn_req.contains("\"model\":\"gpt-test\"")
+        assert turn_req.contains("\"type\":\"text\",\"text\":\"hello\"")
+        assert turn_req.contains("\"type\":\"localImage\",\"path\":\"/tmp/pic.png\"")
+    }
+}
+
+test "mock codex effort variants and model catalog" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-effort")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let turn_body = "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"s\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}'\n"
+        let models_json = r#"{"data":[{"model":"test","displayName":"Test Model","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"ultra"}]},{"model":"hidden","hidden":true}],"nextCursor":""}"#
+        let script = mock_template(dir, models_json, r#"{"rateLimits":{}}"#, turn_body, "")
+        let binary = write_mock(td, "codex", script)?
+        let p = CodexProvider.new(binary)
+        let models = p.models(dir)?
+        assert models.len() == 1
+        assert models[0].provider == types.ProviderKind.Codex
+        assert models[0].id == "test"
+        assert models[0].label == "Test Model"
+        assert models[0].default_effort == "low"
+        assert models[0].reasoning_efforts.len() == 2
+        assert models[0].reasoning_efforts[0] == "low"
+        assert models[0].reasoning_efforts[1] == "ultra"
+
+        let cases: Vec<(str, str, str, str, str)> = [
+            ("", "test#effort=ultra", "thread/start", "test", "ultra"),
+            ("s", "test#effort=low", "thread/resume", "test", "low"),
+            ("s", "test", "thread/resume", "test", ""),
+            ("s", "default", "thread/resume", "", ""),
+        ]
+        for case in move cases {
+            let (session, selection, want_thread_method, want_model, want_effort) = case
+            clear_requests(dir)?
+            let params = types.SendParams {
+                cwd: dir.clone()
+                session_id: session.clone()
+                model: selection
+                prompt: "hello"
+            }
+            let _ = p.send(params, { => .None }, { => false }, { e => let _ = e })?
+            let reqs = read_requests(dir)?
+            let thread_req = line_containing(reqs, "\"method\":\"${want_thread_method}\"")
+            assert !thread_req.is_empty()
+            assert thread_req.contains("\"sandbox\":\"workspace-write\"")
+            if want_model.is_empty() {
+                assert !thread_req.contains("\"model\"")
+            } else {
+                assert thread_req.contains("\"model\":\"${want_model}\"")
+            }
+            let turn_req = line_containing(reqs, "\"method\":\"turn/start\"")
+            assert !turn_req.is_empty()
+            if want_model.is_empty() {
+                assert !turn_req.contains("\"model\"")
+            } else {
+                assert turn_req.contains("\"model\":\"${want_model}\"")
+            }
+            if want_effort.is_empty() {
+                assert !turn_req.contains("\"effort\"")
+            } else {
+                assert turn_req.contains("\"effort\":\"${want_effort}\"")
+            }
+            if session.is_empty() {
+                assert !reqs.contains("\"method\":\"thread/resume\"")
+            } else {
+                assert reqs.contains("\"method\":\"thread/resume\"")
+                assert reqs.contains("\"threadId\":\"s\"")
+                assert reqs.contains("\"excludeTurns\":true")
+            }
+        }
+    }
+}
+
+test "mock codex missing rollout recovery invokes callback once and seeds prompt" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-recover")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let turn_body = "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"s\",\"turn\":{\"id\":\"t\",\"status\":\"completed\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"recovered\"}]}}}'\n"
+        let script = mock_template(dir, r#"{"data":[]}"#, r#"{"rateLimits":{}}"#, turn_body, "")
+        let binary = write_mock(td, "codex", script)?
+        write_text_file(std.path.join(dir, "missing"), "1")?
+        clear_requests(dir)?
+
+        let prefix = "[context]old context[/context]"
+        let calls = std.sync.Atomic.new(0u64)
+        let p = CodexProvider.new(binary)
+        let params = types.SendParams {
+            thread_id: "thr"
+            session_id: "s"
+            cwd: dir.clone()
+            prompt: "hello"
+        }
+        let result = p.send(
+            params,
+            { => recover_with_prefix(calls, prefix) },
+            { => false },
+            { e => let _ = e },
+        )?
+        assert calls.load(std.sync.Ordering.Relaxed) == 1
+        assert result.session_id == "s"
+        assert result.final_text == "recovered"
+        let reqs = read_requests(dir)?
+        let resume_req = line_containing(reqs, "\"method\":\"thread/resume\"")
+        assert resume_req.contains("\"threadId\":\"s\"")
+        let start_req = line_containing(reqs, "\"method\":\"thread/start\"")
+        assert !start_req.is_empty()
+        assert !start_req.contains("\"threadId\"")
+        assert !start_req.contains("excludeTurns")
+        let turn_req = line_containing(reqs, "\"method\":\"turn/start\"")
+        assert turn_req.contains("\"text\":\"${prefix}hello\"")
+        assert occurrences(reqs, prefix) == 1
+    }
+}
+
+priv fn recover_with_prefix(calls: std.sync.Atomic<u64>, prefix: str) -> Option<str> {
+    let _ = calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    .Some(prefix.clone())
+}
+
+test "mock codex non-missing resume error surfaces without recovery" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-resume-err")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let script = mock_template(dir, r#"{"data":[]}"#, r#"{"rateLimits":{}}"#, "", "")
+        let binary = write_mock(td, "codex", script)?
+        write_text_file(std.path.join(dir, "resume-other"), "1")?
+        clear_requests(dir)?
+
+        let calls = std.sync.Atomic.new(0u64)
+        let p = CodexProvider.new(binary)
+        let params = types.SendParams { thread_id: "thr", session_id: "s", cwd: dir.clone(), prompt: "hello" }
+        let failed = try {
+            let _ = p.send(
+                params,
+                { => bump_and_some(calls, "should-not-be-used") },
+                { => false },
+                { e => let _ = e },
+            )?
+            false
+        } catch {
+            types.ProviderError { kind: _, message } => message.contains("thread busy in another client"),
+        }
+        assert failed
+        assert calls.load(std.sync.Ordering.Relaxed) == 0
+        let reqs = read_requests(dir)?
+        assert reqs.contains("\"method\":\"thread/resume\"")
+        assert !reqs.contains("\"method\":\"thread/start\"")
+        assert !reqs.contains("\"method\":\"turn/start\"")
+    }
+}
+
+priv fn bump_and_some(calls: std.sync.Atomic<u64>, value: str) -> Option<str> {
+    let _ = calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    .Some(value.clone())
+}
+
+test "mock codex quota probe" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-quota")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let quota_json = r#"{"rateLimits":{"planType":"plus","primary":{"usedPercent":93,"windowDurationMins":300,"resetsAt":1797207697},"secondary":{"usedPercent":15,"windowDurationMins":10080,"resetsAt":1797794497}}}"#
+        let script = mock_template(dir, r#"{"data":[]}"#, quota_json, "", "")
+        let binary = write_mock(td, "codex", script)?
+        let p = CodexProvider.new(binary)
+        assert p.passive_quota() is .None
+        let quota_opt = p.quota()?
+        let quota = match quota_opt {
+            .Some(q) => q,
+            .None => types.QuotaSnapshot {},
+        }
+        assert quota.provider == types.ProviderKind.Codex
+        assert quota.plan == "plus"
+        assert quota.source == "live"
+        assert quota.fetched_at > 0
+        assert quota.windows.len() == 2
+        assert quota.windows[0].label == "5h"
+        assert quota.windows[0].used_percent == 93.0
+        assert quota.windows[0].remaining_percent == 7.0
+        assert quota.windows[0].resets_at == 1797207697000
+        assert quota.windows[1].label == "7d"
+        assert quota.windows[1].remaining_percent == 85.0
+        let passive = p.passive_quota() ?? types.QuotaSnapshot {}
+        assert passive.plan == "plus"
+        assert passive.windows.len() == 2
+    }
+}
+
+test "mock codex cancellation writes turn/interrupt and kills on the way out" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("codex-cancel")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let turn_body = "echo '{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"s\",\"turnId\":\"t\",\"itemId\":\"a\",\"delta\":\"partial\"}}'\n"
+        let interrupt_body = "echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"s\",\"turn\":{\"id\":\"t\",\"status\":\"interrupted\"}}}'\nexit 0\n"
+        let script = mock_template(dir, r#"{"data":[]}"#, r#"{"rateLimits":{}}"#, turn_body, interrupt_body)
+        let binary = write_mock(td, "codex", script)?
+        write_text_file(std.path.join(dir, "stay"), "1")?
+        clear_requests(dir)?
+
+        let conn = open_connection(binary)?
+        defer close_connection(move conn)
+        initialize_connection(mut conn)?
+        let selection = ModelSelection {}
+        let thread_started = rpc_call(mut conn, "thread/start", thread_params_json(dir, selection, "", "", false))?
+        assert thread_started.ok
+        let thread_id = parse_thread_id(thread_started.result)
+        assert thread_id == "s"
+        let turn_started = rpc_call(mut conn, "turn/start", turn_params_json(thread_id, "hi", selection, []))?
+        assert turn_started.ok
+        let turn_id = parse_turn_id(turn_started.result)
+        assert turn_id == "t"
+
+        let p = CodexProvider.new(binary)
+        let acc = TurnAcc {
+            parent_thread_id: "thr"
+            session_id: thread_id
+            turn_id: turn_id
+        }
+        let cancel_flag = std.sync.Atomic.new(0u64)
+        let cancelled = try {
+            let _ = run_turn_stream(
+                mut conn,
+                mut p,
+                mut acc,
+                { => cancel_flag.load(std.sync.Ordering.Relaxed) > 0 },
+                { => false },
+                { e => if e.r#type == types.EventType.TextDelta { cancel_flag.store(1u64, std.sync.Ordering.Relaxed) } },
+            )?
+            false
+        } catch {
+            types.ProviderError { kind, message: _ } => kind == types.ProviderErrorKind.Cancelled,
+        }
+        assert cancelled
+        let reqs = read_requests(dir)?
+        let interrupt_req = line_containing(reqs, "\"method\":\"turn/interrupt\"")
+        assert !interrupt_req.is_empty()
+        assert interrupt_req.contains("\"threadId\":\"s\"")
+        assert interrupt_req.contains("\"turnId\":\"t\"")
+    }
+}
+
+test "process stream handles retryable errors idle success, systemError and failed turn" {
+    let events: Vec<types.StreamEvent> = []
+    let acc = TurnAcc {
+        parent_thread_id: "thr"
+        session_id: "s"
+        turn_id: "t"
+    }
+    let p = CodexProvider {}
+    let retry_ok: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"error","params":{"threadId":"s","turnId":"t","error":{"message":"Reconnecting... 1/5"},"willRetry":true}}"#,
+            mut p,
+            mut acc,
+            { e => events.push(e.clone()) },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind, message } => .Err(types.ProviderError { kind: kind, message: message }),
+    }
+    assert retry_ok is .Ok(res) && res is .None
+    let retry_ok2: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"item/agentMessage/delta","params":{"threadId":"s","turnId":"t","itemId":"a","delta":"recovered"}}"#,
+            mut p,
+            mut acc,
+            { e => events.push(e.clone()) },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind, message } => .Err(types.ProviderError { kind: kind, message: message }),
+    }
+    assert retry_ok2 is .Ok(_)
+    let idle_ok: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"thread/status/changed","params":{"threadId":"s","status":{"type":"idle"}}}"#,
+            mut p,
+            mut acc,
+            { e => events.push(e.clone()) },
+            100,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind, message } => .Err(types.ProviderError { kind: kind, message: message }),
+    }
+    assert idle_ok is .Ok(_)
+    assert events.len() == 1
+    assert events[0].r#type == types.EventType.TextDelta
+    assert events[0].text == "recovered"
+
+    let sys_err: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"error","params":{"threadId":"s","turnId":"t","error":{"message":"Reconnecting... 5/5"},"willRetry":true}}"#,
+            mut p,
+            mut acc,
+            { e => let _ = e },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind, message } => .Err(types.ProviderError { kind: kind, message: message }),
+    }
+    assert sys_err is .Ok(_)
+    let sys_fail: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"thread/status/changed","params":{"threadId":"s","status":{"type":"systemError"}}}"#,
+            mut p,
+            mut acc,
+            { e => let _ = e },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind: _, message } => {
+            assert message.contains("Reconnecting... 5/5")
+            .Err(types.ProviderError.other(message))
+        }
+    }
+    assert sys_fail is .Err(_)
+
+    let failed: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"failed","error":{"message":"limit exceeded"}}}}"#,
+            mut p,
+            mut acc,
+            { e => let _ = e },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind: _, message } => {
+            assert message.contains("limit exceeded")
+            .Err(types.ProviderError.other(message))
+        }
+    }
+    assert failed is .Err(_)
+
+    let fatal: Result<Option<types.SendResult>, types.ProviderError> = try {
+        .Ok(process_stream_frame(
+            r#"{"method":"error","params":{"threadId":"s","turnId":"t","error":{"message":"quota exhausted"},"willRetry":false}}"#,
+            mut p,
+            mut acc,
+            { e => let _ = e },
+            0,
+            0,
+        )?)
+    } catch {
+        types.ProviderError { kind: _, message } => {
+            assert message.contains("quota exhausted")
+            .Err(types.ProviderError.other(message))
+        }
+    }
+    assert fatal is .Err(_)
+}

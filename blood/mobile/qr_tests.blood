@@ -1,0 +1,99 @@
+namespace mobile
+
+test "qr rejects empty, oversized, and invalid scale" {
+    let empty = try {
+        let _ = encode_matrix("")?
+        false
+    } catch {
+        QrError.Empty => true,
+        _ => ?,
+    }
+    assert empty
+
+    let too_long = try {
+        let s = std.text.repeat("a", qr_max_bytes + 1)
+        let _ = encode_matrix(s)?
+        false
+    } catch {
+        QrError.TooLong { len } => len == qr_max_bytes + 1,
+        _ => ?,
+    }
+    assert too_long
+
+    let bad_scale = try {
+        let _ = encode_bitmap("https://a.co", 0)?
+        false
+    } catch {
+        QrError.InvalidScale => true,
+        _ => ?,
+    }
+    assert bad_scale
+}
+
+test "qr known vector for https://a.co" {
+    let expected = "111111101110001111111\n100000101100101000001\n101110101111101011101\n101110100111101011101\n101110101000101011101\n100000100101101000001\n111111101010101111111\n000000000101100000000\n100111111100110010111\n101000010010110001110\n101101101110010101111\n100111000011010100100\n101010111000010000010\n000000001100111011110\n111111101100100110100\n100000101111001001101\n101110101010000110010\n101110101101011101100\n101110100110110111111\n100000100111001111111\n111111101000111111000"
+    let rows = expected.lines()
+    let m = encode_matrix("https://a.co")?
+    assert m.size == 21
+    assert rows.len() == 21
+    for r in 0..21 {
+        let row = rows[r]
+        for c in 0..21 {
+            let want = row.byte(c) == '1'
+            assert m.is_dark(r, c) == want
+        }
+    }
+    let again = encode_matrix("https://a.co")?
+    assert m == again
+    assert m.is_dark(0, 0)
+    assert m.is_dark(m.size - 8, 8)
+}
+
+test "qr versions and dimensions" {
+    let cases: Vec<(str, u64)> = [
+        ("https://a.co", 21),
+        ("https://macbook.tail1234.ts.net/#pair=abcdefghijklmnopqrstuv", 33),
+        ("https://example.com/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 45),
+        (std.text.repeat("a", qr_max_bytes), 57),
+    ]
+    for case in cases {
+        let m = encode_matrix(case.0)?
+        assert m.size == case.1
+        assert m.cells.len() == case.1 * case.1
+    }
+}
+
+test "qr svg, utf8 block matrix, and bitmap are deterministic" {
+    let content = "https://a.co"
+    let svg = encode_svg(content)?
+    assert svg == encode_svg(content)?
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 29 29\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"Pairing QR code\"><rect width=\"29\" height=\"29\" fill=\"#ffffff\"/><path fill=\"#111113\" d=\"M4,4h1v1h-1z")
+    assert svg.ends_with("\"/></svg>")
+    assert std.text.count(svg, "M") == 242
+    assert svg.len() == 3454
+
+    let blocks = encode_utf8(content)?
+    assert blocks == encode_utf8(content)?
+    assert blocks.lines().len() == 29
+    assert blocks.contains("██")
+    assert blocks.starts_with("        ")
+
+    let bitmap = encode_bitmap(content, 2)?
+    assert bitmap.width == 58 && bitmap.height == 58
+    assert bitmap.pixels.len() == 58 * 58 * 4
+    assert bitmap.pixels[0] == 0xFF && bitmap.pixels[3] == 0xFF
+    let dark_idx = (8 * 58 + 8) * 4
+    assert bitmap.pixels[dark_idx] == 0x11
+    assert bitmap.pixels[dark_idx + 1] == 0x11
+    assert bitmap.pixels[dark_idx + 2] == 0x13
+    assert bitmap.pixels[dark_idx + 3] == 0xFF
+    assert bitmap == encode_bitmap(content, 2)?
+}
+
+test "qr format and version bits" {
+    assert qr_format_bits(0) == 0x5412
+    assert qr_version_bits(7) == 0x07C94
+    assert qr_version_bits(8) == 0x085BC
+    assert qr_version_bits(9) == 0x09A99
+    assert qr_version_bits(10) == 0x0A4D3
+}

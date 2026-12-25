@@ -1,0 +1,15 @@
+namespace mobile
+
+test "manager enable off returns disabled status" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Net.Live } {
+        let m = Manager.new("127.0.0.1:7337")
+        let status = m.enable(types.MobileMode.Off)?
+        assert !status.enabled
+        assert status.mode == types.MobileMode.Off
+        assert status.url == ""
+        assert status.error == ""
+        assert status.pairing is .None
+        assert !m.enabled()
+        m.close()
+    }
+}

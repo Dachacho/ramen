@@ -1,0 +1,83 @@
+namespace provider_opencode
+
+// Concrete capability-bearing methods. Blood traits are strictly pure, so the
+// `types.Provider` impl above cannot declare `needs`; the engine dispatches to
+// these dot-callable methods inside its own needs-bearing scope.
+
+pub fn OpenCodeProvider.models(
+    p: OpenCodeProvider,
+    cwd: str,
+) -> Vec<types.ModelInfo>
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random,
+    }
+    fails { types.ProviderError } {
+    models(p, cwd)?
+}
+
+pub fn OpenCodeProvider.send(
+    p: OpenCodeProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { types.ProviderError } {
+    send(p, params, recover_context, busy, emit)?
+}
+
+pub fn OpenCodeProvider.cancel(p: OpenCodeProvider, session_id: str) -> ()
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random,
+    }
+    fails { types.ProviderError } {
+    cancel(p, session_id)?
+}
+
+pub fn OpenCodeProvider.watch_session(
+    p: OpenCodeProvider,
+    session_id: str,
+    thread_id: str,
+    model: str,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { types.ProviderError } {
+    watch_session(p, session_id, thread_id, model, emit)?
+}
+
+pub fn OpenCodeProvider.answer_question(
+    p: OpenCodeProvider,
+    session_id: str,
+    question_id: str,
+    reply: types.QuestionReply,
+) -> ()
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    answer_question(p, session_id, question_id, reply)?
+}
+
+pub fn OpenCodeProvider.quota(p: OpenCodeProvider) -> Option<types.QuotaSnapshot>
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Env, std.sys.Process, std.sys.Random,
+    } {
+    quota(p)
+}
+
+pub fn OpenCodeProvider.passive_quota(p: OpenCodeProvider) -> Option<types.QuotaSnapshot> {
+    passive_quota(p)
+}
+
+pub fn OpenCodeProvider.close(move p: OpenCodeProvider) -> () needs { std.sys.Process } {
+    close_provider(move p)
+}

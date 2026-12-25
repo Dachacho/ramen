@@ -1,0 +1,2921 @@
+namespace app
+
+// ---------------------------------------------------------------------------
+// Pure UI model: state + Msg updates + EngineCommand builders.
+// No I/O and no services are named here; every interaction is deterministic.
+// ---------------------------------------------------------------------------
+
+pub const MAX_ATTACHMENTS: u64 = 4
+pub const MAX_ATTACHMENT_BYTES: u64 = 5 * 1024 * 1024
+pub const MAX_PINNED_MODELS: u64 = 12
+pub const TOAST_MS: i64 = 6000
+
+@derive(Copy, Eq)
+pub enum DrawerKind {
+    Diff
+    Subagents
+    Usage
+}
+
+@derive(Copy, Eq)
+pub enum ModalKind {
+    NoModal
+    Lightbox
+    MobilePairing
+}
+
+@derive(Eq)
+pub struct PendingAttachment {
+    pub id: str = ""
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub data: str = ""
+    pub size_bytes: i64 = 0
+}
+
+@derive(Eq)
+pub struct LiveTurn {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub text: str = ""
+    pub thought: str = ""
+    pub tools: Vec<types.ActiveTool> = []
+    pub subagents: Vec<types.ActiveSubagent> = []
+    pub provider: Option<types.ProviderKind> = .None
+    pub model: str = ""
+    pub started_at: i64 = 0
+    pub seq: i64 = 0
+    pub running: bool = false
+    pub mirrored: bool = false
+    pub status: str = ""
+    pub error: str = ""
+    pub usage: Option<types.UsageInfo> = .None
+}
+
+@derive(Eq)
+pub struct ThreadQueue {
+    pub thread_id: str = ""
+    pub state: types.QueueState = types.QueueState {}
+}
+
+@derive(Eq)
+pub struct EditDraft {
+    pub message_id: str = ""
+    pub content: str = ""
+    pub revert: bool = false
+    pub checkpoint_id: str = ""
+}
+
+@derive(Eq)
+pub struct PendingSend {
+    pub title: str = ""
+    pub cwd: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub model: str = ""
+    pub create_worktree: bool = false
+    pub branch: str = ""
+    pub content: str = ""
+    pub mentions: Vec<types.ModelMention> = []
+    pub attachments: Vec<types.AttachmentInput> = []
+}
+
+@derive(Eq)
+pub struct LightboxItem {
+    pub url: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq)
+pub struct QuestionAnswerDraft {
+    pub selected: Vec<str> = []
+    pub other: str = ""
+}
+
+@derive(Eq)
+pub struct SidebarGroup {
+    pub path: str = ""
+    pub name: str = ""
+    pub threads: Vec<types.ThreadSummary> = []
+}
+
+@derive(Eq)
+pub struct ModelVariant {
+    pub effort: str = ""
+    pub model_id: str = ""
+    pub label: str = ""
+}
+
+@derive(Eq)
+pub struct ModelRow {
+    pub key: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub base_id: str = ""
+    pub name: str = ""
+    pub variants: Vec<ModelVariant> = []
+    pub default_effort: str = ""
+    pub pinned: bool = false
+    pub selected: bool = false
+}
+
+@derive(Eq)
+pub struct MentionCandidate {
+    pub token: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+    pub provider: Option<types.ProviderKind> = .None
+    pub model_id: str = ""
+}
+
+@derive(Eq)
+pub struct QrGrid {
+    pub size: u64 = 0
+    pub cells: Vec<u8> = []
+}
+
+@derive(Eq)
+pub struct DiffRow {
+    pub kind: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq)
+pub enum MdBlock {
+    Prose(str)
+    Code { lang: str, code: str }
+}
+
+/// One UI action. Views only emit values; all decisions happen in `update`.
+@derive(Eq)
+pub enum Msg {
+    Bootstrap
+    Tick(i64)
+    Quit
+    NewThread
+    SelectThread(str)
+    SearchChanged(str)
+    FocusSearch
+    ClearSearch
+    ToggleSidebar
+    ToggleShowResolved
+    StartRename(str)
+    RenameChanged(str)
+    CommitRename
+    CancelRename
+    ToggleResolved(str)
+    DeleteThread(str)
+    PickProject(str)
+    DraftCwdChanged(str)
+    DraftWorktreeToggled
+    DraftBranchChanged(str)
+    ComposerChanged(str)
+    ComposerLineChanged(u64, str)
+    ComposerNewline
+    ToggleHandoff
+    Submit
+    SubmitSteer
+    StopTurn
+    SetProvider(types.ProviderKind)
+    ToggleModelPicker
+    CloseModelPicker
+    ModelQueryChanged(str)
+    PickModel(types.ProviderKind, str)
+    PickModelEffort(types.ProviderKind, str, str)
+    TogglePinModel(str)
+    ChooseImage
+    ChooseProject
+    ToggleGitActions
+    AttachImage(str, str, str)
+    RemoveAttachment(str)
+    PickMention(types.ProviderKind, str, str)
+    PickFileMention(str)
+    PickCommand(str)
+    ClosePopovers
+    CloseTop
+    StartEdit(str)
+    EditChanged(str)
+    EditLineChanged(u64, str)
+    ToggleEditRevert
+    CancelEdit
+    SubmitEdit
+    RevertCheckpoint
+    DismissCheckpoint
+    QueuePause
+    QueueResume
+    QueueClear
+    QueueSendNow(str)
+    QueueDelete(str)
+    QueueEditStart(str)
+    QueueEditChanged(str)
+    QueueEditCommit
+    QueueEditCancel
+    QueueMoveUp(str)
+    QueueMoveDown(str)
+    ToggleQueueCollapsed
+    ToggleThought(str)
+    ToggleTool(str)
+    ToggleActivity
+    LoadEarlier
+    QuestionPickOption(u64)
+    QuestionNext
+    QuestionPrev
+    QuestionOtherChanged(str)
+    QuestionSubmit
+    QuestionCancel
+    OpenDrawer(DrawerKind)
+    ToggleDrawer(DrawerKind)
+    CloseDrawer
+    OpenLightbox(str, str)
+    CloseLightbox
+    OpenMobileModal
+    CloseModal
+    EnableMobile(types.MobileMode)
+    DisableMobile
+    PairMobile
+    RotateMobileToken
+    RefreshUsage
+    RefreshDiff
+    SelectSubagent(str)
+    GitMessageChanged(str)
+    GitTitleChanged(str)
+    GitBodyChanged(str)
+    GitPushToggled
+    GitSuggest(str)
+    GitCommit
+    GitPush
+    GitCreatePr
+    GitMerge
+    CopyText(str)
+    DismissToast
+}
+
+pub fn initial_state() -> State {
+    State {}
+}
+
+pub struct State {
+    pub choosing_image: bool = false
+    pub choosing_project: bool = false
+    pub git_actions_open: bool = false
+    pub now_ms: i64 = 0,
+    pub rss_bytes: u64 = 0,
+    pub initialized: bool = false,
+    pub revision: u64 = 0,
+    pub quit_requested: bool = false,
+    pub toast: str = "",
+    pub toast_until_ms: i64 = 0,
+    pub error: str = "",
+    pub threads: Vec<types.ThreadSummary> = [],
+    pub projects: Vec<types.ProjectEntry> = [],
+    pub search_query: str = "",
+    pub show_resolved: bool = false,
+    pub sidebar_collapsed: bool = false,
+    pub selected_thread_id: str = "",
+    pub drafting: bool = false,
+    pub draft_cwd: str = "",
+    pub draft_branch: str = "",
+    pub draft_worktree: bool = false,
+    pub selected_provider: types.ProviderKind = types.ProviderKind.Opencode,
+    pub selected_model: str = "",
+    pub renaming_thread_id: str = "",
+    pub rename_text: str = "",
+    pub detail_loaded: bool = false,
+    pub thread: Option<types.Thread> = .None,
+    pub messages: Vec<types.Message> = [],
+    pub has_more: bool = false,
+    pub loading_earlier: bool = false,
+    pub children: Vec<types.Thread> = [],
+    pub worktree_missing: bool = false,
+    pub checkpoint: Option<types.CheckpointSummary> = .None,
+    pub checkpoint_dismissed: bool = false,
+    pub pending_questions: Vec<types.PendingQuestion> = [],
+    pub question_answers: Vec<QuestionAnswerDraft> = [],
+    pub question_index: u64 = 0,
+    pub usage_info: Option<types.UsageInfo> = .None,
+    pub live_turns: Vec<LiveTurn> = [],
+    pub queues: Vec<ThreadQueue> = [],
+    pub subagent_detail: Option<types.ThreadDetail> = .None,
+    pub selected_subagent: str = "",
+    pub composer_text: str = "",
+    pub attachments: Vec<PendingAttachment> = [],
+    pub attachment_seq: u64 = 0,
+    pub editing: Option<EditDraft> = .None,
+    pub queue_edit_id: str = "",
+    pub queue_edit_text: str = "",
+    pub queue_collapsed: bool = false,
+    pub handoff: Option<types.HandoffPreview> = .None,
+    pub handoff_expanded: bool = false,
+    pub model_picker_open: bool = false,
+    pub model_query: str = "",
+    pub commands: Vec<types.CommandInfo> = [],
+    pub commands_cwd: str = "",
+    pub mention_files: Vec<str> = [],
+    pub mentions_suppressed: bool = false,
+    pub slash_suppressed: bool = false,
+    pub models: Vec<types.ModelInfo> = [],
+    pub models_loaded: bool = false,
+    pub models_fallback: bool = false,
+    pub fallback_providers: Vec<str> = [],
+    pub prefs: types.Prefs = types.Prefs {},
+    pub pinned_models: Vec<str> = [],
+    pub usage: Vec<types.ProviderUsageEntry> = [],
+    pub mobile: types.MobileStatus = types.MobileStatus {},
+    pub mobile_loaded: bool = false,
+    pub drawer_open: bool = false,
+    pub drawer_kind: DrawerKind = .Diff,
+    pub modal: ModalKind = .NoModal,
+    pub lightbox: Option<LightboxItem> = .None,
+    pub diff_loaded: bool = false,
+    pub diff_files: Vec<types.DiffFile> = [],
+    pub diff_truncated: bool = false,
+    pub diff_summary: Option<types.DiffSummary> = .None,
+    pub git_status: Option<types.GitStatus> = .None,
+    pub git_action: Option<types.GitActionResult> = .None,
+    pub git_message: str = "",
+    pub git_title: str = "",
+    pub git_body: str = "",
+    pub git_push: bool = false,
+    pub git_base: str = "",
+    pub collapsed_thoughts: Vec<str> = [],
+    pub collapsed_tools: Vec<str> = [],
+    pub collapsed_activity: bool = false,
+    pub pending_send: Option<PendingSend> = .None,
+    pub focus_key: str = "",
+    pub clipboard_request: str = "",
+    pub outbox: Vec<types.EngineCommand> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Strings and formatting
+// ---------------------------------------------------------------------------
+
+pub fn opt_str(o: Option<str>) -> str {
+    match o {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+pub fn opt_kind(o: Option<types.ProviderKind>) -> str {
+    match o {
+        .Some(k) => k.wire(),
+        .None => "",
+    }
+}
+
+pub fn base_name(path: str) -> str {
+    let trimmed = path.trim().clone()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return "/"
+    }
+    let start = end
+    while start > 0 && trimmed.byte(start - 1) != '/' {
+        start -= 1
+    }
+    trimmed[start..end].clone()
+}
+
+pub fn project_name(path: str) -> str {
+    let name = base_name(path.clone())
+    if name.is_empty() || name == "/" {
+        return path.trim().clone()
+    }
+    name
+}
+
+pub fn provider_label(kind: types.ProviderKind) -> str {
+    match kind {
+        .Acp => "Antigravity",
+        .Claude => "Claude",
+        .Opencode => "OpenCode",
+        .Codex => "Codex",
+    }
+}
+
+pub fn provider_section(kind: types.ProviderKind) -> str {
+    match kind {
+        .Acp => "Antigravity (ACP)",
+        .Claude => "Claude Code",
+        .Opencode => "OpenCode",
+        .Codex => "Codex",
+    }
+}
+
+pub fn provider_rank(kind: types.ProviderKind) -> u64 {
+    match kind {
+        .Acp => 0u64,
+        .Claude => 1u64,
+        .Opencode => 2u64,
+        .Codex => 3u64,
+    }
+}
+
+pub fn provider_order() -> Vec<types.ProviderKind> {
+    [
+        types.ProviderKind.Acp,
+        types.ProviderKind.Claude,
+        types.ProviderKind.Opencode,
+        types.ProviderKind.Codex,
+    ]
+}
+
+pub fn effort_label(key: str) -> str {
+    let lower = std.text.ascii_lower_str(key.trim())
+    match lower {
+        "low" => "Low",
+        "medium" | "med" => "Med",
+        "high" => "High",
+        "xhigh" | "x-high" | "extra-high" => "XHigh",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        "persistent" => "Persistent",
+        "default" => "Default",
+        _ => key.trim().clone(),
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "${bytes} B"
+    }
+    if bytes < 1024 * 1024 {
+        let tenths = bytes * 10 / 1024
+        return "${tenths / 10}.${tenths % 10} KB"
+    }
+    if bytes < 1024 * 1024 * 1024 {
+        let tenths = bytes * 10 / (1024 * 1024)
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    let tenths = bytes * 10 / (1024 * 1024 * 1024)
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+pub fn format_compact(n: u64) -> str {
+    if n < 1000 {
+        return "${n}"
+    }
+    if n < 1_000_000 {
+        let tenths = n * 10 / 1000
+        return "${tenths / 10}.${tenths % 10}k"
+    }
+    let tenths = n * 10 / 1_000_000
+    "${tenths / 10}.${tenths % 10}M"
+}
+
+pub fn format_usd(usd: f64) -> str {
+    let cents = (usd * 100.0 + 0.5).to_i64()
+    if cents < 0 {
+        cents = 0
+    }
+    let dollars = cents / 100
+    let frac = cents % 100
+    let out = "$"
+    out.push("${dollars}")
+    out.push(".")
+    if frac < 10 {
+        out.push("0")
+    }
+    out.push("${frac}")
+    out
+}
+
+pub fn format_duration(ms: i64) -> str {
+    if ms < 0 {
+        return "0s"
+    }
+    let secs = ms / 1000
+    if secs < 60 {
+        return "${secs}s"
+    }
+    let mins = secs / 60
+    if mins < 60 {
+        let rem = secs % 60
+        if rem < 10 {
+            return "${mins}m 0${rem}s"
+        }
+        return "${mins}m ${rem}s"
+    }
+    let hours = mins / 60
+    let rem_m = mins % 60
+    if rem_m < 10 {
+        return "${hours}h 0${rem_m}m"
+    }
+    "${hours}h ${rem_m}m"
+}
+
+pub fn format_relative(now_ms: i64, then_ms: i64) -> str {
+    let diff = now_ms - then_ms
+    if diff < 0 || diff < 60_000 {
+        return "now"
+    }
+    let mins = diff / 60_000
+    if mins < 60 {
+        return "${mins}m"
+    }
+    let hours = mins / 60
+    if hours < 24 {
+        return "${hours}h"
+    }
+    let days = hours / 24
+    if days < 30 {
+        return "${days}d"
+    }
+    "${days / 30}mo"
+}
+
+pub fn format_reset(resets_at_ms: i64, now_ms: i64) -> str {
+    if resets_at_ms <= 0 {
+        return ""
+    }
+    let diff = resets_at_ms - now_ms
+    if diff <= 0 {
+        return "resets soon"
+    }
+    let mins = diff / 60_000
+    if mins < 1 {
+        return "resets in <1m"
+    }
+    if mins < 60 {
+        return "resets in ${mins}m"
+    }
+    let hours = mins / 60
+    let rem_m = mins % 60
+    if hours < 24 {
+        if rem_m > 0 {
+            return "resets in ${hours}h ${rem_m}m"
+        }
+        return "resets in ${hours}h"
+    }
+    let days = hours / 24
+    let rem_h = hours % 24
+    if rem_h > 0 {
+        return "resets in ${days}d ${rem_h}h"
+    }
+    "resets in ${days}d"
+}
+
+pub fn format_percent(remaining: f64) -> str {
+    let v = (remaining + 0.5).to_i64()
+    if v < 0 {
+        v = 0
+    }
+    if v > 100 {
+        v = 100
+    }
+    "${v}%"
+}
+
+pub fn fuzzy_score(query: str, hay: str) -> Option<i64> {
+    let q = query.trim().clone()
+    if q.is_empty() {
+        return .Some(0)
+    }
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+    let ranked = m.rank_lines(q, [hay.clone()], 1u64, fuzzy.QueryMode.Fuzzy)
+    if ranked.len() > 0 {
+        return .Some(ranked[0].score)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar model
+// ---------------------------------------------------------------------------
+
+priv fn st_cmp_threads_desc(a: types.ThreadSummary, b: types.ThreadSummary) -> std.Ordering {
+    if a.thread.updated_at > b.thread.updated_at {
+        return .Less
+    }
+    if a.thread.updated_at < b.thread.updated_at {
+        return .Greater
+    }
+    std.text.cmp(a.thread.id, b.thread.id)
+}
+
+priv fn st_cmp_group_threads(a: types.ThreadSummary, b: types.ThreadSummary) -> std.Ordering {
+    let aw = a.thread.worktree_branch is .Some(_)
+    let bw = b.thread.worktree_branch is .Some(_)
+    if !aw && bw {
+        return .Less
+    }
+    if aw && !bw {
+        return .Greater
+    }
+    st_cmp_threads_desc(a, b)
+}
+
+pub fn sidebar_groups(s: State) -> Vec<SidebarGroup> {
+    let rows: Vec<types.ThreadSummary> = []
+    let query = s.search_query.trim().clone()
+    for th in s.threads {
+        if th.thread.parent_thread_id is .Some(_) {
+            continue
+        }
+        if th.thread.resolved && !s.show_resolved {
+            continue
+        }
+        if !query.is_empty() {
+            let hay = "${th.thread.title} ${th.thread.cwd} ${opt_str(th.thread.worktree_repo.clone())} ${opt_str(th.thread.worktree_branch.clone())}"
+            if fuzzy_score(query, hay) is .None {
+                continue
+            }
+        }
+        rows.push(th.clone())
+    }
+    rows.sort_by { a, b => st_cmp_threads_desc(a, b) }
+    let groups: Vec<SidebarGroup> = []
+    for row in move rows {
+        let repo = opt_str(row.thread.worktree_repo.clone())
+        let path = if !repo.trim().is_empty() { repo.trim().clone() } else { row.thread.cwd.trim().clone() }
+        let at: i64 = -1
+        for i in 0..groups.len() {
+            if groups[i].path == path {
+                at = i.to_i64()
+                break
+            }
+        }
+        if at < 0 {
+            groups.push(SidebarGroup { path: path.clone(), name: project_name(path), threads: [row.clone()] })
+        } else {
+            groups[at.to_u64()].threads.push(row.clone())
+        }
+    }
+    for gi in 0..groups.len() {
+        let sorted = groups[gi].threads.clone()
+        sorted.sort_by { a, b => st_cmp_group_threads(a, b) }
+        groups[gi].threads = sorted
+    }
+    groups
+}
+
+pub fn resolved_count(s: State) -> u64 {
+    let count: u64 = 0
+    for th in s.threads {
+        if th.thread.parent_thread_id is .None && th.thread.resolved {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn recent_folders(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.draft_cwd.trim().is_empty() {
+        out.push(s.draft_cwd.trim().clone())
+    }
+    for th in s.threads {
+        let repo = opt_str(th.thread.worktree_repo.clone())
+        let path = if !repo.trim().is_empty() { repo.trim().clone() } else { th.thread.cwd.trim().clone() }
+        if !path.is_empty() && !out.contains(path.clone()) {
+            out.push(path)
+        }
+        if out.len() >= 6u64 {
+            break
+        }
+    }
+    for pr in s.projects {
+        let path = pr.path.trim().clone()
+        if !path.is_empty() && !out.contains(path.clone()) {
+            out.push(path)
+        }
+        if out.len() >= 6u64 {
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Thread, live turn and queue accessors
+// ---------------------------------------------------------------------------
+
+pub fn thread_by_id(s: State, id: str) -> Option<types.Thread> {
+    match s.thread {
+        .Some(t) => {
+            if t.id == id {
+                return .Some(t.clone())
+            }
+        }
+        .None => ()
+    }
+    for th in s.threads {
+        if th.thread.id == id {
+            return .Some(th.thread.clone())
+        }
+    }
+    for child in s.children {
+        if child.id == id {
+            return .Some(child.clone())
+        }
+    }
+    .None
+}
+
+pub fn selected_thread(s: State) -> Option<types.Thread> {
+    if s.selected_thread_id.is_empty() {
+        return .None
+    }
+    thread_by_id(s, s.selected_thread_id.clone())
+}
+
+pub fn selected_thread_resolved(s: State) -> bool {
+    match selected_thread(s) {
+        .Some(t) => t.resolved,
+        .None => false,
+    }
+}
+
+pub fn live_turn_for(s: State, thread_id: str) -> Option<LiveTurn> {
+    for turn in s.live_turns {
+        if turn.thread_id == thread_id {
+            return .Some(turn.clone())
+        }
+    }
+    .None
+}
+
+pub fn current_live_turn(s: State) -> Option<LiveTurn> {
+    if s.selected_thread_id.is_empty() {
+        return .None
+    }
+    live_turn_for(s, s.selected_thread_id.clone())
+}
+
+pub fn thread_is_running(s: State, thread_id: str) -> bool {
+    match live_turn_for(s, thread_id.clone()) {
+        .Some(t) => t.running,
+        .None => {
+            for th in s.threads {
+                if th.thread.id == thread_id {
+                    return th.thread.status == "running"
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn active_running(s: State) -> bool {
+    !s.selected_thread_id.is_empty() && thread_is_running(s, s.selected_thread_id.clone())
+}
+
+pub fn thread_failed(s: State, thread_id: str) -> bool {
+    match live_turn_for(s, thread_id.clone()) {
+        .Some(t) => {
+            if !t.error.is_empty() {
+                return true
+            }
+        }
+        .None => ()
+    }
+    for th in s.threads {
+        if th.thread.id == thread_id {
+            return th.thread.status == "error"
+        }
+    }
+    false
+}
+
+pub fn queue_for(s: State, thread_id: str) -> types.QueueState {
+    for q in s.queues {
+        if q.thread_id == thread_id {
+            return q.state.clone()
+        }
+    }
+    types.QueueState {}
+}
+
+pub fn pending_question_for(s: State, thread_id: str) -> Option<types.PendingQuestion> {
+    for q in s.pending_questions {
+        if q.thread_id == thread_id {
+            return .Some(q.clone())
+        }
+    }
+    for th in s.threads {
+        if th.thread.id == thread_id {
+            match th.pending_question {
+                .Some(q) => return .Some(q.clone()),
+                .None => ()
+            }
+        }
+    }
+    .None
+}
+
+pub fn current_question(s: State) -> Option<types.PendingQuestion> {
+    if s.selected_thread_id.is_empty() {
+        return .None
+    }
+    pending_question_for(s, s.selected_thread_id.clone())
+}
+
+pub fn thread_has_question(s: State, thread_id: str) -> bool {
+    pending_question_for(s, thread_id).is_some()
+}
+
+pub fn quota_summary(s: State) -> str {
+    let parts: Vec<str> = []
+    for entry in s.usage {
+        let name = provider_label(entry.name)
+        let quota_clone = entry.summary.quota.clone()
+        match quota_clone {
+            .Some(q) => {
+                if q.windows.len() > 0 {
+                    let best = 101.0
+                    for w in q.windows {
+                        if w.remaining_percent < best {
+                            best = w.remaining_percent
+                        }
+                    }
+                    if best <= 100.0 {
+                        parts.push("${name} ${format_percent(best)} left")
+                    }
+                } else if !q.plan.trim().is_empty() {
+                    parts.push(if q.plan.trim().starts_with(name) { q.plan.trim() } else { "${name} ${q.plan.trim()}" })
+                } else if q.budgets.len() > 0 {
+                    let b = q.budgets[0]
+                    let left = b.limit_usd - b.spent_usd
+                    parts.push("${name} ${format_usd(left)} left")
+                }
+            }
+            .None => {
+                match entry.summary.tier.clone() {
+                    .Some(t) => {
+                        if !t.name.trim().is_empty() {
+                            parts.push(if t.name.trim().starts_with(name) { t.name.trim() } else { "${name} ${t.name.trim()}" })
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    std.text.join(parts, "   ")
+}
+
+// ---------------------------------------------------------------------------
+// Models, mentions and commands
+// ---------------------------------------------------------------------------
+
+pub fn split_model_effort(id: str) -> (str, str) {
+    let lower = std.text.ascii_lower_str(id)
+    let marker = "#effort="
+    let idx = lower.find(marker) ?? 999_999u64
+    if idx < lower.len() {
+        let base = id[0..idx].clone()
+        let effort = std.text.ascii_lower_str(id[idx + marker.len()..id.len()].trim())
+        return (base, effort)
+    }
+    (id.clone(), "")
+}
+
+pub fn model_key(provider: types.ProviderKind, base_id: str) -> str {
+    "${provider.wire()}::${base_id}"
+}
+
+pub fn model_token(provider: types.ProviderKind, base_id: str) -> str {
+    let tail = base_name(base_id.clone())
+    let base = if tail.is_empty() || tail == "/" { base_id.clone() } else { tail }
+    "@${provider.wire()}/$base"
+}
+
+pub fn model_row_for(rows: Vec<ModelRow>, provider: types.ProviderKind, model_id: str) -> Option<ModelRow> {
+    let split = split_model_effort(model_id)
+    let base = split.0
+    let base_key = model_key(provider, base.clone())
+    for row in rows {
+        if row.provider == provider && (row.base_id == model_id || row.base_id == base || row.key == base_key) {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+pub fn selected_model_label(s: State) -> str {
+    if s.selected_model.is_empty() {
+        return "Choose model"
+    }
+    let rows = model_rows(s)
+    match model_row_for(rows, s.selected_provider, s.selected_model.clone()) {
+        .Some(row) => row.name,
+        .None => s.selected_model.clone(),
+    }
+}
+
+pub fn selected_effort_label(s: State) -> str {
+    let split = split_model_effort(s.selected_model.clone())
+    let effort = split.1
+    if !effort.is_empty() {
+        return effort_label(effort)
+    }
+    let rows = model_rows(s)
+    match model_row_for(rows, s.selected_provider, s.selected_model.clone()) {
+        .Some(row) => {
+            if !row.default_effort.is_empty() && row.variants.len() > 1 {
+                return effort_label(row.default_effort)
+            }
+            ""
+        }
+        .None => "",
+    }
+}
+
+priv fn st_variant_exists(variants: Vec<ModelVariant>, effort: str) -> (bool, i64) {
+    for i in 0..variants.len() {
+        if variants[i].effort == effort {
+            return (true, i.to_i64())
+        }
+    }
+    (false, -1)
+}
+
+priv fn st_cmp_model_rows(a: ModelRow, b: ModelRow) -> std.Ordering {
+    let ra = provider_rank(a.provider)
+    let rb = provider_rank(b.provider)
+    if ra < rb {
+        return .Less
+    }
+    if ra > rb {
+        return .Greater
+    }
+    if a.pinned && !b.pinned {
+        return .Less
+    }
+    if !a.pinned && b.pinned {
+        return .Greater
+    }
+    let lc = std.text.cmp(std.text.ascii_lower_str(a.name.clone()), std.text.ascii_lower_str(b.name.clone()))
+    if lc != .Equal {
+        return lc
+    }
+    std.text.cmp(a.base_id, b.base_id)
+}
+
+pub fn model_rows(s: State) -> Vec<ModelRow> {
+    let rows: Vec<ModelRow> = []
+    let query = s.model_query.trim().clone()
+    for info in s.models {
+        let split = split_model_effort(info.id.clone())
+        let base_id = split.0
+        let effort0 = split.1
+        let key = model_key(info.provider, base_id.clone())
+        let at: i64 = -1
+        for i in 0..rows.len() {
+            if rows[i].key == key {
+                at = i.to_i64()
+                break
+            }
+        }
+        if at < 0 {
+            let name = if info.label.trim().is_empty() || info.label == info.id {
+                base_id.clone()
+            } else {
+                info.label.trim().clone()
+            }
+            rows.push(ModelRow {
+                key: key.clone(),
+                provider: info.provider,
+                base_id: base_id.clone(),
+                name,
+                variants: [],
+                default_effort: info.default_effort.trim().clone(),
+                pinned: s.pinned_models.contains(key),
+                selected: false,
+            })
+            at = (rows.len() - 1).to_i64()
+        }
+        let idx = at.to_u64()
+        if rows[idx].default_effort.is_empty() && !info.default_effort.trim().is_empty() {
+            rows[idx].default_effort = info.default_effort.trim().clone()
+        }
+        if effort0.is_empty() {
+            let exists = st_variant_exists(rows[idx].variants.clone(), "default")
+            if !exists.0 {
+                let label = if info.label.trim().is_empty() { base_id.clone() } else { info.label.trim().clone() }
+                rows[idx].variants.push(ModelVariant { effort: "default", model_id: info.id.clone(), label })
+            }
+            for effort in info.reasoning_efforts {
+                let e = effort.trim().clone()
+                if e.is_empty() {
+                    continue
+                }
+                let ve = st_variant_exists(rows[idx].variants.clone(), e.clone())
+                if !ve.0 {
+                    let vid = "${info.id}#effort=${e}"
+                    rows[idx].variants.push(ModelVariant {
+                        effort: e.clone(),
+                        model_id: vid,
+                        label: "${rows[idx].name} ${effort_label(e)}",
+                    })
+                }
+            }
+        } else {
+            let ve = st_variant_exists(rows[idx].variants.clone(), effort0.clone())
+            if !ve.0 {
+                rows[idx].variants.push(ModelVariant {
+                    effort: effort0.clone(),
+                    model_id: info.id.clone(),
+                    label: info.label.trim().clone(),
+                })
+            }
+        }
+    }
+    let out: Vec<ModelRow> = []
+    for row in rows {
+        let selected = false
+        if row.provider == s.selected_provider {
+            for v in row.variants {
+                if v.model_id == s.selected_model {
+                    selected = true
+                    break
+                }
+            }
+        }
+        let next_row = row.clone()
+        next_row.selected = selected
+        if !query.is_empty() {
+            let hay = "${next_row.name} ${next_row.base_id} ${provider_section(next_row.provider)} ${provider_label(next_row.provider)}"
+            if fuzzy_score(query, hay) is .None {
+                continue
+            }
+        }
+        out.push(next_row)
+    }
+    out.sort_by { a, b => st_cmp_model_rows(a, b) }
+    out
+}
+
+pub fn selected_variant_model_id(row: ModelRow, effort: str) -> str {
+    for v in row.variants {
+        if v.effort == effort {
+            return v.model_id.clone()
+        }
+    }
+    if row.variants.len() > 0 {
+        return row.variants[0].model_id.clone()
+    }
+    row.base_id.clone()
+}
+
+pub fn first_selection(models: Vec<types.ModelInfo>, pinned: Vec<str>) -> (types.ProviderKind, str) {
+    let tmp = State { models: models.clone(), pinned_models: pinned.clone() }
+    let rows = model_rows(tmp)
+    if rows.len() > 0 {
+        let row = rows[0].clone()
+        let model_id = selected_variant_model_id(row.clone(), row.default_effort.clone())
+        return (row.provider, model_id)
+    }
+    (types.ProviderKind.Opencode, "opencode-go/deepseek-v4.1-flash")
+}
+
+pub fn trailing_mention_query(text: str) -> Option<str> {
+    let trimmed_end = text.len()
+    if trimmed_end == 0 {
+        return .None
+    }
+    let start = trimmed_end
+    while start > 0 {
+        let b = text.byte(start - 1)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            break
+        }
+        start -= 1
+    }
+    if start >= trimmed_end {
+        return .None
+    }
+    if text.byte(start) != '@' {
+        return .None
+    }
+    .Some(text[start + 1..trimmed_end].clone())
+}
+
+pub fn trailing_slash_query(text: str) -> Option<str> {
+    if !text.starts_with("/") {
+        return .None
+    }
+    let token = text[1..text.len()].clone()
+    if token.len() == 0 {
+        return .Some("")
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            return .None
+        }
+    }
+    .Some(token)
+}
+
+pub fn mention_candidates(s: State, query: str) -> Vec<MentionCandidate> {
+    let out: Vec<MentionCandidate> = []
+    let list_s = State {}
+    list_s.models = s.models.clone()
+    list_s.pinned_models = s.pinned_models.clone()
+    let rows = model_rows(list_s)
+    for row in rows {
+        let token = model_token(row.provider, row.base_id.clone())
+        let detail = "${provider_label(row.provider)} · ${row.base_id}"
+        let hay = "${row.name} ${row.base_id} ${provider_section(row.provider)}"
+        if !query.trim().is_empty() && fuzzy_score(query, hay) is .None {
+            continue
+        }
+        let model_id = selected_variant_model_id(row.clone(), row.default_effort.clone())
+        out.push(MentionCandidate {
+            token,
+            label: row.name.clone(),
+            detail,
+            provider: .Some(row.provider),
+            model_id,
+        })
+        if out.len() >= 8u64 {
+            break
+        }
+    }
+    for path in s.mention_files {
+        if out.len() >= 8u64 {
+            break
+        }
+        if !query.trim().is_empty() && fuzzy_score(query, path.clone()) is .None {
+            continue
+        }
+        out.push(MentionCandidate {
+            token: "@${path}",
+            label: base_name(path.clone()),
+            detail: path.clone(),
+            provider: .None,
+            model_id: "",
+        })
+    }
+    out
+}
+
+pub fn resolve_mentions(text: str, models: Vec<types.ModelInfo>) -> Vec<types.ModelMention> {
+    let tmp = State { models: models.clone() }
+    let rows = model_rows(tmp)
+    let tokens = text.split_whitespace()
+    let out: Vec<types.ModelMention> = []
+    for raw in tokens {
+        if !raw.starts_with("@") {
+            continue
+        }
+        let token = st_trim_punct(raw.clone())
+        if token.len() < 2 {
+            continue
+        }
+        for row in rows {
+            if model_token(row.provider, row.base_id.clone()) == token {
+                let exists = false
+                for m in out {
+                    if m.token == token {
+                        exists = true
+                        break
+                    }
+                }
+                if !exists {
+                    let model_id = selected_variant_model_id(row.clone(), row.default_effort.clone())
+                    out.push(types.ModelMention {
+                        token: token.clone(),
+                        provider: row.provider,
+                        model: model_id,
+                        label: row.name.clone(),
+                    })
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn st_trim_punct(token: str) -> str {
+    let out = token.clone()
+    while out.len() > 0 {
+        let last = out.byte(out.len() - 1)
+        if last == ',' || last == '.' || last == '!' || last == '?' || last == ':' || last == ';' || last == ')' || last == ']' || last == '}' {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn command_supported(s: State, cmd: types.CommandInfo) -> bool {
+    if cmd.kind != "native" {
+        return true
+    }
+    let name = std.text.ascii_lower_str(cmd.name.clone())
+    if name == "resolve" {
+        return !s.selected_thread_id.is_empty() && !s.drafting && !selected_thread_resolved(s)
+    }
+    if name == "reopen" {
+        return !s.selected_thread_id.is_empty() && !s.drafting && selected_thread_resolved(s)
+    }
+    name == "new" || name == "usage"
+}
+
+pub fn slash_candidates(s: State, query: str) -> Vec<types.CommandInfo> {
+    let out: Vec<types.CommandInfo> = []
+    let q = query.trim().clone()
+    for cmd in s.commands {
+        if !command_supported(s, cmd.clone()) {
+            continue
+        }
+        if !q.is_empty() {
+            let hay = "${cmd.name} ${cmd.description}"
+            if fuzzy_score(q, hay) is .None {
+                continue
+            }
+        }
+        out.push(cmd.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+pub fn attachment_allowed_mime(mime: str) -> bool {
+    let lower = std.text.ascii_lower_str(mime.trim())
+    let idx = lower.find(";") ?? lower.len()
+    let base = if idx < lower.len() { lower[0..idx].trim().clone() } else { lower.clone() }
+    base == "image/png" || base == "image/jpeg" || base == "image/jpg" || base == "image/webp" || base == "image/gif"
+}
+
+pub fn add_attachment(mut s: State, name: str, mime: str, data: str) -> bool {
+    if s.attachments.len() >= MAX_ATTACHMENTS {
+        s.toast = "You can attach up to 4 images."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return false
+    }
+    if !attachment_allowed_mime(mime.clone()) {
+        s.toast = "${name}: only PNG, JPEG, WebP and GIF images are supported."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return false
+    }
+    if data.is_empty() {
+        s.toast = "${name}: image data is empty."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return false
+    }
+    let text_bytes = std.bytes.Bytes.new()
+    text_bytes.push_str(data.clone())
+    let decoded = std.enc.base64_decode_vec(text_bytes.view_of(), std.enc.Base64.Standard) ?? []
+    if decoded.len() == 0 || decoded.len() > MAX_ATTACHMENT_BYTES {
+        s.toast = "${name}: image is empty or larger than 5 MB."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return false
+    }
+    let valid = try {
+        let _ = image.inspect(decoded.view_of(), image.Caps.default())?
+        true
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false,
+    }
+    if !valid {
+        s.toast = "${name}: image could not be decoded."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return false
+    }
+    s.attachment_seq += 1
+    let id = "att-${s.attachment_seq}"
+    s.attachments.push(PendingAttachment {
+        id,
+        name: name.clone(),
+        mime_type: mime.clone(),
+        data: data.clone(),
+        size_bytes: decoded.len().to_i64(),
+    })
+    true
+}
+
+pub fn remove_attachment(mut s: State, id: str) {
+    let kept: Vec<PendingAttachment> = []
+    for att in s.attachments {
+        if att.id != id {
+            kept.push(att.clone())
+        }
+    }
+    s.attachments = kept
+}
+
+pub fn attachment_inputs(s: State) -> Vec<types.AttachmentInput> {
+    let out: Vec<types.AttachmentInput> = []
+    for att in s.attachments {
+        out.push(types.AttachmentInput {
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            data: att.data.clone(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Diff, QR, questions and markdown helpers
+// ---------------------------------------------------------------------------
+
+pub fn diff_rows(patch: str) -> Vec<DiffRow> {
+    let out: Vec<DiffRow> = []
+    let cursor = diff.patch_rows(patch)
+    let guard: u64 = 0
+    loop {
+        let opt = diff.PatchRows.next(mut cursor)
+        let row = match opt {
+            .Some(r) => r,
+            .None => break,
+        }
+        guard += 1
+        if guard > 2000u64 {
+            break
+        }
+        let span = diff.PatchRow.raw(row)
+        let kind = "meta"
+        let text = ""
+        if span.start < patch.len() && span.end <= patch.len() && span.start <= span.end {
+            let piece: view str = patch[span.start..span.end]
+            text = piece.trim_end().clone()
+            if text.starts_with("--- ") || text.starts_with("+++ ") || text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("\\") {
+                kind = "meta"
+            } else if text.len() > 0 {
+                let first = text.byte(0)
+                if first == '+' {
+                    kind = "add"
+                } else if first == '-' {
+                    kind = "del"
+                } else if first == ' ' {
+                    kind = "ctx"
+                } else if first == '@' {
+                    kind = "hunk"
+                }
+            }
+        }
+        out.push(DiffRow { kind: kind.clone(), text })
+    }
+    out
+}
+
+pub fn qr_grid_fallback(content: str) -> QrGrid {
+    let size: u64 = 29
+    let cells = Vec.filled<u8>(size * size, 0u8)
+    let g = QrGrid { size, cells }
+    st_qr_set_finder(mut g, 0u64, 0u64)
+    st_qr_set_finder(mut g, 0u64, size - 7)
+    st_qr_set_finder(mut g, size - 7, 0u64)
+    let seed: u64 = 1469598103934665603u64
+    for i in 0..content.len() {
+        seed ^= content.byte(i).to_u64()
+        seed = seed.wrapping_mul(1099511628211u64)
+    }
+    for r in 0..size {
+        for c in 0..size {
+            let in_finder = (r < 8 && c < 8) || (r < 8 && c >= size - 8) || (r >= size - 8 && c < 8)
+            if in_finder {
+                continue
+            }
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            if (seed & 1) == 1 {
+                g.cells[r * size + c] = 1
+            }
+        }
+    }
+    g
+}
+
+priv fn st_qr_set_finder(mut g: QrGrid, top: u64, left: u64) {
+    for r in 0..7u64 {
+        for c in 0..7u64 {
+            let edge = r == 0 || r == 6 || c == 0 || c == 6
+            let core = r >= 2 && r <= 4 && c >= 2 && c <= 4
+            if edge || core {
+                g.cells[(top + r) * g.size + left + c] = 1
+            }
+        }
+    }
+}
+
+pub fn qr_grid_from_svg(svg: str) -> Option<QrGrid> {
+    let marker = "viewBox=\"0 0 "
+    let idx = svg.find(marker) ?? 999_999u64
+    if idx >= svg.len() {
+        return .None
+    }
+    let rest: view str = svg[idx + marker.len()..svg.len()]
+    let i: u64 = 0
+    let size: u64 = 0
+    while i < rest.len() && rest.byte(i) >= '0' && rest.byte(i) <= '9' {
+        size = size * 10 + (rest.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if size < 9 || size > 129 {
+        return .None
+    }
+    let g = QrGrid { size, cells: Vec.filled<u8>(size * size, 0u8) }
+    let at: u64 = 0
+    let found = false
+    while at + 6 < svg.len() {
+        if svg.byte(at) == 'M' {
+            let p = at + 1
+            let x = st_parse_digits(svg, mut p)
+            if p < svg.len() && svg.byte(p) == ',' {
+                p += 1
+                let y = st_parse_digits(svg, mut p)
+                if x < size && y < size && p + 8 <= svg.len() {
+                    let tail: view str = svg[p..p + 8]
+                    if tail == "h1v1h-1z" {
+                        g.cells[y * size + x] = 1
+                        found = true
+                        at = p + 8
+                        continue
+                    }
+                }
+            }
+        }
+        at += 1
+    }
+    if !found {
+        return .None
+    }
+    .Some(g)
+}
+
+priv fn st_parse_digits(text: str, mut at: u64) -> u64 {
+    let value: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b < '0' || b > '9' {
+            break
+        }
+        value = value * 10 + (b - '0').to_u64()
+        at += 1
+    }
+    value
+}
+
+pub fn qr_grid_for_pairing(mobile: types.MobileStatus) -> QrGrid {
+    match mobile.pairing {
+        .Some(pair) => {
+            if qr_grid_from_svg(pair.qr_svg.clone())  is .Some(g) {
+                return g
+            }
+            qr_grid_fallback(pair.pair_url.clone())
+        }
+        .None => qr_grid_fallback(mobile.url.clone()),
+    }
+}
+
+pub fn reset_question_drafts(mut s: State, q: types.PendingQuestion) {
+    let drafts: Vec<QuestionAnswerDraft> = []
+    for _q in q.questions {
+        drafts.push(QuestionAnswerDraft {})
+    }
+    s.question_answers = drafts
+    s.question_index = 0
+}
+
+pub fn question_draft_ready(s: State, q: types.PendingQuestion) -> bool {
+    if s.question_answers.len() != q.questions.len() {
+        return false
+    }
+    for a in s.question_answers {
+        if a.selected.len() == 0 && a.other.trim().is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn build_question_reply(s: State, q: types.PendingQuestion) -> types.QuestionReply {
+    let answers: Vec<types.QuestionAnswer> = []
+    for i in 0..q.questions.len() {
+        let qi = q.questions[i]
+        let sel = if i < s.question_answers.len() { s.question_answers[i].selected.clone() } else { [] }
+        let other = if i < s.question_answers.len() { s.question_answers[i].other.trim().clone() } else { "" }
+        let chosen: Vec<str> = []
+        for opt in sel {
+            chosen.push(opt.clone())
+        }
+        if !other.is_empty() {
+            if !chosen.contains(other.clone()) {
+                chosen.push(other.clone())
+            }
+        }
+        answers.push(types.QuestionAnswer {
+            question: qi.question.clone(),
+            selected: chosen,
+            other,
+        })
+    }
+    types.QuestionReply { answers, cancelled: false }
+}
+
+pub fn markdown_blocks(src: str) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    let lines = src.lines()
+    let prose = ""
+    let code = ""
+    let lang = ""
+    let in_code = false
+    for line in lines {
+        let trimmed = line.trim().clone()
+        if trimmed.starts_with("```") {
+            if in_code {
+                let body = if !code.is_empty() { code.clone() } else { "" }
+                out.push(MdBlock.Code { lang: lang.clone(), code: body })
+                code = ""
+                lang = ""
+                in_code = false
+            } else {
+                if !prose.trim().is_empty() {
+                    out.push(MdBlock.Prose(prose.trim().clone()))
+                }
+                prose = ""
+                lang = trimmed[3..trimmed.len()].trim().clone()
+                in_code = true
+            }
+            continue
+        }
+        if in_code {
+            if !code.is_empty() {
+                code.push("\n")
+            }
+            code.push(line.clone())
+        } else {
+            if !prose.is_empty() {
+                prose.push("\n")
+            }
+            prose.push(line.clone())
+        }
+    }
+    if in_code {
+        out.push(MdBlock.Code { lang: lang.clone(), code: code.clone() })
+    }
+    if !prose.trim().is_empty() {
+        out.push(MdBlock.Prose(prose.trim().clone()))
+    }
+    out
+}
+
+pub fn strip_ansi(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let seg: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 27u8 && at + 1 < text.len() && text.byte(at + 1) == '[' {
+            if at > seg {
+                let piece: str = text[seg..at].clone()
+                out.push(piece)
+            }
+            at += 2
+            while at < text.len() {
+                let c = text.byte(at)
+                at += 1
+                if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+                    break
+                }
+            }
+            seg = at
+        } else {
+            at += 1
+        }
+    }
+    if seg < text.len() {
+        let tail: str = text[seg..text.len()].clone()
+        out.push(tail)
+    }
+    out
+}
+
+pub fn markdown_plain(text: str) -> str {
+    let rendered = md.to_ansi(text.clone(), 100u64)
+    strip_ansi(rendered).trim().clone()
+}
+
+// ---------------------------------------------------------------------------
+// Update: pure state machine
+// ---------------------------------------------------------------------------
+
+pub fn derive_title(content: str, attachment_count: u64) -> str {
+    let trimmed = content.trim().clone()
+    if trimmed.is_empty() {
+        if attachment_count > 0 {
+            return "Image attachment"
+        }
+        return "New thread"
+    }
+    let lines = trimmed.lines()
+    let first = ""
+    if lines.len() > 0 {
+        first = lines[0].trim().clone()
+    }
+    if first.len() > 72 {
+        first = first[0..72].clone()
+    }
+    if first.is_empty() {
+        return "New thread"
+    }
+    first
+}
+
+pub fn push_command(mut s: State, move cmd: types.EngineCommand) {
+    s.outbox.push(move cmd)
+}
+
+pub fn select_thread_impl(mut s: State, id: str) {
+    if id.is_empty() {
+        return
+    }
+    let th_opt = thread_by_id(s, id.clone())
+    s.drafting = false
+    s.selected_thread_id = id.clone()
+    s.git_status = .None
+    s.git_actions_open = false
+    s.modal = .NoModal
+    s.lightbox = .None
+    s.renaming_thread_id = ""
+    s.rename_text = ""
+    s.detail_loaded = false
+    s.messages = []
+    s.has_more = false
+    s.loading_earlier = false
+    s.children = []
+    s.checkpoint = .None
+    s.checkpoint_dismissed = false
+    s.question_answers = []
+    s.question_index = 0
+    s.usage_info = .None
+    s.subagent_detail = .None
+    s.selected_subagent = ""
+    s.composer_text = ""
+    s.attachments = []
+    s.editing = .None
+    s.handoff = .None
+    s.handoff_expanded = false
+    s.model_picker_open = false
+    s.model_query = ""
+    s.queue_edit_id = ""
+    s.queue_edit_text = ""
+    s.mentions_suppressed = false
+    s.slash_suppressed = false
+    s.thread = .None
+    let cwd = ""
+    match th_opt {
+        .Some(t) => {
+            s.thread = .Some(t.clone())
+            s.selected_provider = t.active_provider
+            s.selected_model = t.active_model.clone()
+            let repo = opt_str(t.worktree_repo.clone())
+            cwd = if !repo.trim().is_empty() { repo.trim().clone() } else { t.cwd.trim().clone() }
+        }
+        .None => ()
+    }
+    s.outbox.push(types.EngineCommand.Subscribe { thread_id: id.clone() })
+    s.outbox.push(types.EngineCommand.GetThread { thread_id: id.clone() })
+    s.outbox.push(types.EngineCommand.GetCommands {
+        thread_id: id.clone(),
+        cwd,
+        provider: .Some(s.selected_provider),
+    })
+    s.outbox.push(types.EngineCommand.GetHandoffPreview {
+        thread_id: id.clone(),
+        provider: .Some(s.selected_provider),
+    })
+}
+
+pub fn start_new_draft(mut s: State) {
+    let cwd = s.draft_cwd.trim().clone()
+    if selected_thread(s)  is .Some(t) {
+        let repo = opt_str(t.worktree_repo.clone())
+        if !repo.trim().is_empty() {
+            cwd = repo.trim().clone()
+        } else if !t.cwd.trim().is_empty() {
+            cwd = t.cwd.trim().clone()
+        }
+    }
+    if cwd.is_empty() && s.projects.len() > 0 {
+        cwd = s.projects[0].path.trim().clone()
+    }
+    s.drafting = true
+    s.selected_thread_id = ""
+    s.thread = .None
+    s.detail_loaded = false
+    s.messages = []
+    s.has_more = false
+    s.loading_earlier = false
+    s.children = []
+    s.checkpoint = .None
+    s.checkpoint_dismissed = false
+    s.question_answers = []
+    s.question_index = 0
+    s.usage_info = .None
+    s.subagent_detail = .None
+    s.selected_subagent = ""
+    s.composer_text = ""
+    s.attachments = []
+    s.editing = .None
+    s.handoff = .None
+    s.handoff_expanded = false
+    s.model_picker_open = false
+    s.model_query = ""
+    s.queue_edit_id = ""
+    s.queue_edit_text = ""
+    s.renaming_thread_id = ""
+    s.modal = .NoModal
+    s.lightbox = .None
+    s.draft_cwd = cwd.clone()
+    s.draft_branch = ""
+    s.draft_worktree = false
+    s.focus_key = "root/frame/workspace/main/body/center/composer/composer-inner/composer-card/input-lines/line0"
+    s.outbox.push(types.EngineCommand.GetCommands {
+        thread_id: "",
+        cwd: cwd.clone(),
+        provider: .Some(s.selected_provider),
+    })
+}
+
+pub fn append_newline_target(mut s: State) {
+    match s.editing {
+        .Some(ed) => {
+            let copy = ed.clone()
+            copy.content.push("\n")
+            s.editing = .Some(copy)
+        }
+        .None => {
+            s.composer_text.push("\n")
+        }
+    }
+    s.mentions_suppressed = false
+    s.slash_suppressed = false
+}
+
+pub fn set_composer_line(mut s: State, ix: u64, text: str) {
+    let lines = s.composer_text.split("\n")
+    if ix >= lines.len() {
+        return
+    }
+    lines[ix] = text.clone()
+    s.composer_text = std.text.join(lines, "\n")
+    s.mentions_suppressed = false
+    s.slash_suppressed = false
+}
+
+pub fn composer_lines(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    if lines.len() == 0 {
+        return [""]
+    }
+    lines
+}
+
+pub fn insert_composer_token(mut s: State, token: str) {
+    match s.editing {
+        .Some(ed) => {
+            let copy = ed.clone()
+            copy.content = st_replace_trailing_token(copy.content.clone(), token)
+            s.editing = .Some(copy)
+        }
+        .None => {
+            s.composer_text = st_replace_trailing_token(s.composer_text.clone(), token)
+        }
+    }
+    s.mentions_suppressed = false
+    s.slash_suppressed = false
+}
+
+priv fn st_replace_trailing_token(text: str, replacement: str) -> str {
+    let end = text.len()
+    if end == 0 {
+        return replacement.clone()
+    }
+    let start = end
+    while start > 0 {
+        let b = text.byte(start - 1)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            break
+        }
+        start -= 1
+    }
+    let prefix: str = text[0..start].clone()
+    let out = prefix
+    out.push(replacement.clone())
+    out.push(" ")
+    out
+}
+
+pub fn native_command_from(content: str) -> str {
+    let trimmed = content.trim().clone()
+    if !trimmed.starts_with("/") {
+        return ""
+    }
+    let rest = trimmed[1..trimmed.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            end = i
+            break
+        }
+    }
+    let name = std.text.ascii_lower_str(rest[0..end].trim())
+    if name == "resolve" || name == "reopen" || name == "new" || name == "usage" {
+        return name
+    }
+    ""
+}
+
+pub fn run_native_command(mut s: State, name: str) -> bool {
+    if name == "new" {
+        start_new_draft(mut s)
+        return true
+    }
+    if name == "usage" {
+        s.drawer_open = true
+        s.drawer_kind = .Usage
+        s.outbox.push(types.EngineCommand.GetUsage { refresh: false })
+        return true
+    }
+    if name == "resolve" || name == "reopen" {
+        if s.selected_thread_id.is_empty() {
+            return false
+        }
+        let target = name == "resolve"
+        let tid = s.selected_thread_id.clone()
+        s.outbox.push(types.EngineCommand.UpdateThread {
+            thread_id: tid,
+            title: .None,
+            provider: .None,
+            model: .None,
+            resolved: .Some(target),
+        })
+        return true
+    }
+    false
+}
+
+pub fn submit_composer_update(mut s: State, steer: bool) {
+    if s.pending_send is .Some(_) {
+        return
+    }
+    match s.editing {
+        .Some(_) => {
+            submit_edit_update(mut s)
+            return
+        }
+        .None => ()
+    }
+    let content = s.composer_text.trim().clone()
+    if content.is_empty() && s.attachments.len() == 0 {
+        return
+    }
+    let native_name = native_command_from(content.clone())
+    if !native_name.is_empty() {
+        let _ = run_native_command(mut s, native_name);
+        s.composer_text = ""
+        s.mentions_suppressed = false
+        s.slash_suppressed = false
+        return
+    }
+    let mentions = resolve_mentions(content.clone(), s.models.clone())
+    let attachments = attachment_inputs(s)
+    let provider = s.selected_provider
+    let model = s.selected_model.clone()
+    if s.drafting || s.selected_thread_id.is_empty() {
+        let cwd = s.draft_cwd.trim().clone()
+        if cwd.is_empty() && s.projects.len() > 0 {
+            cwd = s.projects[0].path.trim().clone()
+        }
+        if cwd.is_empty() {
+            s.toast = "Choose a project folder first."
+            s.toast_until_ms = s.now_ms + TOAST_MS
+            return
+        }
+        let title = derive_title(content.clone(), s.attachments.len())
+        let pending = PendingSend {
+            title: title.clone(),
+            cwd: cwd.clone(),
+            provider,
+            model: model.clone(),
+            create_worktree: s.draft_worktree,
+            branch: s.draft_branch.trim().clone(),
+            content: content.clone(),
+            mentions,
+            attachments: attachments.clone(),
+        }
+        s.pending_send = .Some(pending)
+        s.outbox.push(types.EngineCommand.CreateThread {
+            title,
+            cwd,
+            provider,
+            model,
+            create_worktree: s.draft_worktree,
+            branch: s.draft_branch.trim().clone(),
+            parent_thread_id: "",
+        })
+        s.composer_text = ""
+        s.attachments = []
+        s.model_picker_open = false
+        s.mentions_suppressed = false
+        s.slash_suppressed = false
+        return
+    }
+    let tid = s.selected_thread_id.clone()
+    let running = thread_is_running(s, tid.clone())
+    if live_turn_for(s, tid.clone())  is .Some(live) {
+        if live.mirrored {
+            s.toast = "This mirrored subagent thread is read-only."
+            s.toast_until_ms = s.now_ms + TOAST_MS
+            return
+        }
+    }
+    let redirect = ""
+    if steer && running {
+        if live_turn_for(s, tid.clone())  is .Some(live) {
+            redirect = live.turn_id.clone()
+        }
+    }
+    s.outbox.push(types.EngineCommand.SendMessage {
+        thread_id: tid,
+        content,
+        provider: .Some(provider),
+        model: .Some(model),
+        mentions,
+        attachments,
+        redirect_turn_id: redirect,
+    })
+    s.composer_text = ""
+    s.attachments = []
+    s.model_picker_open = false
+    s.mentions_suppressed = false
+    s.slash_suppressed = false
+    s.handoff = .None
+}
+
+pub fn submit_edit_update(mut s: State) {
+    let ed_opt = s.editing
+    let ed = match ed_opt {
+        .Some(e) => e.clone(),
+        .None => return,
+    }
+    if ed.content.trim().is_empty() && s.attachments.len() == 0 {
+        s.toast = "Message cannot be empty."
+        s.toast_until_ms = s.now_ms + TOAST_MS
+        return
+    }
+    if s.selected_thread_id.is_empty() {
+        return
+    }
+    let mentions = resolve_mentions(ed.content.clone(), s.models.clone())
+    let attachments = attachment_inputs(s)
+    let cp_id = if ed.revert { ed.checkpoint_id.clone() } else { "" }
+    s.outbox.push(types.EngineCommand.EditMessage {
+        thread_id: s.selected_thread_id.clone(),
+        message_id: ed.message_id.clone(),
+        content: ed.content.clone(),
+        provider: .Some(s.selected_provider),
+        model: .Some(s.selected_model.clone()),
+        mentions,
+        attachments,
+        revert: ed.revert,
+        checkpoint_id: cp_id,
+    })
+    s.editing = .None
+    s.attachments = []
+    s.model_picker_open = false
+}
+
+pub fn set_queue_state(mut s: State, thread_id: str, state: types.QueueState) {
+    for i in 0..s.queues.len() {
+        if s.queues[i].thread_id == thread_id {
+            s.queues[i].state = state.clone()
+            return
+        }
+    }
+    s.queues.push(ThreadQueue { thread_id: thread_id.clone(), state: state.clone() })
+}
+
+pub fn queue_item_ids(q: types.QueueState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in q.items {
+        ids.push(item.id.clone())
+    }
+    ids
+}
+
+pub fn reordered_ids(before: Vec<str>, item_id: str, delta: i64) -> Vec<str> {
+    let n = before.len()
+    if n < 2 {
+        return before.clone()
+    }
+    let at: i64 = -1
+    for i in 0..n {
+        if before[i] == item_id {
+            at = i.to_i64()
+            break
+        }
+    }
+    if at < 0 {
+        return before.clone()
+    }
+    let idx = at.to_u64()
+    let target = if delta < 0 {
+        if idx == 0 { return before.clone() }
+        idx - 1
+    } else {
+        if idx + 1 >= n { return before.clone() }
+        idx + 1
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if i == idx {
+            out.push(before[target].clone())
+        } else if i == target {
+            out.push(before[idx].clone())
+        } else {
+            out.push(before[i].clone())
+        }
+    }
+    out
+}
+
+pub fn apply_queue_move(mut s: State, item_id: str, delta: i64) {
+    let tid = s.selected_thread_id.clone()
+    if tid.is_empty() {
+        return
+    }
+    let q = queue_for(s, tid.clone())
+    if q.items.len() < 2 {
+        return
+    }
+    let before = queue_item_ids(q.clone())
+    let ids = reordered_ids(before.clone(), item_id.clone(), delta)
+    let same = true
+    if before.len() == ids.len() {
+        for i in 0..before.len() {
+            if before[i] != ids[i] {
+                same = false
+                break
+            }
+        }
+    } else {
+        same = false
+    }
+    if same {
+        return
+    }
+    let items: Vec<types.QueueItem> = []
+    for id in ids.clone() {
+        for item in q.items {
+            if item.id == id {
+                items.push(item.clone())
+                break
+            }
+        }
+    }
+    let new_q = q.clone()
+    new_q.items = items
+    set_queue_state(mut s, tid.clone(), new_q.clone())
+    s.outbox.push(types.EngineCommand.ReorderQueue {
+        thread_id: tid,
+        before,
+        ids: queue_item_ids(new_q),
+    })
+}
+
+pub fn tick_state(mut s: State, now: i64) {
+    s.now_ms = now
+    if !s.toast.is_empty() && s.toast_until_ms > 0 && now >= s.toast_until_ms {
+        s.toast = ""
+        s.toast_until_ms = 0
+        s.revision += 1
+    }
+}
+
+pub fn clear_question_summary(mut s: State, thread_id: str) {
+    for i in 0..s.threads.len() {
+        if s.threads[i].thread.id == thread_id {
+            s.threads[i].pending_question = .None
+            break
+        }
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    s.revision += 1
+    match move msg {
+        .Bootstrap => {
+            if s.initialized {
+                return
+            }
+            s.initialized = true
+            s.outbox.push(types.EngineCommand.GetPrefs)
+            s.outbox.push(types.EngineCommand.ListThreads)
+            s.outbox.push(types.EngineCommand.GetProjects)
+            s.outbox.push(types.EngineCommand.GetUsage { refresh: false })
+            s.outbox.push(types.EngineCommand.GetMobileStatus)
+            let cwd = s.draft_cwd.trim().clone()
+            s.outbox.push(types.EngineCommand.GetModels { cwd: cwd.clone() })
+            s.outbox.push(types.EngineCommand.GetCommands {
+                thread_id: "",
+                cwd,
+                provider: .Some(s.selected_provider),
+            })
+        }
+        .Tick(now) => {
+            tick_state(mut s, now)
+        }
+        .Quit => {
+            s.quit_requested = true
+        }
+        .NewThread => {
+            start_new_draft(mut s)
+        }
+        .SelectThread(id) => {
+            select_thread_impl(mut s, id)
+        }
+        .SearchChanged(text) => {
+            s.search_query = text
+        }
+        .FocusSearch => {
+            s.focus_key = "root/frame/workspace/sidebar/search"
+        }
+        .ClearSearch => {
+            s.search_query = ""
+        }
+        .ToggleSidebar => {
+            s.sidebar_collapsed = !s.sidebar_collapsed
+        }
+        .ToggleShowResolved => {
+            s.show_resolved = !s.show_resolved
+        }
+        .StartRename(id) => {
+            s.renaming_thread_id = id.clone()
+            match thread_by_id(s, id) {
+                .Some(t) => s.rename_text = t.title.clone(),
+                .None => s.rename_text = ""
+            }
+        }
+        .RenameChanged(text) => {
+            s.rename_text = text
+        }
+        .CommitRename => {
+            let id = s.renaming_thread_id.clone()
+            let title = s.rename_text.trim().clone()
+            if !id.is_empty() && !title.is_empty() {
+                s.outbox.push(types.EngineCommand.UpdateThread {
+                    thread_id: id,
+                    title: .Some(title),
+                    provider: .None,
+                    model: .None,
+                    resolved: .None,
+                })
+            }
+            s.renaming_thread_id = ""
+            s.rename_text = ""
+        }
+        .CancelRename => {
+            s.renaming_thread_id = ""
+            s.rename_text = ""
+        }
+        .ToggleResolved(id) => {
+            let cur = match thread_by_id(s, id.clone()) {
+                .Some(t) => t.resolved,
+                .None => false,
+            }
+            s.outbox.push(types.EngineCommand.UpdateThread {
+                thread_id: id.clone(),
+                title: .None,
+                provider: .None,
+                model: .None,
+                resolved: .Some(!cur),
+            })
+            if s.thread  is .Some(t) {
+                if t.id == id {
+                    let copy = t.clone()
+                    copy.resolved = !cur
+                    s.thread = .Some(copy)
+                }
+            }
+        }
+        .DeleteThread(id) => {
+            s.outbox.push(types.EngineCommand.DeleteThread { thread_id: id })
+        }
+        .PickProject(path) => {
+            s.draft_cwd = path.trim().clone()
+            if s.selected_thread_id.is_empty() {
+                // Changing projects in the initial empty view keeps the pending prompt.
+                s.drafting = true
+            } else if !s.drafting {
+                start_new_draft(mut s)
+                s.draft_cwd = path.trim().clone()
+            }
+            let cwd = s.draft_cwd.clone()
+            s.outbox.push(types.EngineCommand.GetCommands {
+                thread_id: "",
+                cwd: cwd.clone(),
+                provider: .Some(s.selected_provider),
+            })
+            s.outbox.push(types.EngineCommand.GetModels { cwd })
+        }
+        .DraftCwdChanged(path) => {
+            s.draft_cwd = path.trim().clone()
+            let cwd = s.draft_cwd.clone()
+            if s.drafting {
+                s.outbox.push(types.EngineCommand.GetCommands {
+                    thread_id: "",
+                    cwd: cwd.clone(),
+                    provider: .Some(s.selected_provider),
+                })
+                s.outbox.push(types.EngineCommand.GetModels { cwd })
+            }
+        }
+        .DraftWorktreeToggled => {
+            s.draft_worktree = !s.draft_worktree
+            if !s.draft_worktree {
+                s.draft_branch = ""
+            }
+        }
+        .DraftBranchChanged(text) => {
+            s.draft_branch = text
+        }
+        .ComposerChanged(text) => {
+            s.composer_text = text
+            s.mentions_suppressed = false
+            s.slash_suppressed = false
+        }
+        .ComposerLineChanged(ix, text) => {
+            set_composer_line(mut s, ix, text)
+        }
+        .ComposerNewline => {
+            append_newline_target(mut s)
+        }
+        .ToggleHandoff => {
+            s.handoff_expanded = !s.handoff_expanded
+        }
+        .Submit => {
+            submit_composer_update(mut s, false)
+        }
+        .SubmitSteer => {
+            submit_composer_update(mut s, true)
+        }
+        .StopTurn => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.CancelTurn { thread_id: tid })
+            }
+        }
+        .SetProvider(kind) => {
+            s.selected_provider = kind
+            let rows = model_rows(s)
+            let chosen = ""
+            for row in rows {
+                if row.provider == kind {
+                    chosen = selected_variant_model_id(row.clone(), row.default_effort.clone())
+                    break
+                }
+            }
+            if !chosen.is_empty() {
+                s.selected_model = chosen
+            }
+            if !s.selected_thread_id.is_empty() {
+                s.outbox.push(types.EngineCommand.GetHandoffPreview {
+                    thread_id: s.selected_thread_id.clone(),
+                    provider: .Some(s.selected_provider),
+                })
+            }
+        }
+        .ToggleModelPicker => {
+            s.model_picker_open = !s.model_picker_open
+            if s.model_picker_open {
+                s.model_query = ""
+            }
+        }
+        .CloseModelPicker => {
+            s.model_picker_open = false
+            s.model_query = ""
+        }
+        .ModelQueryChanged(text) => {
+            s.model_query = text
+        }
+        .PickModel(provider, model_id) => {
+            s.selected_provider = provider
+            s.selected_model = model_id
+            s.model_picker_open = false
+            s.model_query = ""
+            if !s.selected_thread_id.is_empty() {
+                if !active_running(s) {
+                    s.outbox.push(types.EngineCommand.UpdateThread {
+                        thread_id: s.selected_thread_id.clone(),
+                        title: .None,
+                        provider: .Some(s.selected_provider),
+                        model: .Some(s.selected_model.clone()),
+                        resolved: .None,
+                    })
+                }
+                s.outbox.push(types.EngineCommand.GetHandoffPreview {
+                    thread_id: s.selected_thread_id.clone(),
+                    provider: .Some(s.selected_provider),
+                })
+            }
+        }
+        .PickModelEffort(provider, base_id, effort) => {
+            let model_id = if effort == "default" {
+                base_id
+            } else {
+                "${base_id}#effort=${effort}"
+            }
+            update(mut s, Msg.PickModel(provider, model_id))
+        }
+        .TogglePinModel(key) => {
+            let next: Vec<str> = []
+            let had = false
+            for p in s.pinned_models {
+                if p == key {
+                    had = true
+                } else {
+                    next.push(p.clone())
+                }
+            }
+            if !had {
+                let new_next: Vec<str> = [key.clone()]
+                for p in next {
+                    new_next.push(p.clone())
+                }
+                next = new_next
+                if next.len() > MAX_PINNED_MODELS {
+                    let capped: Vec<str> = []
+                    for i in 0..MAX_PINNED_MODELS {
+                        capped.push(next[i].clone())
+                    }
+                    next = capped
+                }
+            }
+            s.pinned_models = next.clone()
+            s.prefs.pinned_models = next.clone()
+            s.outbox.push(types.EngineCommand.UpdatePrefs {
+                patch: types.PrefsPatch {
+                    pinned_models: .Some(next),
+                    ..types.PrefsPatch {}
+                },
+            })
+        }
+        .ChooseImage => s.choosing_image = true,
+        .ChooseProject => s.choosing_project = true,
+        .ToggleGitActions => {
+            if !s.drawer_open || s.drawer_kind != .Diff {
+                update(mut s, .OpenDrawer(.Diff))
+                s.git_actions_open = true
+            } else {
+                s.git_actions_open = !s.git_actions_open
+            }
+        }
+        .AttachImage(name, mime, data) => {
+            let _ = add_attachment(mut s, name, mime, data);
+        }
+        .RemoveAttachment(id) => {
+            remove_attachment(mut s, id)
+        }
+        .PickMention(provider, model_id, token) => {
+            let prefix = "@${provider.wire()}/"
+            let split = split_model_effort(model_id.clone())
+            let id = split.0
+            let suffix = base_name(id.clone())
+            let tok = if !token.is_empty() { token } else { "${prefix}${suffix}" }
+            insert_composer_token(mut s, tok)
+        }
+        .PickFileMention(token) => {
+            insert_composer_token(mut s, token)
+        }
+        .PickCommand(name) => {
+            if native_command_from("/${name}") == name {
+                let _ = run_native_command(mut s, name);
+                s.composer_text = ""
+                s.mentions_suppressed = false
+                s.slash_suppressed = false
+            } else {
+                insert_composer_token(mut s, "/${name}")
+            }
+        }
+        .ClosePopovers => {
+            s.model_picker_open = false
+            s.model_query = ""
+            s.mentions_suppressed = true
+            s.slash_suppressed = true
+        }
+        .CloseTop => {
+            if s.modal != .NoModal {
+                s.modal = .NoModal
+                s.lightbox = .None
+            } else if s.model_picker_open {
+                s.model_picker_open = false
+                s.model_query = ""
+            } else if s.drawer_open {
+                s.drawer_open = false
+            } else if !s.renaming_thread_id.is_empty() {
+                s.renaming_thread_id = ""
+                s.rename_text = ""
+            } else {
+                s.mentions_suppressed = true
+                s.slash_suppressed = true
+            }
+        }
+        .StartEdit(message_id) => {
+            let found = false
+            let content = ""
+            for m in s.messages {
+                if m.id == message_id && m.role == types.MessageRole.User {
+                    found = true
+                    content = m.content.clone()
+                    break
+                }
+            }
+            if found {
+                let revert = false
+                let cp_id = ""
+                match s.checkpoint {
+                    .Some(cp) => {
+                        if cp.pending || cp.excluded || cp.undo {
+                            revert = false
+                        } else {
+                            revert = true
+                            cp_id = cp.id.clone()
+                        }
+                    }
+                    .None => ()
+                }
+                s.editing = .Some(EditDraft {
+                    message_id,
+                    content,
+                    revert,
+                    checkpoint_id: cp_id,
+                })
+                s.model_picker_open = false
+                s.attachments = []
+                s.focus_key = "root/frame/workspace/main/body/center/composer/composer-inner/composer-card/edit-lines/edit0"
+            }
+        }
+        .EditChanged(text) => {
+            match s.editing {
+                .Some(ed) => {
+                    let copy = ed.clone()
+                    copy.content = text
+                    s.editing = .Some(copy)
+                }
+                .None => ()
+            }
+        }
+        .EditLineChanged(ix, text) => {
+            match s.editing {
+                .Some(ed) => {
+                    let copy = ed.clone()
+                    let lines = copy.content.split("\n")
+                    if ix < lines.len() {
+                        lines[ix] = text.clone()
+                    }
+                    copy.content = std.text.join(lines, "\n")
+                    s.editing = .Some(copy)
+                }
+                .None => ()
+            }
+        }
+        .ToggleEditRevert => {
+            match s.editing {
+                .Some(ed) => {
+                    let copy = ed.clone()
+                    if ed.checkpoint_id.is_empty() {
+                        if s.checkpoint  is .Some(cp) {
+                            copy.checkpoint_id = cp.id.clone()
+                        }
+                    }
+                    copy.revert = !copy.revert
+                    s.editing = .Some(copy)
+                }
+                .None => ()
+            }
+        }
+        .CancelEdit => {
+            s.editing = .None
+            s.attachments = []
+        }
+        .SubmitEdit => {
+            submit_edit_update(mut s)
+        }
+        .RevertCheckpoint => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                match s.checkpoint {
+                    .Some(cp) => {
+                        s.outbox.push(types.EngineCommand.RevertCheckpoint {
+                            thread_id: tid,
+                            checkpoint_id: cp.id.clone(),
+                        })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .DismissCheckpoint => {
+            s.checkpoint_dismissed = true
+        }
+        .QueuePause => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.CancelTurn { thread_id: tid })
+            }
+        }
+        .QueueResume => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.ResumeQueue { thread_id: tid })
+            }
+        }
+        .QueueClear => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.ClearQueue { thread_id: tid })
+            }
+        }
+        .QueueSendNow(item_id) => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.SendQueueItemNow { thread_id: tid, item_id })
+            }
+        }
+        .QueueDelete(item_id) => {
+            let tid = s.selected_thread_id.clone()
+            if !tid.is_empty() {
+                s.outbox.push(types.EngineCommand.DeleteQueueItem { thread_id: tid, item_id })
+            }
+        }
+        .QueueEditStart(item_id) => {
+            let q = queue_for(s, s.selected_thread_id.clone())
+            for item in q.items {
+                if item.id == item_id {
+                    s.queue_edit_id = item_id
+                    s.queue_edit_text = item.content.clone()
+                    break
+                }
+            }
+        }
+        .QueueEditChanged(text) => {
+            s.queue_edit_text = text
+        }
+        .QueueEditCommit => {
+            let tid = s.selected_thread_id.clone()
+            let item_id = s.queue_edit_id.clone()
+            let content = s.queue_edit_text.trim().clone()
+            if !tid.is_empty() && !item_id.is_empty() && !content.is_empty() {
+                s.outbox.push(types.EngineCommand.EditQueueItem {
+                    thread_id: tid,
+                    item_id,
+                    content,
+                    provider: .None,
+                    model: .None,
+                })
+            }
+            s.queue_edit_id = ""
+            s.queue_edit_text = ""
+        }
+        .QueueEditCancel => {
+            s.queue_edit_id = ""
+            s.queue_edit_text = ""
+        }
+        .QueueMoveUp(id) => {
+            apply_queue_move(mut s, id, -1)
+        }
+        .QueueMoveDown(id) => {
+            apply_queue_move(mut s, id, 1)
+        }
+        .ToggleQueueCollapsed => {
+            s.queue_collapsed = !s.queue_collapsed
+        }
+        .ToggleThought(id) => {
+            if s.collapsed_thoughts.contains(id.clone()) {
+                let kept: Vec<str> = []
+                for x in s.collapsed_thoughts {
+                    if x != id {
+                        kept.push(x.clone())
+                    }
+                }
+                s.collapsed_thoughts = kept
+            } else {
+                s.collapsed_thoughts.push(id)
+            }
+        }
+        .ToggleTool(id) => {
+            if s.collapsed_tools.contains(id.clone()) {
+                let kept: Vec<str> = []
+                for x in s.collapsed_tools {
+                    if x != id {
+                        kept.push(x.clone())
+                    }
+                }
+                s.collapsed_tools = kept
+            } else {
+                s.collapsed_tools.push(id)
+            }
+        }
+        .ToggleActivity => {
+            s.collapsed_activity = !s.collapsed_activity
+        }
+        .LoadEarlier => {
+            if s.selected_thread_id.is_empty() || !s.has_more || s.loading_earlier {
+                return
+            }
+            let before: i64 = 0
+            if s.messages.len() > 0 {
+                before = s.messages[0].seq
+            }
+            s.loading_earlier = true
+            s.outbox.push(types.EngineCommand.GetMessagePage {
+                thread_id: s.selected_thread_id.clone(),
+                before_seq: before,
+            })
+        }
+        .QuestionPickOption(option_ix) => {
+            match current_question(s) {
+                .Some(q) => {
+                    let qi = s.question_index
+                    if qi >= q.questions.len() {
+                        return
+                    }
+                    let question = q.questions[qi].clone()
+                    if s.question_answers.len() != q.questions.len() {
+                        reset_question_drafts(mut s, q)
+                    }
+                    if qi >= s.question_answers.len() {
+                        return
+                    }
+                    let opt_ix = option_ix
+                    if opt_ix >= question.options.len() {
+                        return
+                    }
+                    let opt = question.options[opt_ix].clone()
+                    let cur = s.question_answers[qi].clone()
+                    let selected: Vec<str> = []
+                    if question.is_multi_select {
+                        let had = false
+                        for v in cur.selected {
+                            if v == opt {
+                                had = true
+                            } else {
+                                selected.push(v.clone())
+                            }
+                        }
+                        if !had {
+                            selected.push(opt)
+                        }
+                    } else {
+                        selected.push(opt)
+                    }
+                    let _ = cur.other
+                    s.question_answers[qi] = QuestionAnswerDraft { selected, other: cur.other }
+                }
+                .None => ()
+            }
+        }
+        .QuestionNext => {
+            match current_question(s) {
+                .Some(q) => {
+                    if s.question_index + 1 < q.questions.len() {
+                        s.question_index += 1
+                    }
+                }
+                .None => ()
+            }
+        }
+        .QuestionPrev => {
+            if s.question_index > 0 {
+                s.question_index -= 1
+            }
+        }
+        .QuestionOtherChanged(text) => {
+            match current_question(s) {
+                .Some(q) => {
+                    let qi = s.question_index
+                    if s.question_answers.len() != q.questions.len() {
+                        reset_question_drafts(mut s, q)
+                    }
+                    if qi < s.question_answers.len() {
+                        let cur = s.question_answers[qi].clone()
+                        s.question_answers[qi] = QuestionAnswerDraft { selected: cur.selected, other: text }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .QuestionSubmit => {
+            match current_question(s) {
+                .Some(q) => {
+                    if !question_draft_ready(s, q.clone()) {
+                        s.toast = "Choose an answer for every question."
+                        s.toast_until_ms = s.now_ms + TOAST_MS
+                        return
+                    }
+                    let reply = build_question_reply(s, q.clone())
+                    s.outbox.push(types.EngineCommand.AnswerQuestion {
+                        thread_id: q.thread_id.clone(),
+                        question_id: q.id.clone(),
+                        reply,
+                    })
+                    let kept: Vec<types.PendingQuestion> = []
+                    for p in s.pending_questions {
+                        if p.id != q.id {
+                            kept.push(p.clone())
+                        }
+                    }
+                    s.pending_questions = kept
+                    clear_question_summary(mut s, q.thread_id.clone())
+                    s.question_answers = []
+                    s.question_index = 0
+                }
+                .None => ()
+            }
+        }
+        .QuestionCancel => {
+            match current_question(s) {
+                .Some(q) => {
+                    s.outbox.push(types.EngineCommand.AnswerQuestion {
+                        thread_id: q.thread_id.clone(),
+                        question_id: q.id.clone(),
+                        reply: types.QuestionReply { answers: [], cancelled: true },
+                    })
+                    let kept: Vec<types.PendingQuestion> = []
+                    for p in s.pending_questions {
+                        if p.id != q.id {
+                            kept.push(p.clone())
+                        }
+                    }
+                    s.pending_questions = kept
+                    clear_question_summary(mut s, q.thread_id.clone())
+                    s.question_answers = []
+                    s.question_index = 0
+                }
+                .None => ()
+            }
+        }
+        .OpenDrawer(kind) => {
+            s.drawer_open = true
+            s.drawer_kind = kind
+            match kind {
+                .Diff => {
+                    if !s.selected_thread_id.is_empty() {
+                        let tid = s.selected_thread_id.clone()
+                        s.outbox.push(types.EngineCommand.GetDiffSummary { thread_id: tid.clone() })
+                        s.outbox.push(types.EngineCommand.GetDiffFiles { thread_id: tid.clone() })
+                        s.outbox.push(types.EngineCommand.QueryGitStatus { thread_id: tid })
+                    }
+                }
+                .Usage => {
+                    s.outbox.push(types.EngineCommand.GetUsage { refresh: false })
+                }
+                .Subagents => ()
+            }
+        }
+        .ToggleDrawer(kind) => {
+            if s.drawer_open && s.drawer_kind == kind {
+                s.drawer_open = false
+            } else {
+                s.drawer_open = true
+                s.drawer_kind = kind
+                match kind {
+                    .Diff => {
+                        if !s.selected_thread_id.is_empty() {
+                            let tid = s.selected_thread_id.clone()
+                            s.outbox.push(types.EngineCommand.GetDiffSummary { thread_id: tid.clone() })
+                            s.outbox.push(types.EngineCommand.GetDiffFiles { thread_id: tid.clone() })
+                            s.outbox.push(types.EngineCommand.QueryGitStatus { thread_id: tid })
+                        }
+                    }
+                    .Usage => {
+                        s.outbox.push(types.EngineCommand.GetUsage { refresh: false })
+                    }
+                    .Subagents => ()
+                }
+            }
+        }
+        .CloseDrawer => {
+            s.drawer_open = false
+        }
+        .OpenLightbox(url, name) => {
+            s.lightbox = .Some(LightboxItem { url, name })
+            s.modal = .Lightbox
+        }
+        .CloseLightbox => {
+            s.lightbox = .None
+            s.modal = .NoModal
+        }
+        .OpenMobileModal => {
+            s.modal = .MobilePairing
+            s.lightbox = .None
+            s.outbox.push(types.EngineCommand.GetMobileStatus)
+        }
+        .CloseModal => {
+            s.modal = .NoModal
+            s.lightbox = .None
+        }
+        .EnableMobile(mode) => {
+            s.outbox.push(types.EngineCommand.EnableMobile { mode })
+        }
+        .DisableMobile => {
+            s.outbox.push(types.EngineCommand.DisableMobile)
+        }
+        .PairMobile => {
+            s.outbox.push(types.EngineCommand.PairMobile)
+        }
+        .RotateMobileToken => {
+            s.outbox.push(types.EngineCommand.RotateMobileToken)
+        }
+        .RefreshUsage => {
+            s.outbox.push(types.EngineCommand.GetUsage { refresh: true })
+        }
+        .RefreshDiff => {
+            if !s.selected_thread_id.is_empty() {
+                let tid = s.selected_thread_id.clone()
+                s.outbox.push(types.EngineCommand.GetDiffSummary { thread_id: tid.clone() })
+                s.outbox.push(types.EngineCommand.GetDiffFiles { thread_id: tid.clone() })
+                s.outbox.push(types.EngineCommand.QueryGitStatus { thread_id: tid })
+            }
+        }
+        .SelectSubagent(id) => {
+            s.selected_subagent = id.clone()
+            if !id.is_empty() {
+                s.subagent_detail = .None
+                s.outbox.push(types.EngineCommand.GetThread { thread_id: id })
+            }
+        }
+        .GitMessageChanged(text) => {
+            s.git_message = text
+        }
+        .GitTitleChanged(text) => {
+            s.git_title = text
+        }
+        .GitBodyChanged(text) => {
+            s.git_body = text
+        }
+        .GitPushToggled => {
+            s.git_push = !s.git_push
+        }
+        .GitSuggest(kind) => {
+            if !s.selected_thread_id.is_empty() {
+                s.outbox.push(types.EngineCommand.SuggestGit {
+                    thread_id: s.selected_thread_id.clone(),
+                    kind,
+                    base: s.git_base.clone(),
+                })
+            }
+        }
+        .GitCommit => {
+            if !s.selected_thread_id.is_empty() && !s.git_message.trim().is_empty() {
+                s.outbox.push(types.EngineCommand.CommitGit {
+                    thread_id: s.selected_thread_id.clone(),
+                    message: s.git_message.trim().clone(),
+                    push: s.git_push,
+                })
+            }
+        }
+        .GitPush => {
+            if !s.selected_thread_id.is_empty() {
+                s.outbox.push(types.EngineCommand.PushGit { thread_id: s.selected_thread_id.clone() })
+            }
+        }
+        .GitCreatePr => {
+            if !s.selected_thread_id.is_empty() && !s.git_title.trim().is_empty() {
+                let base = s.git_base.trim().clone()
+                if base.is_empty() {
+                    match s.git_status {
+                        .Some(st) => base = st.base_branch.clone(),
+                        .None => ()
+                    }
+                }
+                s.outbox.push(types.EngineCommand.CreateGitPr {
+                    thread_id: s.selected_thread_id.clone(),
+                    title: s.git_title.trim().clone(),
+                    body: s.git_body.clone(),
+                    base,
+                })
+            }
+        }
+        .GitMerge => {
+            if !s.selected_thread_id.is_empty() {
+                s.outbox.push(types.EngineCommand.MergeGit { thread_id: s.selected_thread_id.clone() })
+            }
+        }
+        .CopyText(text) => {
+            s.clipboard_request = text
+            s.toast = "Copied"
+            s.toast_until_ms = s.now_ms + 2000i64
+        }
+        .DismissToast => {
+            s.toast = ""
+            s.toast_until_ms = 0
+        }
+    }
+}

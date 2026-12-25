@@ -1,0 +1,151 @@
+namespace types
+
+/// Normalized stream event kinds shared by providers, engine, and UI.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum EventType {
+    TextDelta
+    ThoughtDelta
+    ToolStart
+    ToolEnd
+    SubagentUpdate
+    ChildSession
+    Done
+    Error
+    SnapshotRequired
+    ThreadUpdated
+    UsageUpdate
+    Question
+    QuestionResolved
+    QueueUpdated
+    UserMessage
+}
+
+pub fn EventType.wire(event_type: EventType) -> str {
+    match event_type {
+        .TextDelta => "text_delta"
+        .ThoughtDelta => "thought_delta"
+        .ToolStart => "tool_start"
+        .ToolEnd => "tool_end"
+        .SubagentUpdate => "subagent_update"
+        .ChildSession => "child_session"
+        .Done => "done"
+        .Error => "error"
+        .SnapshotRequired => "snapshot_required"
+        .ThreadUpdated => "thread_updated"
+        .UsageUpdate => "usage_update"
+        .Question => "question"
+        .QuestionResolved => "question_resolved"
+        .QueueUpdated => "queue_updated"
+        .UserMessage => "user_message"
+    }
+}
+
+/// One native ACP subagent tool call surfaced inside its parent turn.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct SubagentToolUpdate {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    @std.Json(omit_empty)
+    pub summary: str = ""
+}
+
+/// The normalized event emitted by every provider turn and republished on the
+/// thread stream. Field names match `internal/provider/provider.go`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct StreamEvent {
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+    pub r#type: EventType = EventType.Done
+    pub thread_id: str = ""
+    pub seq: i64 = 0
+    @std.Json(omit_empty)
+    pub turn_id: str = ""
+    @std.Json(omit_empty)
+    pub text: str = ""
+    pub offset: i64 = 0
+    @std.Json(omit_empty)
+    pub tool_id: str = ""
+    @std.Json(omit_empty)
+    pub tool_name: str = ""
+    @std.Json(omit_empty)
+    pub status: str = ""
+    @std.Json(omit_empty)
+    pub summary: str = ""
+    @std.Json(omit_empty)
+    pub error: str = ""
+    @std.Json(omit_empty)
+    pub child_thread_id: str = ""
+    @std.Json(omit_empty)
+    pub child_session_id: str = ""
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderKind> = .None
+    @std.Json(omit_empty)
+    pub model: str = ""
+    pub native: bool = false
+    @std.Json(omit_empty)
+    pub subagent_tool: Option<SubagentToolUpdate> = .None
+    @std.Json(omit_empty)
+    pub usage: Option<UsageInfo> = .None
+    @std.Json(omit_empty)
+    pub question: Option<PendingQuestion> = .None
+    @std.Json(omit_empty)
+    pub queue: Option<QueueState> = .None
+    @std.Json(omit_empty)
+    pub attachments: Vec<AttachmentMeta> = []
+}
+
+/// One tool call visible in an in-flight turn snapshot.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ActiveTool {
+    @std.Json(omit_empty)
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    @std.Json(omit_empty)
+    pub summary: str = ""
+    @std.Json(omit_empty)
+    pub output: str = ""
+}
+
+/// One delegated child task visible in an in-flight turn snapshot.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ActiveSubagent {
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+    pub task_id: str = ""
+    @std.Json(omit_empty)
+    pub child_thread_id: str = ""
+    @std.Json(omit_empty)
+    pub title: str = ""
+    pub status: str = ""
+    @std.Json(omit_empty)
+    pub summary: str = ""
+    pub native: bool = false
+    @std.Json(omit_empty)
+    pub tools: Vec<ActiveTool> = []
+}
+
+/// Live state of a running turn, served for reconnect hydration.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ActiveTurnSnapshot {
+    pub mirrored: bool = false
+    pub text: str = ""
+    pub thought: str = ""
+    pub tools: Vec<ActiveTool> = []
+    pub subagents: Vec<ActiveSubagent> = []
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderKind> = .None
+    @std.Json(omit_empty)
+    pub model: str = ""
+    @std.Json(omit_empty)
+    pub turn_id: str = ""
+    pub seq: i64 = 0
+    pub started_at: i64 = 0
+}

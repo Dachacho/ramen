@@ -1,0 +1,938 @@
+namespace httpapi
+
+// --- shared deterministic test fixtures ----------------------------------
+
+priv fn tt_models() -> Vec<types.ModelInfo> {
+    [
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            reasoning_efforts: ["low", "high"],
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Acp,
+            id: "gemini-4-neon-high",
+            label: "Gemini 4 Neon (High)",
+        },
+    ]
+}
+
+priv fn tt_options(data_dir: str, listen_addr: str, fixed_token: str) -> engine.EngineOptions {
+    engine.EngineOptions {
+        worktree_root: std.path.join(data_dir, "worktrees"),
+        attachments_dir: std.path.join(data_dir, "attachments"),
+        data_dir: data_dir.clone(),
+        mcp_base_url: "http://127.0.0.1:7337",
+        mcp_secret: "topsecret-mcp-secret",
+        listen_addr: listen_addr.clone(),
+        fixed_token: fixed_token.clone(),
+        mock_enabled: true,
+        mock_models: tt_models(),
+        task_wait_limit_ms: 0,
+        cancel_wait_ms: 0,
+        question_wait_limit_ms: 0,
+        wait_poll_ms: 0,
+        worktree_cleanup: false,
+    }
+}
+
+priv fn tt_engine(
+    s: store.Store,
+    data_dir: str,
+    listen_addr: str,
+    fixed_token: str,
+) -> engine.Engine
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { engine.EngineError } {
+    let providers = engine.ProviderSet.empty()
+    let built: Result<engine.Engine, engine.EngineError> = try {
+        Result.Ok(engine.Engine.new(s, tt_options(data_dir, listen_addr, fixed_token), providers)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    engine.ProviderSet.release(providers)
+    let e = match built {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    engine.Engine.enable_mock(e, tt_models())
+    e
+}
+
+priv fn tt_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn tt_write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+}
+
+
+priv fn tt_text(r: http.TestRes) -> str needs { std.test.Asserts } {
+    match (try { r.body_text()? }) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.test.fail_msg("response body is not UTF-8")
+            ""
+        },
+    }
+}
+
+priv fn tt_json<T: std.Json + Clone>(r: http.TestRes, fallback: T) -> T needs { std.test.Asserts } {
+    let parsed: Result<T, bool> = try {
+        .Ok(r.json<T>()?)
+    } catch {
+        std.Malformed { .. } => .Err(true),
+        std.json.Bad { .. } => .Err(true),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.test.fail_msg("response body is not valid JSON")
+            fallback.clone()
+        },
+    }
+}
+
+priv fn tt_git(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { workspace_ops.Error } {
+    let _ = workspace_ops.git_run(cwd, args)?
+}
+
+priv fn tt_init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, workspace_ops.Error } {
+    std.sys.Fs.make_dir_all(repo)?
+    tt_git(repo, ["init", "-q", "-b", "main"])?
+    tt_git(repo, ["config", "user.email", "test@example.com"])?
+    tt_git(repo, ["config", "user.name", "Test"])?
+    tt_git(repo, ["config", "commit.gpgsign", "false"])?
+    tt_write(std.path.join(repo, "README.md"), "base\n")?
+    tt_git(repo, ["add", "README.md"])?
+    tt_git(repo, ["commit", "-q", "-m", "base"])?
+}
+
+priv fn tt_create_body(cwd: str) -> str {
+    let out = "{\"cwd\":\""
+    out.push(cwd)
+    out.push("\"}")
+    out
+}
+
+test "security middleware: bearer auth, host allowlist, CSRF, strict JSON and static headers" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        let web = std.path.join(root, "web")
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(std.path.join(web, "js"))?
+        tt_write(std.path.join(web, "index.html"), "<!DOCTYPE html><title>ramen</title>")?
+        tt_write(std.path.join(web, "style.css"), ":root { color: red; }")?
+        tt_write(std.path.join(web, "js/main.js"), "boot();")?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "secret")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                token: "secret",
+                base_url: "http://localhost:7337",
+                worktree_root: std.path.join(root, "worktrees"),
+                web_root: web.clone(),
+                attachments_dir: std.path.join(root, "attachments"),
+                sse_max_clients: 4u64,
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv), http.SseHub.None } {
+                // Auth
+                let r = http.call_exchange(http.TestReq.get("/api/health"))
+                assert r.status == 401u16
+                let r = http.call_exchange(http.TestReq.get("/api/health").bearer("wrong"))
+                assert r.status == 401u16
+                let r = http.call_exchange(http.TestReq.get("/api/health").bearer("secret"))
+                assert r.status == 200u16
+                assert r.header("X-Frame-Options") == Option.Some("DENY")
+                assert r.header("Content-Security-Policy") == Option.Some("frame-ancestors 'none'")
+                assert r.header("X-Content-Type-Options") == Option.Some("nosniff")
+                let health = tt_json(r, HealthResponse {})
+                assert health.ok
+                assert health.rss_mb > 0.0
+                assert health.providers.len() == 4u64
+                // Host allowlist
+                let r = http.call_exchange(http.TestReq.get("/api/health").bearer("secret").host("evil.example"))
+                assert r.status == 421u16
+                let r = http.call_exchange(http.TestReq.get("/api/health").bearer("secret").host("127.0.0.1:7337"))
+                assert r.status == 200u16
+                let r = http.call_exchange(http.TestReq.get("/api/health").bearer("secret").host("localhost:7337"))
+                assert r.status == 200u16
+                // Query token only for SSE/attachment/image
+                let r = http.call_exchange(http.TestReq.get("/api/health?token=secret"))
+                assert r.status == 401u16
+                // Static assets stay public and traversal-safe.
+                let r = http.call_exchange(http.TestReq.get("/"))
+                assert r.status == 200u16
+                assert tt_text(r) == "<!DOCTYPE html><title>ramen</title>"
+                assert r.header("Content-Type") == Option.Some("text/html; charset=utf-8")
+                let r = http.call_exchange(http.TestReq.get("/js/main.js"))
+                assert r.status == 200u16 && tt_text(r) == "boot();"
+                let r = http.call_exchange(http.TestReq.get("/js/state.css"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.get("/web/index.html"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.get("/favicon.ico"))
+                assert r.status == 204u16
+                // CSRF: cross-site Origin/Sec-Fetch-Site rejected before auth/dispatch.
+                let body = tt_create_body(repo)
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(body).header("Origin", "http://evil.test"))
+                assert r.status == 403u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(body).header("Origin", "null"))
+                assert r.status == 403u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(body).header("Sec-Fetch-Site", "cross-site"))
+                assert r.status == 403u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(body).header("Origin", "http://localhost"))
+                assert r.status == 201u16
+                let created = tt_json(r, CreateThreadResponse {})
+                assert created.thread.id.len() > 0
+                // Strict JSON decoding
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_text(body))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .header("Content-Type", "text/plain").body_text(body))
+                assert r.status == 400u16
+                let trailing = body.clone()
+                trailing.push("{}")
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(trailing))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json("null"))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .body_text(body))
+                assert r.status == 201u16
+                // Query token accepted on attachment/image routes only.
+                let r = http.call_exchange(http.TestReq.get("/api/threads/${created.thread.id}/attachments/missing?token=secret"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/${created.thread.id}/attachments/missing"))
+                assert r.status == 401u16
+                // MCP keeps its own per-thread HMAC auth and CSRF rejection.
+                let r = http.call_exchange(http.TestReq.post("/mcp").body_json("{}"))
+                assert r.status == 401u16
+                let r = http.call_exchange(http.TestReq.post("/mcp").body_json("{}").header("Origin", "http://evil.test"))
+                assert r.status == 403u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+test "auth is optional on loopback when no token is configured and mobile is off" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                base_url: "http://localhost:7337",
+                web_root: "",
+                attachments_dir: std.path.join(root, "attachments"),
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv), http.SseHub.None } {
+                let r = http.call_exchange(http.TestReq.get("/api/health"))
+                assert r.status == 200u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads").body_json(tt_create_body(repo)))
+                assert r.status == 201u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+test "threads, prefs, models, projects, handoff, commands, usage and MCP routes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-rest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "secret")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                token: "secret",
+                base_url: "http://localhost:7337",
+                project_roots: [root.clone()],
+                attachments_dir: std.path.join(root, "attachments"),
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv), http.SseHub.None } {
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(tt_create_body(repo)))
+                assert r.status == 201u16
+                let created = tt_json(r, CreateThreadResponse {})
+                let tid = created.thread.id.clone()
+                assert tid.len() > 0
+                assert created.thread.cwd == repo
+                assert created.thread.active_provider == types.ProviderKind.Opencode
+                assert created.thread.title == "New thread"
+
+                let r = http.call_exchange(http.TestReq.get("/api/threads").bearer("secret"))
+                assert r.status == 200u16
+                let list = tt_json(r, ThreadsResponse {})
+                assert list.threads.len() == 1u64
+                assert list.threads[0].thread.id == tid
+
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                assert r.status == 200u16
+                let detail = tt_json(r, ThreadDetailResponse {})
+                assert detail.thread.id == tid
+                assert detail.messages.len() == 0u64
+                assert detail.children.len() == 0u64
+                assert detail.active_turn is .None
+                assert detail.checkpoint is .None
+                assert detail.pending_question is .None
+                assert detail.queue.len() == 0u64
+                assert detail.queue_paused is .None
+                assert detail.worktree_missing is .None
+
+                // Handoff preview reads the transcript without advancing cursors.
+                let m1 = s.append_message(store.AppendMessageParams {
+                    thread_id: tid.clone(),
+                    role: types.MessageRole.User,
+                    content: "original task",
+                }) ?? types.Message {}
+                let m2 = s.append_message(store.AppendMessageParams {
+                    thread_id: tid.clone(),
+                    role: types.MessageRole.Assistant,
+                    content: "answer",
+                }) ?? types.Message {}
+                assert m1.id.len() > 0 && m2.id.len() > 0
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/handoff?provider=acp").bearer("secret"))
+                assert r.status == 200u16
+                let preview = tt_json(r, types.HandoffPreview {})
+                assert preview.provider == types.ProviderKind.Acp
+                assert preview.active_provider == types.ProviderKind.Opencode
+                assert preview.handoff.mode == "fresh"
+                assert preview.handoff.total == 2i64
+                assert preview.handoff.text.contains("original task")
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/handoff?provider=nope").bearer("secret"))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/thr_missing/handoff").bearer("secret"))
+                assert r.status == 404u16
+
+                // PATCH accepts both camelCase and snake_case, rejects invalid values.
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid").bearer("secret")
+                    .json(PatchThreadReq {
+                        title: .Some("Renamed"),
+                        active_provider_camel: .Some("acp"),
+                        active_model_camel: .Some("gemini-4-neon-high"),
+                    }))
+                assert r.status == 200u16
+                let patched = tt_json(r, PatchThreadResponse {})
+                assert patched.thread.title == "Renamed"
+                assert patched.thread.active_provider == types.ProviderKind.Acp
+                assert patched.thread.active_model == "gemini-4-neon-high"
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid").bearer("secret")
+                    .json(PatchThreadReq {
+                        active_provider_snake: .Some("opencode"),
+                        active_model_snake: .Some("opencode-go/deepseek-v4.1-flash"),
+                    }))
+                assert r.status == 200u16
+                let patched2 = tt_json(r, PatchThreadResponse {})
+                assert patched2.thread.active_provider == types.ProviderKind.Opencode
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid").bearer("secret")
+                    .json(PatchThreadReq { title: .Some("   ") }))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid").bearer("secret")
+                    .json(PatchThreadReq { active_provider_camel: .Some("bogus") }))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid").bearer("secret")
+                    .json(PatchThreadReq { status: .Some("running") }))
+                assert r.status == 400u16
+
+                // prefs
+                let r = http.call_exchange(http.TestReq.get("/api/prefs").bearer("secret"))
+                assert r.status == 200u16
+                let prefs = tt_json(r, types.Prefs {})
+                assert prefs.pinned_models.len() == 0u64
+                let r = http.call_exchange(http.TestReq.patch("/api/prefs").bearer("secret")
+                    .json(PrefsPatchReq {
+                        pinned_models: .Some(["opencode::opencode-go/deepseek-v4.1-flash"]),
+                        default_delegate_provider: .Some("opencode"),
+                        default_delegate_model: .Some("opencode-go/deepseek-v4.1-flash"),
+                    }))
+                assert r.status == 200u16
+                let updated = tt_json(r, types.Prefs {})
+                assert updated.pinned_models.len() == 1u64
+                assert updated.default_delegate_provider == "opencode"
+                let r = http.call_exchange(http.TestReq.patch("/api/prefs").bearer("secret")
+                    .json(PrefsPatchReq { pinned_models: .Some(["not-a-pin"]) }))
+                assert r.status == 400u16
+
+                // models
+                let r = http.call_exchange(http.TestReq.get("/api/models").bearer("secret"))
+                assert r.status == 200u16
+                let models = tt_json(r, ModelsResponse {})
+                assert models.models.len() == 2u64
+                assert !models.fallback
+
+                // projects include the recent thread project
+                let r = http.call_exchange(http.TestReq.get("/api/projects").bearer("secret"))
+                assert r.status == 200u16
+                let projects = tt_json(r, ProjectsResponse {})
+                let found_project = false
+                for p in projects.projects {
+                    if p.path == repo && p.recent {
+                        found_project = true
+                    }
+                }
+                assert found_project
+
+                // commands
+                let r = http.call_exchange(http.TestReq.get("/api/commands?cwd=$repo").bearer("secret"))
+                assert r.status == 200u16
+                let commands = tt_json(r, CommandsResponse {})
+                assert commands.commands.len() > 0u64
+                let r = http.call_exchange(http.TestReq.get("/api/commands?cwd=relative").bearer("secret"))
+                assert r.status == 400u16
+
+                // usage response keyed by provider wire names
+                let r = http.call_exchange(http.TestReq.get("/api/usage").bearer("secret"))
+                assert r.status == 200u16
+                assert tt_text(r).contains("\"providers\"")
+
+                // MCP authenticates via per-thread HMAC key derived by the engine.
+                let r = http.call_exchange(http.TestReq.post("/mcp").body_json("{}"))
+                assert r.status == 401u16
+                let key = engine.Engine.mcp_key(et, tid)
+                let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+                let r = http.call_exchange(http.TestReq.post("/mcp?thread_id=$tid&key=$key").body_json(init_body))
+                assert r.status == 200u16
+                assert tt_text(r).contains("\"result\"")
+                let r = http.call_exchange(http.TestReq.post("/mcp?thread_id=$tid&key=wrong").body_json(init_body))
+                assert r.status == 401u16
+
+                // delete
+                let r = http.call_exchange(http.TestReq.delete("/api/threads/$tid").bearer("secret"))
+                assert r.status == 204u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.delete("/api/threads/$tid").bearer("secret"))
+                assert r.status == 404u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+test "send, queue, cancel, edit, questions, checkpoint, diff, git and mobile routes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-flow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        tt_init_repo(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "secret")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                token: "secret",
+                base_url: "http://localhost:7337",
+                attachments_dir: std.path.join(root, "attachments"),
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv), http.SseHub.None } {
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(tt_create_body(repo)))
+                assert r.status == 201u16
+                let tid = tt_json(r, CreateThreadResponse {}).thread.id.clone()
+                engine.Engine.mock_push_script(et, engine.MockScript {
+                    session_id: "ses_1",
+                    final_text: "answer-one",
+                })
+                engine.Engine.mock_push_script(et, engine.MockScript {
+                    session_id: "ses_1",
+                    final_text: "answer-two",
+                    ..engine.MockScript {}
+                })
+                engine.Engine.mock_push_script(et, engine.MockScript {
+                    session_id: "ses_1",
+                    final_text: "answer-three",
+                })
+
+                // First send starts a turn (pending job until Engine.pump).
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages").bearer("secret")
+                    .json(SendReq { content: "one" }))
+                assert r.status == 202u16
+                let started = tt_json(r, SendStartedResponse {})
+                assert started.status == "running"
+                assert started.message.content == "one"
+
+                // Second send while busy queues instead of launching.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages").bearer("secret")
+                    .json(SendReq { content: "two" }))
+                assert r.status == 202u16
+                let queued = tt_json(r, QueuedResponse {})
+                assert queued.queued
+                assert queued.item.content == "two"
+                assert queued.queue.len() == 1u64
+                let qid = queued.item.id.clone()
+
+                // Queue routes
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/queue").bearer("secret"))
+                assert r.status == 200u16
+                let q = tt_json(r, types.QueueState {})
+                assert q.items.len() == 1u64
+                let r = http.call_exchange(http.TestReq.patch("/api/threads/$tid/queue/$qid").bearer("secret")
+                    .json(QueuePatchReq { content: "edited queued" }))
+                assert r.status == 200u16
+                let q2 = tt_json(r, types.QueueState {})
+                assert q2.items[0].content == "edited queued"
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/queue/reorder").bearer("secret")
+                    .json(QueueReorderReq { before: [qid.clone()], ids: [qid.clone()] }))
+                assert r.status == 200u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/queue/$qid/send-now").bearer("secret"))
+                assert r.status == 202u16
+                let sn = tt_json(r, SendNowResponse {})
+                assert !sn.dispatched
+                let r = http.call_exchange(http.TestReq.delete("/api/threads/$tid/queue/$qid").bearer("secret"))
+                assert r.status == 200u16
+                assert tt_json(r, types.QueueState {}).items.len() == 0u64
+                let r = http.call_exchange(http.TestReq.delete("/api/threads/$tid/queue/missing").bearer("secret"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages").bearer("secret")
+                    .json(SendReq { content: "queued again" }))
+                assert r.status == 202u16
+                let r = http.call_exchange(http.TestReq.delete("/api/threads/$tid/queue").bearer("secret"))
+                assert r.status == 200u16
+                assert tt_json(r, types.QueueState {}).items.len() == 0u64
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/queue/resume").bearer("secret"))
+                assert r.status == 200u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/queue/reorder").bearer("secret")
+                    .json(QueueReorderReq { before: ["a"], ids: ["b"] }))
+                assert r.status == 409u16
+
+                // Cancel the active (pending) turn.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/cancel").bearer("secret"))
+                assert r.status == 202u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                assert r.status == 200u16
+                let idle = tt_json(r, ThreadDetailResponse {})
+                assert idle.active_turn is .None
+
+                // Real turn: send, pump the engine, verify persisted assistant reply.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages").bearer("secret")
+                    .json(SendReq { content: "real prompt" }))
+                assert r.status == 202u16
+                assert engine.Engine.pump(et) >= 1u64
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                assert r.status == 200u16
+                let detail = tt_json(r, ThreadDetailResponse {})
+                assert detail.messages.len() >= 2u64
+                let mut_latest_user_id = ""
+                let mut_answer = ""
+                for m in detail.messages {
+                    if m.role == types.MessageRole.User {
+                        mut_latest_user_id = m.id.clone()
+                    }
+                    if m.role == types.MessageRole.Assistant {
+                        mut_answer = m.content.clone()
+                    }
+                }
+                assert mut_answer == "answer-one"
+                assert mut_latest_user_id.len() > 0
+
+                // Edit latest user message: truncate + relaunch with answer-two.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages/$mut_latest_user_id/edit")
+                    .bearer("secret").json(EditReq { content: "edited prompt", provider: "opencode" }))
+                assert r.status == 202u16
+                let edited = tt_json(r, SendStartedResponse {})
+                assert edited.message.content == "edited prompt"
+                assert engine.Engine.pump(et) >= 1u64
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                let after_edit = tt_json(r, ThreadDetailResponse {})
+                let mut_last = ""
+                let mut_saw_old_answer = false
+                for m in after_edit.messages {
+                    if m.role == types.MessageRole.Assistant {
+                        mut_last = m.content.clone()
+                        if m.content == "answer-one" {
+                            mut_saw_old_answer = true
+                        }
+                    }
+                }
+                assert mut_last == "answer-two"
+                assert !mut_saw_old_answer
+                // Editing while a turn is active conflicts.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages").bearer("secret")
+                    .json(SendReq { content: "busy" }))
+                assert r.status == 202u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid").bearer("secret"))
+                let busy_detail = tt_json(r, ThreadDetailResponse {})
+                let mut_busy_mid = ""
+                for m in busy_detail.messages {
+                    if m.role == types.MessageRole.User {
+                        mut_busy_mid = m.id.clone()
+                    }
+                }
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/messages/$mut_busy_mid/edit")
+                    .bearer("secret").json(EditReq { content: "nope" }))
+                assert r.status == 409u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/cancel").bearer("secret"))
+                assert r.status == 202u16
+
+                // Questions: missing id is 404, invalid empty answer is 400.
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/questions/q_missing").bearer("secret")
+                    .json(types.QuestionReply { cancelled: true }))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/questions/q_missing").bearer("secret")
+                    .body_json("{}"))
+                assert r.status == 400u16
+
+                // Checkpoint + revert errors
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/checkpoint").bearer("secret"))
+                assert r.status == 200u16
+                let _cp = tt_json(r, CheckpointResponse {})
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/revert").bearer("secret")
+                    .json(RevertReq { id: "cp_missing" }))
+                assert r.status == 409u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/revert").bearer("secret")
+                    .body_json("{}"))
+                assert r.status == 400u16
+
+                // Diff + git routes on a real temp git repo
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/diff?view=bogus").bearer("secret"))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/diff?view=summary").bearer("secret"))
+                assert r.status == 200u16
+                let _summary = tt_json(r, types.DiffSummary {})
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/diff?view=files").bearer("secret"))
+                assert r.status == 200u16
+                let _files = tt_json(r, types.DiffResponse {})
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/git/status").bearer("secret"))
+                assert r.status == 200u16
+                let status = tt_json(r, types.GitStatus {})
+                assert status.is_git
+                assert status.branch == "main"
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/git/suggest").bearer("secret")
+                    .json(GitSuggestReq { kind: "commit" }))
+                assert r.status == 200u16
+                let _suggest = tt_json(r, GitSuggestCommitResponse {})
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/git/suggest").bearer("secret")
+                    .json(GitSuggestReq { kind: "bogus" }))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/git/merge").bearer("secret")
+                    .body_json("{}"))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/git/commit").bearer("secret")
+                    .json(GitCommitReq { message: "nothing" }))
+                assert r.status == 400u16
+                let _ = std.sys.Fs.write(std.path.join(repo, "new.txt"), std.bytes.of_str("new\n")) ?? ()
+                let r = http.call_exchange(http.TestReq.post("/api/threads/$tid/git/commit").bearer("secret")
+                    .json(GitCommitReq { message: "feat: add new" }))
+                assert r.status == 200u16
+                let commit = tt_json(r, GitCommitResponse {})
+                assert commit.commit.len() > 0
+                assert commit.message == "feat: add new"
+                assert !commit.pushed
+
+                // Mobile routes: disabled errors and fixed-token rotation refusal.
+                let r = http.call_exchange(http.TestReq.get("/api/mobile/status").bearer("secret"))
+                assert r.status == 200u16
+                let ms = tt_json(r, types.MobileStatus {})
+                assert !ms.enabled && ms.mode == types.MobileMode.Off
+                let r = http.call_exchange(http.TestReq.post("/api/mobile/enable").bearer("secret")
+                    .json(EnableMobileRequest { mode: "bogus" }))
+                assert r.status == 400u16
+                let r = http.call_exchange(http.TestReq.post("/api/mobile/pair").bearer("secret"))
+                assert r.status == 409u16
+                let r = http.call_exchange(http.TestReq.post("/api/mobile/pair/exchange").bearer("secret")
+                    .json(PairExchangeRequest { code: "nope" }))
+                assert r.status == 401u16
+                let r = http.call_exchange(http.TestReq.post("/api/mobile/token/rotate").bearer("secret"))
+                assert r.status == 409u16
+                let r = http.call_exchange(http.TestReq.post("/api/mobile/disable").bearer("secret"))
+                assert r.status == 200u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+priv fn tt_png(width: u32, height: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    b.push_bytes(b"\x00\x00\x00\x0d")
+    b.push_bytes(b"IHDR")
+    b.push_u32_be(width)
+    b.push_u32_be(height)
+    b.into_vec()
+}
+
+test "file, image, attachment and path confinement routes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        let sub = std.path.join(repo, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        tt_write(std.path.join(repo, "README.md"), "base\n")?
+        tt_write(std.path.join(sub, "note.txt"), "note\n")?
+        tt_write(std.path.join(root, "secret.txt"), "secret\n")?
+        tt_write_bytes(std.path.join(repo, "pic.png"), tt_png(1u32, 1u32))?
+        tt_write_bytes(std.path.join(repo, "big.png"), tt_png(100_000u32, 100_000u32))?
+        let att_root = std.path.join(root, "attachments")
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "secret")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                token: "secret",
+                base_url: "http://localhost:7337",
+                project_roots: [repo.clone()],
+                attachments_dir: att_root.clone(),
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv), http.SseHub.None } {
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(tt_create_body(repo)))
+                assert r.status == 201u16
+                let tid = tt_json(r, CreateThreadResponse {}).thread.id.clone()
+                let att_dir = std.path.join(att_root, tid)
+                let _ = std.sys.Fs.make_dir_all(att_dir) ?? ()
+                let _ = std.sys.Fs.write(std.path.join(att_dir, "att_1.png"), tt_png(1u32, 1u32)) ?? ()
+
+                let r = http.call_exchange(http.TestReq.get("/api/file?target=README.md&cwd=$repo").bearer("secret"))
+                assert r.status == 200u16
+                let f = tt_json(r, FileTextResponse {})
+                assert f.name == "README.md"
+                assert f.content == "base\n"
+                assert f.lang == "md"
+                assert f.size == 5u64
+                let r = http.call_exchange(http.TestReq.get("/api/file?target=$repo&cwd=$repo").bearer("secret"))
+                assert r.status == 200u16
+                let d = tt_json(r, FileDirResponse {})
+                assert d.is_dir
+                assert d.entries.len() >= 3u64
+                let r = http.call_exchange(http.TestReq.get("/api/file?target=../secret.txt&cwd=$repo").bearer("secret"))
+                assert r.status == 403u16
+                let r = http.call_exchange(http.TestReq.get("/api/file?target=$root/secret.txt&cwd=$repo").bearer("secret"))
+                assert r.status == 403u16
+                let r = http.call_exchange(http.TestReq.get("/api/file?target=missing.txt&cwd=$repo").bearer("secret"))
+                assert r.status == 404u16
+                let r = http.call_exchange(http.TestReq.get("/api/file?cwd=$repo").bearer("secret"))
+                assert r.status == 400u16
+
+                let r = http.call_exchange(http.TestReq.get("/api/image?target=pic.png&cwd=$repo&check=1").bearer("secret"))
+                assert r.status == 204u16
+                let r = http.call_exchange(http.TestReq.get("/api/image?target=pic.png&cwd=$repo").bearer("secret"))
+                assert r.status == 200u16
+                assert r.header("Content-Type") == Option.Some("image/png")
+                assert r.body.len() == 24u64
+                let r = http.call_exchange(http.TestReq.get("/api/image?target=README.md&cwd=$repo").bearer("secret"))
+                assert r.status == 415u16
+                let r = http.call_exchange(http.TestReq.get("/api/image?target=big.png&cwd=$repo").bearer("secret"))
+                assert r.status == 413u16
+                let r = http.call_exchange(http.TestReq.get("/api/image?target=/etc/hosts&cwd=$repo").bearer("secret"))
+                assert r.status == 403u16
+
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/attachments/att_1").bearer("secret"))
+                assert r.status == 200u16
+                assert r.header("Content-Type") == Option.Some("image/png")
+                assert r.body.len() == 24u64
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/attachments/missing").bearer("secret"))
+                assert r.status == 404u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+test "SSE replay, snapshot overflow, subscriber cap, ping and tick semantics" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+        http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64 }),
+    } {
+        let dir = std.r#test.TempDir.with_prefix("httpapi-sse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir, "127.0.0.1:7337", "secret")?
+            let et = engine.Engine.share(e)
+            let srv = Server.new(move e, ServerConfig {
+                token: "secret",
+                base_url: "http://localhost:7337",
+                attachments_dir: std.path.join(root, "attachments"),
+                sse_max_clients: 2u64,
+                ..ServerConfig {}
+            })
+            provide { ApiExchange(srv) } {
+                let r = http.call_exchange(http.TestReq.post("/api/threads").bearer("secret")
+                    .body_json(tt_create_body(repo)))
+                assert r.status == 201u16
+                let tid = tt_json(r, CreateThreadResponse {}).thread.id.clone()
+
+                let _ = engine.Engine.publish_plain(et, tid, types.StreamEvent {
+                    r#type: types.EventType.TextDelta,
+                    text: "a",
+                })
+                let second = engine.Engine.publish_plain(et, tid, types.StreamEvent {
+                    r#type: types.EventType.ThoughtDelta,
+                    text: "b",
+                })
+                assert second.seq == 2i64
+
+                // Fresh client starts at "now" without replay.
+                let plan0 = sse_resume_plan(srv, tid, 0)
+                assert plan0.0.len() == 0u64
+                assert plan0.1 == 2i64
+                // Positive cursor replays retained events in wire shape.
+                let plan1 = sse_resume_plan(srv, tid, 1)
+                assert plan1.0.len() == 1u64
+                assert plan1.0[0].id == "2"
+                assert plan1.0[0].event.is_empty()
+                assert plan1.0[0].data.contains("\"type\":\"thought_delta\"")
+                assert plan1.0[0].data.contains("\"text\":\"b\"")
+                assert !plan1.0[0].data.contains("\"offset\"")
+                assert !plan1.0[0].data.contains("\"native\"")
+                assert plan1.1 == 2i64
+                // Future cursor or evicted cursor yields snapshot_required.
+                let plan_future = sse_resume_plan(srv, tid, 99)
+                assert plan_future.0.len() == 1u64
+                assert plan_future.0[0].id == "2"
+                assert plan_future.0[0].data.contains("snapshot_required")
+                assert plan_future.1 == 2i64
+
+                // Live acquire + tick pushes new events through SseHub.
+                let conn1 = http.ConnId { slot: 1u32, gen: 1u32 }
+                let conn2 = http.ConnId { slot: 2u32, gen: 1u32 }
+                let conn3 = http.ConnId { slot: 3u32, gen: 1u32 }
+                let _ = http.SseHub.drain_pending()
+                assert Server.sse_acquire(srv, conn1, tid, 0)
+                assert Server.sse_subscriber_count(srv) == 1u64
+                let live = engine.Engine.publish_plain(et, tid, types.StreamEvent {
+                    r#type: types.EventType.TextDelta,
+                    text: "live",
+                })
+                let base_ms = std.time.wall_ns() / 1_000_000i64
+                let _ = Server.sse_tick_at(srv, base_ms + 1i64)
+                let deliveries = http.SseHub.drain_pending()
+                assert deliveries.len() == 1u64
+                assert deliveries[0].conn == conn1
+                assert deliveries[0].frame.id == std.text.show(live.seq)
+                assert deliveries[0].frame.data.contains("live")
+                let _ = Server.sse_tick_at(srv, base_ms + 30_000i64)
+                let pings = http.SseHub.drain_pending()
+                assert pings.len() == 1u64
+                assert pings[0].frame.event == "ping"
+                assert pings[0].frame.data == "{}"
+
+                // Second subscriber with replay fills the cap; third is rejected.
+                let c2 = engine.Engine.publish_plain(et, tid, types.StreamEvent {
+                    r#type: types.EventType.TextDelta,
+                    text: "c",
+                })
+                assert Server.sse_acquire(srv, conn2, tid, 2)
+                assert Server.sse_subscriber_count(srv) == 2u64
+                let replay = http.SseHub.drain_pending()
+                assert replay.len() == 2u64
+                assert replay[0].conn == conn2
+                assert replay[0].frame.id == std.text.show(live.seq)
+                assert replay[1].conn == conn2
+                assert replay[1].frame.id == std.text.show(c2.seq)
+                assert !Server.sse_acquire(srv, conn3, tid, 0)
+                handle_sse_close(srv, conn1)
+                assert Server.sse_subscriber_count(srv) == 1u64
+                assert Server.sse_acquire(srv, conn3, tid, 0)
+                assert Server.sse_subscriber_count(srv) == 2u64
+                handle_sse_close(srv, conn2)
+                handle_sse_close(srv, conn3)
+                assert Server.sse_subscriber_count(srv) == 0u64
+
+                // Ring overflow evicts early events -> snapshot_required.
+                let big = std.text.repeat("x", 60_000u64)
+                for _i in 0..20u64 {
+                    let _ = engine.Engine.publish_plain(et, tid, types.StreamEvent {
+                        r#type: types.EventType.TextDelta,
+                        text: big.clone(),
+                    })
+                }
+                let overflow_plan = sse_resume_plan(srv, tid, 1)
+                assert overflow_plan.0.len() == 1u64
+                assert overflow_plan.0[0].data.contains("snapshot_required")
+
+                // HTTP SSE route: query token accepted, content type event-stream.
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/events?token=secret"))
+                assert r.status == 200u16
+                let ct = r.header("Content-Type") ?? ""
+                assert ct.contains("text/event-stream")
+                assert Server.sse_subscriber_count(srv) == 1u64
+                handle_sse_close(srv, http.ConnId { slot: 0u32, gen: 0u32 })
+                assert Server.sse_subscriber_count(srv) == 0u64
+                let r = http.call_exchange(http.TestReq.get("/api/threads/$tid/events"))
+                assert r.status == 401u16
+                let r = http.call_exchange(http.TestReq.get("/api/threads/thr_missing/events").bearer("secret"))
+                assert r.status == 404u16
+            }
+            Server.release(move srv)
+            engine.Engine.close(move et)
+        }
+    }
+}
+
+test "ipv6 loopback and ip literal host checks" {
+    assert peer_is_loopback_hostname("localhost")
+    assert peer_is_loopback_hostname("127.0.0.1")
+    assert peer_is_loopback_hostname("::1")
+    assert !peer_is_loopback_hostname("192.168.1.5")
+    assert !peer_is_loopback_hostname("evil.example")
+    assert is_ip_literal("127.0.0.1")
+    assert is_ip_literal("::1")
+    assert is_ip_literal("fe80::1")
+    assert !is_ip_literal("evil.example")
+}

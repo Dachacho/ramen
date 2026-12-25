@@ -1,0 +1,898 @@
+namespace engine
+
+priv fn tt_models() -> Vec<types.ModelInfo> {
+    [
+        types.ModelInfo {
+            provider: types.ProviderKind.Opencode,
+            id: "opencode-go/deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            reasoning_efforts: ["low", "high"],
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Acp,
+            id: "gemini-4-neon-high",
+            label: "Gemini 4 Neon (High)",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Codex,
+            id: "default",
+            label: "Codex (default)",
+        },
+        types.ModelInfo {
+            provider: types.ProviderKind.Claude,
+            id: "default",
+            label: "Claude (default)",
+        },
+    ]
+}
+
+priv fn tt_options(data_dir: str) -> EngineOptions {
+    EngineOptions {
+        worktree_root: std.path.join(data_dir, "worktrees"),
+        attachments_dir: std.path.join(data_dir, "attachments"),
+        data_dir: data_dir.clone(),
+        mcp_base_url: "http://127.0.0.1:7337",
+        mcp_secret: "topsecret",
+        listen_addr: "127.0.0.1:7337",
+        mock_enabled: true,
+        mock_models: tt_models(),
+        task_wait_limit_ms: 0,
+        question_wait_limit_ms: 0,
+        wait_poll_ms: 0,
+    }
+}
+
+priv fn tt_engine(s: store.Store, data_dir: str) -> Engine needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, sql.Db } fails { EngineError } {
+    let providers = ProviderSet.empty()
+    let built: Result<Engine, EngineError> = try {
+        Result.Ok(Engine.new(s, tt_options(data_dir), providers)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    ProviderSet.release(providers)
+    let e = match built {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+    e.enable_mock(tt_models())
+    e
+}
+
+priv fn tt_thread(e: Engine, cwd: str, title: str) -> types.Thread needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, sql.Db } fails { EngineError } {
+    let res = e.create_thread(CreateThreadInput {
+        title: title.clone(),
+        cwd: cwd.clone(),
+        provider: .Some(types.ProviderKind.Opencode),
+        model: "opencode-go/deepseek-v4.1-flash",
+    })?
+    res.thread
+}
+
+priv fn tt_send(e: Engine, thread_id: str, content: str) -> SendOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    e.send_message(SendMessageInput {
+        thread_id: thread_id.clone(),
+        content: content.clone(),
+    })?
+}
+
+priv fn tt_git(cwd: str, args: Vec<str>) needs { std.sys.Process } fails { workspace_ops.Error } {
+    let _ = workspace_ops.git_run(cwd, args)?
+}
+
+priv fn tt_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn tt_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn tt_terminal_count(events: Vec<types.StreamEvent>, turn_id: str) -> i64 {
+    let count: i64 = 0
+    for ev in events {
+        if ev.turn_id == turn_id && (ev.r#type == types.EventType.Done || ev.r#type == types.EventType.Error) {
+            count += 1
+        }
+    }
+    count
+}
+
+test "handoff across providers, synced cursor, and recovery callback" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-handoff")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "handoff")?
+            e.mock_push_script(MockScript { final_text: "answer-one", session_id: "ses_a" })
+            let first = tt_send(e, th.id.clone(), "hello")?
+            match first {
+                .Started { .. } => (),
+                _ => std.test.fail_msg("first send should start"),
+            }
+            assert e.pump() >= 1
+            let sess = s.get_provider_session(th.id.clone(), types.ProviderKind.Opencode)? 
+            assert sess.0 == "ses_a"
+            assert sess.1 > 0
+            let msgs = s.list_messages(th.id.clone())?
+            assert msgs.len() == 2
+            assert msgs[1].content == "answer-one"
+            // Same-provider follow-up has no delta to hand off.
+            e.mock_push_script(MockScript { final_text: "answer-two", session_id: "ses_a" })
+            let _ = tt_send(e, th.id.clone(), "again")?
+            assert e.pump() >= 1
+            let calls1 = e.mock_calls()
+            assert calls1.len() == 2
+            assert !calls1[1].prompt.contains("<context_handoff>")
+            assert calls1[1].session_id == "ses_a"
+            // Switch to ACP: fresh session receives the compact delta handoff.
+            e.mock_push_script(MockScript { final_text: "acp-answer", session_id: "acp_1" })
+            let _ = e.send_message(SendMessageInput {
+                thread_id: th.id.clone(),
+                content: "switch please",
+                provider: .Some(types.ProviderKind.Acp),
+                model: .Some("gemini-4-neon-high"),
+            })?
+            assert e.pump() >= 1
+            let calls2 = e.mock_calls()
+            assert calls2.len() == 3
+            let switch_call = calls2[2].clone()
+            assert switch_call.provider == types.ProviderKind.Acp
+            assert switch_call.session_id == ""
+            assert switch_call.prompt.starts_with("<context_handoff>")
+            assert switch_call.prompt.contains("answer-one")
+            assert switch_call.prompt.contains("again")
+            assert switch_call.prompt.contains("switch please")
+            let after = s.get_thread(th.id.clone())?
+            assert after.active_provider == types.ProviderKind.Acp
+            // Recovery callback lazily replays consumed history when requested.
+            e.mock_push_script(MockScript { final_text: "recovered-answer", session_id: "acp_1", call_recover: true })
+            let _ = tt_send(e, th.id.clone(), "recover")?
+            assert e.pump() >= 1
+            let calls3 = e.mock_calls()
+            assert calls3.len() == 4
+            assert calls3[3].recover_called
+            assert calls3[3].recovered_context.contains("<context_handoff>")
+            assert calls3[3].recovered_context.contains("switch please")
+        }
+    }
+}
+
+test "queue pause resume, cancel, redirect, and single terminal event" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-queue")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "queue")?
+            // Start first turn, queue two more.
+            match (tt_send(e, th.id.clone(), "first")?) {
+                .Started { .. } => (),
+                _ => std.test.fail_msg("expected start"),
+            }
+            match (tt_send(e, th.id.clone(), "second")?) {
+                .Queued { .. } => (),
+                _ => std.test.fail_msg("expected queued second"),
+            }
+            match (tt_send(e, th.id.clone(), "third")?) {
+                .Queued { .. } => (),
+                _ => std.test.fail_msg("expected queued third"),
+            }
+            let q0 = e.get_queue(th.id.clone())?
+            assert q0.items.len() == 2
+            // Cancel pauses the queue and settles the turn exactly once.
+            e.cancel_turn(th.id.clone())?
+            assert !e.turn_active(th.id.clone())
+            assert e.pump() == 0
+            let q1 = e.get_queue(th.id.clone())?
+            assert q1.paused
+            assert q1.items.len() == 2
+            let batch = e.poll_events(th.id.clone(), 0, 0)
+            assert batch.latest_seq > 0
+            let cancelled_events = batch.events
+            let done_count: i64 = 0
+            for ev in cancelled_events.clone() {
+                if ev.r#type == types.EventType.Done && ev.status == "cancelled" {
+                    done_count += 1
+                }
+            }
+            assert done_count == 1
+            // Resume dispatches the head, then a clean done auto-dispatches the next.
+            e.mock_push_script(MockScript { final_text: "two-answer" })
+            e.mock_push_script(MockScript { final_text: "three-answer" })
+            let resumed = e.resume_queue(th.id.clone())?
+            assert !resumed.paused
+            let ran = e.pump()
+            assert ran >= 2
+            let calls = e.mock_calls()
+            assert calls.len() == 2
+            assert calls[0].prompt.ends_with("second")
+            assert calls[1].prompt == "third"
+            let msgs = s.list_messages(th.id.clone())?
+            assert msgs[msgs.len() - 1].content == "three-answer"
+            let q2 = e.get_queue(th.id.clone())?
+            assert q2.items.len() == 0
+            // Error pauses the queue.
+            let th2 = tt_thread(e, repo, "queue2")?
+            e.mock_push_script(MockScript {
+                error_kind: .Some(types.ProviderErrorKind.Other),
+                error_message: "boom",
+            })
+            let _ = tt_send(e, th2.id.clone(), "boom")?
+            let _ = tt_send(e, th2.id.clone(), "waiting")?
+            assert e.pump() >= 1
+            let q3 = e.get_queue(th2.id.clone())?
+            assert q3.paused
+            assert q3.items.len() == 1
+            let ev_batch = e.poll_events(th2.id.clone(), 0, 0)
+            let term_count: i64 = 0
+            let term_turn = ""
+            for ev in ev_batch.events.clone() {
+                if ev.r#type == types.EventType.Error || ev.r#type == types.EventType.Done {
+                    term_count += 1
+                    term_turn = ev.turn_id.clone()
+                }
+            }
+            assert term_count == 1
+            assert tt_terminal_count(ev_batch.events.clone(), term_turn) == 1
+            // Redirect arms the second prompt and cancels the active turn.
+            let th3 = tt_thread(e, repo, "queue3")?
+            let _ = tt_send(e, th3.id.clone(), "first-prompt")?
+            let _ = tt_send(e, th3.id.clone(), "tail-prompt")?
+            let active = e.active_turn_snapshot(th3.id.clone())
+            let turn_id = match active {
+                .Some(snap) => snap.turn_id,
+                .None => {
+                    std.test.fail_msg("expected active turn")
+                    ""
+                }
+            }
+            e.mock_push_script(MockScript { final_text: "priority-answer" })
+            e.mock_push_script(MockScript { final_text: "tail-answer" })
+            let redirect = e.send_message(SendMessageInput {
+                thread_id: th3.id.clone(),
+                content: "priority-prompt",
+                redirect_turn_id: turn_id,
+            })?
+            match redirect {
+                .Redirected { .. } => (),
+                _ => std.test.fail_msg("expected redirected"),
+            }
+            assert e.pump() >= 2
+            let redirect_calls = e.mock_calls()
+            let base = redirect_calls.len() - 2
+            assert redirect_calls[base].prompt.ends_with("priority-prompt")
+            assert redirect_calls[base + 1].prompt.ends_with("tail-prompt")
+            assert e.mock_cancels().len() >= 1
+        }
+    }
+}
+
+test "edit and resend restores checkpoint, truncates, clears sessions, and seeds fresh turn" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-edit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        tt_git(repo, ["init", "-q", "-b", "main"])?
+        tt_git(repo, ["config", "user.email", "t@example.com"])?
+        tt_git(repo, ["config", "user.name", "T"])?
+        tt_git(repo, ["config", "commit.gpgsign", "false"])?
+        tt_write(std.path.join(repo, "note.txt"), "before\n")?
+        tt_git(repo, ["add", "note.txt"])?
+        tt_git(repo, ["commit", "-q", "-m", "base"])?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "edit")?
+            e.mock_push_script(MockScript { final_text: "old-answer", session_id: "ses_old" })
+            let _ = tt_send(e, th.id.clone(), "original")?
+            assert e.pump() >= 1
+            let msgs0 = s.list_messages(th.id.clone())?
+            assert msgs0.len() == 2
+            let target = msgs0[0].clone()
+            // Simulate the turn having modified note.txt, then journal a revertible checkpoint.
+            let ws = workspace_ops.open_workspace(repo, s.path())?
+            let before = workspace_ops.capture(ws, 0u64)?
+            tt_write(std.path.join(repo, "note.txt"), "after\n")?
+            let after = workspace_ops.capture(ws, before.bytes)?
+            let change_list = workspace_ops.changes(before, after)?
+            assert change_list.len() == 1
+            s.put_checkpoint(ws.root.clone(), th.id.clone(), types.CheckpointRecord {
+                id: "cp_test",
+                seq: target.seq,
+                state: before.state,
+                changes: .Some(change_list),
+                undo: false,
+                pending: false,
+                notice: "",
+                skipped: 0,
+            })?
+            e.mock_push_script(MockScript { final_text: "new-answer", session_id: "ses_new" })
+            let edited = e.edit_message(EditMessageInput {
+                thread_id: th.id.clone(),
+                message_id: target.id.clone(),
+                content: "edited",
+                revert: true,
+                checkpoint_id: "cp_test",
+            })?
+            match edited {
+                .Started { .. } => (),
+                _ => std.test.fail_msg("expected edit start"),
+            }
+            assert e.pump() >= 1
+            let restored = tt_read(std.path.join(repo, "note.txt"))?
+            assert restored == "before\n"
+            let msgs1 = s.list_messages(th.id.clone())?
+            assert msgs1.len() == 2
+            assert msgs1[0].role == types.MessageRole.User
+            assert msgs1[0].content == "edited"
+            assert msgs1[1].content == "new-answer"
+            let calls = e.mock_calls()
+            let last_call = calls[calls.len() - 1].clone()
+            assert last_call.prompt == "edited"
+            assert last_call.session_id == ""
+            let batch = e.poll_events(th.id.clone(), 0, 0)
+            let mut_saw_snapshot = false
+            for ev in batch.events.clone() {
+                if ev.r#type == types.EventType.SnapshotRequired && ev.summary == "edit" {
+                    mut_saw_snapshot = true
+                }
+            }
+            assert mut_saw_snapshot
+            let cp = s.checkpoint_for_thread(th.id.clone())?
+            match cp {
+                .Some(pair) => {
+                    assert pair.1.id != "cp_test"
+                    assert !pair.1.pending
+                }
+                .None => std.test.fail_msg("checkpoint missing"),
+            }
+            // Stale checkpoint id is rejected and preserves the transcript.
+            let stale: Result<SendOutcome, EngineError> = try {
+                Result.Ok(e.edit_message(EditMessageInput {
+                    thread_id: th.id.clone(),
+                    message_id: msgs1[0].id.clone(),
+                    content: "again",
+                    revert: true,
+                    checkpoint_id: "cp_test",
+                })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match stale {
+                .Err(err) => assert err.status() == 409,
+                .Ok(_) => std.test.fail_msg("stale checkpoint should conflict"),
+            }
+        }
+    }
+}
+
+test "delegation caps, wake batching, wait timeout, and stop drops pending wakes" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-delegation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let parent = tt_thread(e, repo, "parent")?
+            // Two delegated tasks finish while the parent turn is active, then batch into one wake message.
+            let d1 = e.delegate_task(DelegateRequest {
+                parent_thread_id: parent.id.clone(),
+                title: "task-one",
+                task: "do one",
+            })?
+            let d2 = e.delegate_task(DelegateRequest {
+                parent_thread_id: parent.id.clone(),
+                title: "task-two",
+                task: "do two",
+            })?
+            assert d1.status == "running"
+            assert d2.status == "running"
+            e.mock_push_script(MockScript { final_text: "child-one-done" })
+            e.mock_push_script(MockScript { final_text: "child-two-done" })
+            e.mock_push_script(MockScript { final_text: "parent-done" })
+            e.mock_push_script(MockScript { final_text: "wake-done" })
+            // Reserve the parent turn before pumping so children finish while it is active.
+            let _ = tt_send(e, parent.id.clone(), "parent-work")?
+            assert e.pump() >= 4
+            let msgs = s.list_messages(parent.id.clone())?
+            let wake_count: i64 = 0
+            for m in msgs {
+                if m.role == types.MessageRole.User && m.content.starts_with("[subagent results]") {
+                    wake_count += 1
+                    assert m.content.contains("task-one")
+                    assert m.content.contains("task-two")
+                }
+            }
+            assert wake_count == 1
+            // Stop on parent drops pending wakes and suppresses later wakes.
+            let pe = tt_thread(e, repo, "stop-parent")?
+            let stop_task = e.delegate_task(DelegateRequest {
+                parent_thread_id: pe.id.clone(),
+                title: "stop-child",
+                task: "stop work",
+            })?
+            e.mock_push_script(MockScript { final_text: "stop-child-done" })
+            let _ = tt_send(e, pe.id.clone(), "parent-active")?
+            assert e.run_next_job()
+            e.cancel_turn(pe.id.clone())?
+            let before_calls = e.mock_calls().len()
+            let _ = e.pump()
+            let calls_after = e.mock_calls()
+            let parent_ran = false
+            let pe_id = pe.id.clone()
+            for i in before_calls..calls_after.len() {
+                if calls_after[i].thread_id == pe_id && calls_after[i].prompt.starts_with("[subagent results]") {
+                    parent_ran = true
+                }
+            }
+            assert !parent_ran
+            // Bounded wait times out without cancelling the child.
+            let pd = tt_thread(e, repo, "wait-parent")?
+            let timed = e.delegate_task(DelegateRequest {
+                parent_thread_id: pd.id.clone(),
+                title: "slow",
+                task: "slow work",
+                wait: true,
+            })?
+            assert timed.status == "running"
+            assert timed.wait_timed_out
+            assert !timed.next.is_empty()
+            let _ = stop_task
+            e.shutdown()
+            assert e.is_closed()
+        }
+    }
+}
+
+test "delete thread and shutdown reject new work while draining pending turns" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-shutdown")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "delete")?
+            let _ = tt_send(e, th.id.clone(), "pending")?
+            assert e.turn_active(th.id.clone())
+            let kept = e.delete_thread(th.id.clone())?
+            assert kept.len() == 0
+            assert !e.turn_active(th.id.clone())
+            assert e.pump() == 0
+            let missing: Result<types.Thread, store.Error> = try { Result.Ok(s.get_thread(th.id.clone())?) } catch { err => Result.Err(err) }
+            match missing {
+                .Err(err) => assert err == store.Error.NotFound,
+                .Ok(_) => std.test.fail_msg("deleted thread still exists"),
+            }
+            // Shutdown rejects new work, preserves queued rows, and completes.
+            let th2 = tt_thread(e, repo, "shutdown")?
+            let _ = tt_send(e, th2.id.clone(), "running")?
+            let _ = tt_send(e, th2.id.clone(), "queued")?
+            e.shutdown()
+            assert e.is_closed()
+            assert !e.turn_active(th2.id.clone())
+            let rejected: Result<SendOutcome, EngineError> = try {
+                Result.Ok(e.send_message(SendMessageInput { thread_id: th2.id.clone(), content: "after" })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match rejected {
+                .Err(err) => {
+                    assert err is .Closed
+                    assert err.status() == 503
+                }
+                .Ok(_) => std.test.fail_msg("send after shutdown should fail"),
+            }
+            let rejected_new: Result<CreateThreadResult, EngineError> = try {
+                Result.Ok(e.create_thread(CreateThreadInput { cwd: repo, title: "nope" })?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match rejected_new {
+                .Err(err) => assert err is .Closed,
+                .Ok(_) => std.test.fail_msg("create after shutdown should fail"),
+            }
+            let queued_rows = s.list_queue(th2.id.clone())?
+            assert queued_rows.len() == 1
+            let events = e.drain_app_events()
+            let mut_done = false
+            for ev in events.clone() {
+                match ev {
+                    .ShutdownComplete => mut_done = true,
+                    _ => ()
+                }
+            }
+            assert mut_done
+            let closed = e.is_closed()
+            assert closed
+        }
+    }
+}
+
+test "ring replays retained events and reports snapshot required on overflow" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-ring")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "ring")?
+            let big = ""
+            for _i in 0..1024 {
+                big.push("0123456789abcdef")
+            }
+            let events: Vec<types.StreamEvent> = []
+            for _i in 0..24 {
+                let chunk = ""
+                for _j in 0..4 {
+                    chunk.push(big)
+                }
+                events.push(types.StreamEvent {
+                    r#type: types.EventType.TextDelta,
+                    thread_id: th.id.clone(),
+                    text: chunk,
+                    ..types.StreamEvent {}
+                })
+            }
+            e.mock_push_script(MockScript {
+                events,
+                final_text: "ring-done",
+            })
+            let _ = tt_send(e, th.id.clone(), "ring")?
+            assert e.pump() >= 1
+            let latest = e.latest_seq(th.id.clone())
+            assert latest >= 25
+            let all = e.poll_events(th.id.clone(), 0, 0)
+            assert !all.snapshot_required
+            let from_zero = e.poll_events(th.id.clone(), 1, 0)
+            assert from_zero.snapshot_required
+            let last_two = e.poll_events(th.id.clone(), latest - 2, 0)
+            assert !last_two.snapshot_required
+            assert last_two.events.len() == 2
+            assert last_two.events[1].seq == latest
+            let future = e.poll_events(th.id.clone(), latest + 10, 0)
+            assert future.snapshot_required
+            let paged = e.poll_events(th.id.clone(), latest - 2, 1)
+            assert paged.events.len() == 1
+            assert paged.has_more
+            let paged2 = e.poll_events(th.id.clone(), paged.next_cursor, 5)
+            assert paged2.events.len() == 1
+            assert paged2.next_cursor == latest
+            // Snapshot-required broadcast is replayable.
+            e.publish_snapshot_required(th.id.clone(), "reload")
+            let snap = e.poll_events(th.id.clone(), latest, 10)
+            assert snap.events.len() == 1
+            assert snap.events[0].r#type == types.EventType.SnapshotRequired
+            assert snap.events[0].summary == "reload"
+        }
+    }
+}
+
+test "question answer flow, MCP registration, and provider question forwarding" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-questions")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "questions")?
+            let pq = e.open_mcp_question(th.id.clone(), [types.QuestionItem {
+                question: "Pick one",
+                options: ["A", "B"],
+                is_multi_select: false,
+            }])?
+            assert e.pending_question_snapshot(th.id.clone()) is .Some(_)
+            // Invalid empty answer is rejected.
+            let bad: Result<(), EngineError> = try {
+                Result.Ok(e.answer_question(th.id.clone(), pq.id, types.QuestionReply {})?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match bad {
+                .Err(err) => assert err is .Invalid { .. },
+                .Ok(_) => std.test.fail_msg("empty answer should be invalid"),
+            }
+            e.answer_question(th.id.clone(), pq.id, types.QuestionReply {
+                answers: [types.QuestionAnswer {
+                    question: "Pick one",
+                    selected: ["A"],
+                    other: "",
+                }],
+            })?
+            let reply = e.take_question_reply(th.id.clone(), pq.id)
+            match reply {
+                .Some(r) => {
+                    assert !r.cancelled
+                    assert r.answers.len() == 1
+                    assert r.answers[0].selected[0] == "A"
+                }
+                .None => std.test.fail_msg("expected stored reply"),
+            }
+            assert e.pending_question_snapshot(th.id.clone()) is .None
+            let evs = e.poll_events(th.id.clone(), 0, 0)
+            let mut_resolved = false
+            for ev in evs.events.clone() {
+                if ev.r#type == types.EventType.QuestionResolved && ev.tool_id == pq.id {
+                    mut_resolved = true
+                }
+            }
+            assert mut_resolved
+            // Provider-originated question forwards the answer to the provider.
+            let provider_pq = types.PendingQuestion {
+                id: "form-1",
+                thread_id: th.id.clone(),
+                questions: [types.QuestionItem { question: "Provider?", options: ["Yes"], is_multi_select: false }],
+                created_at: 1i64,
+            }
+            e.mock_push_script(MockScript {
+                events: [types.StreamEvent {
+                    r#type: types.EventType.Question,
+                    thread_id: th.id.clone(),
+                    question: .Some(provider_pq),
+                    ..types.StreamEvent {}
+                }],
+                final_text: "form-answer",
+            })
+            let _ = tt_send(e, th.id.clone(), "ask me")?
+            assert e.pump() >= 1
+            match e.pending_question_snapshot(th.id.clone()) {
+                .Some(live) => assert live.id == "form-1",
+                .None => std.test.fail_msg("provider question should be pending"),
+            }
+            e.answer_question(th.id.clone(), "form-1", types.QuestionReply {
+                answers: [types.QuestionAnswer { question: "Provider?", selected: ["Yes"], other: "" }],
+            })?
+            let answered = e.mock_answered()
+            assert answered.len() == 1
+            assert answered[0] == "form-1"
+            assert e.pending_question_snapshot(th.id.clone()) is .None
+        }
+    }
+}
+
+test "attachments validate PNG magic and persist files; invalid payloads are rejected" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-attach")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "attach")?
+            e.mock_push_script(MockScript { final_text: "seen image" })
+            // Base64 of PNG signature + trailing bytes.
+            let png_b64 = "iVBORw0KGgoAAAA="
+            let outcome = e.send_message(SendMessageInput {
+                thread_id: th.id.clone(),
+                content: "image",
+                attachments: [types.AttachmentInput {
+                    name: "tiny.png",
+                    mime_type: "image/png",
+                    data: png_b64.clone(),
+                }],
+            })?
+            match outcome {
+                .Started { .. } => (),
+                _ => std.test.fail_msg("expected start"),
+            }
+            assert e.pump() >= 1
+            let page = e.message_page(th.id.clone(), 0)?
+            let msgs = page.0.clone()
+            assert msgs[0].attachments.len() == 1
+            let att = msgs[0].attachments[0].clone()
+            assert att.url.contains("/attachments/")
+            let stored = s.get_attachment(th.id.clone(), att.id)?
+            let full = e.attachment_path(stored)
+            match full {
+                .Some(path) => {
+                    let exists = std.sys.Fs.exists(path)?
+                    assert exists
+                }
+                .None => std.test.fail_msg("attachment path missing"),
+            }
+            // Wrong declared type is rejected before touching the transcript.
+            let bad: Result<Vec<store.StoredAttachment>, EngineError> = try {
+                Result.Ok(e.persist_attachments(th.id.clone(), [types.AttachmentInput {
+                    name: "fake.jpg",
+                    mime_type: "image/jpeg",
+                    data: png_b64.clone(),
+                }])?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match bad {
+                .Err(err) => assert err is .Invalid { .. },
+                .Ok(_) => std.test.fail_msg("mismatched image type should fail"),
+            }
+            let bad_b64: Result<Vec<store.StoredAttachment>, EngineError> = try {
+                Result.Ok(e.persist_attachments(th.id.clone(), [types.AttachmentInput {
+                    name: "broken.png",
+                    mime_type: "image/png",
+                    data: "!!!notbase64!!!",
+                }])?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match bad_b64 {
+                .Err(err) => assert err is .Invalid { .. },
+                .Ok(_) => std.test.fail_msg("invalid base64 should fail"),
+            }
+        }
+    }
+}
+
+test "delegation caps enforce four per parent and eight global" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-caps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let pa = tt_thread(e, repo, "caps-a")?
+            let pb = tt_thread(e, repo, "caps-b")?
+            let pc = tt_thread(e, repo, "caps-c")?
+            for i in 0..4 {
+                let task_name = "cap-a-$i"
+                let _ = e.delegate_task(DelegateRequest {
+                    parent_thread_id: pa.id.clone(),
+                    title: task_name,
+                    task: "cap work",
+                })?
+            }
+            let fifth: Result<DelegateStatus, EngineError> = try {
+                Result.Ok(e.delegate_task(DelegateRequest {
+                    parent_thread_id: pa.id.clone(),
+                    title: "over",
+                    task: "cap work",
+                })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match fifth {
+                .Err(err) => assert err.message().contains("delegation limit reached"),
+                .Ok(_) => std.test.fail_msg("fifth per-parent task should fail"),
+            }
+            for i in 0..4 {
+                let task_name = "cap-b-$i"
+                let _ = e.delegate_task(DelegateRequest {
+                    parent_thread_id: pb.id.clone(),
+                    title: task_name,
+                    task: "cap work",
+                })?
+            }
+            let ninth: Result<DelegateStatus, EngineError> = try {
+                Result.Ok(e.delegate_task(DelegateRequest {
+                    parent_thread_id: pc.id.clone(),
+                    title: "global-over",
+                    task: "cap work",
+                })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match ninth {
+                .Err(err) => assert err.message().contains("delegation limit reached"),
+                .Ok(_) => std.test.fail_msg("ninth global task should fail"),
+            }
+            e.shutdown()
+            assert e.is_closed()
+        }
+    }
+}
+
+test "send now interrupts the active turn and runs the chosen prompt once before the FIFO tail" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.LiteralLookup,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("engine-sendnow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let state_dir = std.path.join(root, "state")
+        let repo = std.path.join(root, "repo")
+        std.sys.Fs.make_dir_all(repo)?
+        let db_path = std.path.join(state_dir, "state.db")
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let s = store.open(db_path)?
+            let e = tt_engine(s, state_dir)?
+            defer e.close()
+            let th = tt_thread(e, repo, "sendnow")?
+            let _ = tt_send(e, th.id.clone(), "first")?
+            let _ = tt_send(e, th.id.clone(), "second")?
+            let _ = tt_send(e, th.id.clone(), "third")?
+            let q = e.get_queue(th.id.clone())?
+            assert q.items.len() == 2
+            let chosen = q.items[1].id.clone()
+            e.mock_push_script(MockScript { final_text: "third-answer" })
+            e.mock_push_script(MockScript { final_text: "second-answer" })
+            let sent = e.send_queue_item_now(th.id.clone(), chosen)?
+            assert !sent.dispatched
+            let _ = e.pump()
+            let calls = e.mock_calls()
+            assert calls.len() == 3
+            assert calls[0].cancelled_before
+            assert calls[1].prompt.ends_with("third")
+            assert calls[2].prompt.ends_with("second")
+            let msgs = s.list_messages(th.id.clone())?
+            let assistant_texts: Vec<str> = []
+            for m in msgs.clone() {
+                if m.role == types.MessageRole.Assistant {
+                    assistant_texts.push(m.content.clone())
+                }
+            }
+            assert assistant_texts.len() == 2
+            assert assistant_texts[0] == "third-answer"
+            assert assistant_texts[1] == "second-answer"
+        }
+    }
+}

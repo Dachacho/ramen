@@ -1,0 +1,86 @@
+namespace store
+
+@derive(sql.Row)
+priv struct CheckpointRecordRow {
+    priv record: Vec<u8>,
+}
+
+@derive(sql.Row)
+priv struct CheckpointThreadRow {
+    priv root: str,
+    priv record: Vec<u8>,
+}
+
+priv fn decode_checkpoint_record(data: Vec<u8>) -> types.CheckpointRecord fails { sql.Error } {
+    let text = bytes_to_str(data)?;
+    decode_json<types.CheckpointRecord>(text)?
+}
+
+priv fn put_checkpoint_db(
+    root: str,
+    thread_id: str,
+    record_json: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let data = std.bytes.of_str(record_json);
+    let _ = sql.exec(
+        """
+INSERT INTO checkpoints(root, thread_id, record) VALUES(?, ?, ?)
+        ON CONFLICT(root) DO UPDATE SET thread_id = excluded.thread_id, record = excluded.record
+""",
+        [sql.text(root), sql.text(thread_id), sql.bytes(data)],
+    )?;
+}
+
+pub fn Store.put_checkpoint(
+    s: Store,
+    root: str,
+    thread_id: str,
+    record: types.CheckpointRecord,
+) -> () needs { sql.Db } fails { Error } {
+    if root.trim().is_empty() {
+        fail Error.Invalid { message: "store: checkpoint root is required" }
+    }
+    let encoded = std.json.encode(record);
+    match (try put_checkpoint_db(root, thread_id, encoded)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn get_checkpoint_db(root: str) -> types.CheckpointRecord needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<CheckpointRecordRow>("SELECT record FROM checkpoints WHERE root = ?", [sql.text(root)])?;
+    match row {
+        .Some(value) => decode_checkpoint_record(value.record)?,
+        .None => fail sql.Error.NotFound,
+    }
+}
+
+pub fn Store.get_checkpoint(s: Store, root: str) -> types.CheckpointRecord needs { sql.Db } fails { Error } {
+    match (try get_checkpoint_db(root)) {
+        .Ok(record) => record,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn checkpoint_for_thread_db(
+    thread_id: str,
+) -> Option<(str, types.CheckpointRecord)> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<CheckpointThreadRow>(
+        "SELECT root, record FROM checkpoints WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1",
+        [sql.text(thread_id)],
+    )?;
+    match row {
+        .Some(value) => .Some((value.root, decode_checkpoint_record(value.record)?)),
+        .None => .None,
+    }
+}
+
+pub fn Store.checkpoint_for_thread(
+    s: Store,
+    thread_id: str,
+) -> Option<(str, types.CheckpointRecord)> needs { sql.Db } fails { Error } {
+    match (try checkpoint_for_thread_db(thread_id)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_sql_error(e),
+    }
+}

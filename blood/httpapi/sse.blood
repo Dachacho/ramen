@@ -1,0 +1,255 @@
+namespace httpapi
+
+pub fn sse_frame_for_event(ev: types.StreamEvent) -> http.SseFrame {
+    let payload = std.json.encode(wire_stream_event(ev))
+    let id = std.text.show(ev.seq)
+    http.SseFrame { event: "", id, data: payload }
+}
+
+priv fn snapshot_required_frame(thread_id: str, seq: i64) -> http.SseFrame {
+    let ev = types.StreamEvent {
+        r#type: types.EventType.SnapshotRequired,
+        thread_id: thread_id.clone(),
+        seq,
+        ..types.StreamEvent {}
+    }
+    let payload = std.json.encode(wire_stream_event(ev))
+    http.SseFrame { event: "", id: std.text.show(seq), data: payload }
+}
+
+priv fn ping_frame() -> http.SseFrame {
+    http.SseFrame { event: "ping", id: "", data: "{}" }
+}
+
+priv fn parse_after_raw(raw: str) -> i64 {
+    match parse_i64_text(raw) {
+        .Some(v) if v >= 0 => v,
+        _ => 0,
+    }
+}
+
+/// Computes the replay frames and next cursor for an SSE subscription.
+/// A cursor of 0 (a fresh client) starts from "now" with no replay, matching
+/// Go's hub.subscribeFrom(0); positive cursors replay retained events or yield
+/// one `snapshot_required` event when the replay ring evicted the gap.
+pub fn sse_resume_plan(server: Server, thread_id: str, after: i64) -> (Vec<http.SseFrame>, i64)
+    needs { std.sys.Clock } {
+    let frames: Vec<http.SseFrame> = []
+    if after <= 0 {
+        return (frames, engine.Engine.latest_seq(server.eng, thread_id))
+    }
+    let mut_cursor = after
+    loop (rounds: u64 = 0u64) {
+        let batch = engine.Engine.poll_events(server.eng, thread_id, mut_cursor, 512u64)
+        if batch.snapshot_required {
+            frames.push(snapshot_required_frame(thread_id, batch.latest_seq))
+            mut_cursor = batch.latest_seq
+            break
+        }
+        for ev in batch.events {
+            let seq = ev.seq
+            frames.push(sse_frame_for_event(ev))
+            if seq > mut_cursor {
+                mut_cursor = seq
+            }
+        }
+        if !batch.has_more || rounds >= 63u64 {
+            break
+        }
+        continue(rounds + 1)
+    }
+    (frames, mut_cursor)
+}
+
+priv fn consume_after(req: http.Request) -> i64 {
+    let q = qparam(req, "after") ?? ""
+    let raw = if !q.trim().is_empty() { q } else { req.header("last-event-id") ?? "" }
+    parse_after_raw(raw)
+}
+
+/// Registers one SSE subscriber for `thread_id`, computes its replay/next
+/// cursor, and queues initial frames through SseHub. Returns false when the
+/// server is closed or the subscriber cap is reached.
+pub fn Server.sse_acquire(server: Server, conn: http.ConnId, thread_id: str, after: i64) -> bool
+    needs { std.sys.Clock, http.SseHub } {
+    let limit = Server.sse_max_clients(server)
+    let has_room = std.sync.Shared.with_mutex(server.state, { mut st => {
+        !st.closed && st.sse_clients < limit
+    } })
+    if !has_room {
+        return false
+    }
+    let plan = sse_resume_plan(server, thread_id, after)
+    let now = now_ms()
+    let accepted = std.sync.Shared.with_mutex(server.state, { mut st => {
+        if st.closed || st.sse_clients >= limit {
+            return false
+        }
+        let mut_ok = for frame in plan.0 {
+            if !http.SseHub.push_to(conn, frame) {
+                break false
+            }
+        } else {
+            true
+        }
+        let mut_cursor = plan.1
+        if !mut_ok {
+            // SseHub's pending cap was too small for the full replay. Drop the
+            // partial queue and ask the client to resync by full snapshot.
+            http.SseHub.unsubscribe_all(conn)
+            let snap = snapshot_required_frame(thread_id.clone(), plan.1)
+            let _ = http.SseHub.push_to(conn, snap)
+            mut_cursor = plan.1
+        }
+        st.subs.push(SseSub {
+            conn,
+            thread_id: thread_id.clone(),
+            cursor: mut_cursor,
+            last_beat_ms: now,
+        })
+        st.sse_clients += 1
+        true
+    } })
+    accepted
+}
+
+pub fn handle_events(
+    server: Server,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, sql.Db,
+        http.SseHub,
+    } {
+    if Server.is_closed(server) {
+        return .Reply(error_response(503, "server is shutting down"))
+    }
+    let thread_id = path_param(req, 0)
+    match (try { engine.Engine.thread_detail(server.eng, thread_id)? }) {
+        .Ok(_) => (),
+        .Err(err) => return .Reply(engine_error_response(err)),
+    }
+    let after = consume_after(req)
+    if !Server.sse_acquire(server, meta.conn_id, thread_id, after) {
+        let resp = error_response(503, "too many SSE subscribers").with_header("Retry-After", "5")
+        return .Reply(resp)
+    }
+    .Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig {
+            max_queue_bytes: 1_048_576u64,
+            // 0 would inherit Config.write_ms (30s); SSE streams have no
+            // overall write timeout in Go, so push the deadline out to the
+            // saturating maximum and rely on queue overflow/peer close.
+            heartbeat_ms: 0u64,
+            write_timeout_ms: std.u64.MAX,
+        },
+        flight: http.FlightId.new(meta.conn_id.raw()),
+    }
+}
+
+pub fn handle_sse_close(server: Server, conn: http.ConnId) needs { http.SseHub } {
+    let raw = conn.raw()
+    let removed = std.sync.Shared.with_mutex(server.state, { mut st => {
+        let kept: Vec<SseSub> = []
+        let mut_removed = false
+        for sub in st.subs {
+            if sub.conn.raw() == raw {
+                mut_removed = true
+            } else {
+                kept.push(sub.clone())
+            }
+        }
+        if mut_removed {
+            st.subs = kept
+            if st.sse_clients > 0 {
+                st.sse_clients -= 1
+            }
+        }
+        mut_removed
+    } })
+    if removed {
+        http.SseHub.unsubscribe_all(conn)
+    }
+}
+
+/// One SSE pump pass: poll every active subscription from its cursor, queue
+/// new event frames through SseHub, emit `snapshot_required` on ring eviction
+/// and 15s `ping` events while idle.
+pub fn Server.sse_tick_at(server: Server, now: i64) -> u64
+    needs { std.sys.Clock, http.SseHub } {
+    let subs = std.sync.Shared.with_mutex(server.state, { mut st => st.subs.clone() })
+    let sent: u64 = 0
+    for sub in subs {
+        let frames: Vec<http.SseFrame> = []
+        let mut_cursor = sub.cursor
+        loop (rounds: u64 = 0u64) {
+            let batch = engine.Engine.poll_events(server.eng, sub.thread_id, mut_cursor, 512u64)
+            if batch.snapshot_required {
+                frames.push(snapshot_required_frame(sub.thread_id, batch.latest_seq))
+                mut_cursor = batch.latest_seq
+                break
+            }
+            for ev in batch.events {
+                let seq = ev.seq
+                frames.push(sse_frame_for_event(ev))
+                if seq > mut_cursor {
+                    mut_cursor = seq
+                }
+            }
+            if !batch.has_more || rounds >= 7u64 {
+                break
+            }
+            continue(rounds + 1)
+        }
+        let do_beat = now - sub.last_beat_ms >= SSE_HEARTBEAT_MS
+        std.sync.Shared.with_mutex(server.state, { mut st => {
+            let idx: i64 = -1
+            for i in 0..st.subs.len() {
+                if st.subs[i].conn.raw() == sub.conn.raw() {
+                    idx = i.to_i64()
+                    break
+                }
+            }
+            if idx < 0 {
+                return
+            }
+            let i = idx.to_u64()
+            for frame in frames.clone() {
+                if http.SseHub.push_to(sub.conn, frame) {
+                    sent += 1
+                }
+            }
+            if do_beat {
+                if http.SseHub.push_to(sub.conn, ping_frame()) {
+                    sent += 1
+                }
+                st.subs[i].last_beat_ms = now
+            }
+            st.subs[i].cursor = mut_cursor
+        } })
+    }
+    sent
+}
+
+pub fn Server.sse_tick(server: Server) -> u64
+    needs { std.sys.Clock, http.SseHub } {
+    Server.sse_tick_at(server, now_ms())
+}
+
+/// Background pump run by cmd (in a forked task). Wakes when the engine signals
+/// a change (`Engine.wait_for_change`, bounded to 1s so heartbeats stay timely)
+/// and never sleep-polls in tests (`sse_tick` is called directly).
+pub fn Server.run_sse_pump(server: Server) needs { std.sys.Clock, http.SseHub } {
+    loop {
+        if Server.is_closed(server) || engine.Engine.is_closed(server.eng) {
+            break
+        }
+        let _ = engine.Engine.wait_for_change(server.eng, 1_000_000_000u64)
+        if Server.is_closed(server) || engine.Engine.is_closed(server.eng) {
+            break
+        }
+        let _ = Server.sse_tick(server)
+    }
+}

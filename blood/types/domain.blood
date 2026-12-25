@@ -1,0 +1,421 @@
+namespace types
+
+/// A conversation. Delegated subagent threads carry `parent_thread_id`.
+/// Field names match `internal/store/sqlite.go`'s Go JSON tags.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Thread {
+    pub id: str = ""
+    pub title: str = ""
+    pub cwd: str = ""
+    @std.Json(omit_empty)
+    pub worktree_branch: Option<str> = .None
+    @std.Json(omit_empty)
+    pub worktree_repo: Option<str> = .None
+    @std.Json(omit_empty)
+    pub worktree_base: Option<str> = .None
+    @std.Json(omit_empty)
+    pub parent_thread_id: Option<str> = .None
+    pub active_provider: ProviderKind = ProviderKind.Opencode
+    pub active_model: str = ""
+    @std.Json(omit_empty)
+    pub codex_session_id: Option<str> = .None
+    pub codex_synced_seq: i64 = 0
+    @std.Json(omit_empty)
+    pub opencode_session_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub acp_session_id: Option<str> = .None
+    pub opencode_synced_seq: i64 = 0
+    pub acp_synced_seq: i64 = 0
+    pub status: str = "idle"
+    pub resolved: bool = false
+    @std.Json(omit_empty)
+    pub resolved_at: Option<i64> = .None
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+    pub child_count: i64 = 0
+    @std.Json(omit_empty)
+    pub git_branch: str = ""
+}
+
+/// A thread list row plus any live question blocking it. On the HTTP wire the
+/// thread fields are flattened into the same object.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadSummary {
+    @std.Json(flatten)
+    pub thread: Thread
+    @std.Json(omit_empty)
+    pub pending_question: Option<PendingQuestion> = .None
+}
+
+/// A persisted message attachment (`store.Attachment` wire shape).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Attachment {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub message_id: str = ""
+    pub name: str = ""
+    pub mime_type: str = ""
+    pub size_bytes: i64 = 0
+    @std.Json(omit_empty)
+    pub url: str = ""
+    pub created_at: i64 = 0
+}
+
+/// Lightweight attachment echo used on queued prompts, stream events, and
+/// thread snapshots (`provider.AttachmentMeta` wire shape).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct AttachmentMeta {
+    pub id: str = ""
+    pub name: str = ""
+    pub mime_type: str = ""
+    @std.Json(omit_empty)
+    pub url: str = ""
+}
+
+/// Message roles persisted in SQLite.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum MessageRole {
+    User
+    Assistant
+    ToolSummary
+    System
+}
+
+pub fn MessageRole.wire(role: MessageRole) -> str {
+    match role {
+        .User => "user"
+        .Assistant => "assistant"
+        .ToolSummary => "tool_summary"
+        .System => "system"
+    }
+}
+
+pub fn MessageRole.parse(text: str) -> Option<MessageRole> {
+    match text {
+        "user" => .Some(.User)
+        "assistant" => .Some(.Assistant)
+        "tool_summary" => .Some(.ToolSummary)
+        "system" => .Some(.System)
+        _ => .None
+    }
+}
+
+/// One ordered entry in a thread transcript.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Message {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub seq: i64 = 0
+    pub role: MessageRole = MessageRole.User
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderKind> = .None
+    @std.Json(omit_empty)
+    pub model: str = ""
+    pub content: str = ""
+    @std.Json(omit_empty)
+    pub attachments: Vec<Attachment> = []
+    pub created_at: i64 = 0
+}
+
+/// Binds a composer `@model` token to an exact delegation target.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ModelMention {
+    pub token: str = ""
+    pub provider: ProviderKind = ProviderKind.Opencode
+    pub model: str = ""
+    pub label: str = ""
+}
+
+/// One follow-up prompt waiting behind an active turn.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QueueItem {
+    @std.Json(omit_empty)
+    pub model_mentions: Vec<ModelMention> = []
+    pub id: str = ""
+    pub content: str = ""
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderKind> = .None
+    @std.Json(omit_empty)
+    pub model: str = ""
+    pub created_at: i64 = 0
+    @std.Json(omit_empty)
+    pub attachments: Vec<AttachmentMeta> = []
+}
+
+/// Full queue snapshot published on `queue_updated`. `items` always encodes
+/// as an array, including when the queue is cleared.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QueueState {
+    pub items: Vec<QueueItem> = []
+    pub paused: bool = false
+}
+
+/// Live context-window and token/cost telemetry from a provider turn.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageInfo {
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderKind> = .None
+    @std.Json(omit_empty)
+    pub model: str = ""
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cached_read_tokens: i64 = 0
+    pub cached_write_tokens: i64 = 0
+    pub thought_tokens: i64 = 0
+    pub total_tokens: i64 = 0
+    pub context_used: i64 = 0
+    pub context_size: i64 = 0
+    pub cost_usd: f64 = 0.0
+    pub final: bool = false
+}
+
+/// One subscription usage window (rolling, weekly, monthly, ...).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuotaWindow {
+    pub label: str = ""
+    pub used_percent: f64 = 0.0
+    pub remaining_percent: f64 = 0.0
+    pub limited: bool = false
+    pub resets_at: i64 = 0
+}
+
+/// One dollar-denominated provider budget.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuotaBudget {
+    @std.Json(omit_empty)
+    pub id: str = ""
+    pub limit_usd: f64 = 0.0
+    pub spent_usd: f64 = 0.0
+    pub resets_at: i64 = 0
+}
+
+/// Subscription tier metadata reported by ACP (e.g. Google AI Pro).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct TierInfo {
+    @std.Json(omit_empty)
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub id: str = ""
+    @std.Json(omit_empty)
+    pub upgrade_uri: str = ""
+}
+
+/// A provider's subscription quota snapshot (`provider.QuotaInfo` wire shape).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuotaSnapshot {
+    pub provider: ProviderKind = ProviderKind.Opencode
+    @std.Json(omit_empty)
+    pub plan: str = ""
+    @std.Json(omit_empty)
+    pub source: str = ""
+    @std.Json(omit_empty)
+    pub usage_url: str = ""
+    @std.Json(omit_empty)
+    pub windows: Vec<QuotaWindow> = []
+    @std.Json(omit_empty)
+    pub budgets: Vec<QuotaBudget> = []
+    pub fetched_at: i64 = 0
+}
+
+/// Application preferences served by `GET/PATCH /api/prefs`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Prefs {
+    pub pinned_models: Vec<str> = []
+    pub default_delegate_provider: str = ""
+    pub default_delegate_model: str = ""
+    pub git_provider: str = ""
+    pub git_model: str = ""
+}
+
+/// Partial preference update; absent fields are left untouched.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PrefsPatch {
+    @std.Json(omit_empty)
+    pub pinned_models: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub default_delegate_provider: Option<str> = .None
+    @std.Json(omit_empty)
+    pub default_delegate_model: Option<str> = .None
+    @std.Json(omit_empty)
+    pub git_provider: Option<str> = .None
+    @std.Json(omit_empty)
+    pub git_model: Option<str> = .None
+}
+
+/// A single multiple-choice question presented to the user.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuestionItem {
+    pub question: str = ""
+    pub options: Vec<str> = []
+    pub is_multi_select: bool = false
+}
+
+/// An interactive question prompt waiting for a user reply.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PendingQuestion {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub questions: Vec<QuestionItem> = []
+    pub created_at: i64 = 0
+}
+
+/// The user's selection for one provider-originated question.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuestionAnswer {
+    pub question: str = ""
+    @std.Json(omit_empty)
+    pub selected: Vec<str> = []
+    @std.Json(omit_empty)
+    pub other: str = ""
+}
+
+/// The UI's response to a provider-originated prompt.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QuestionReply {
+    @std.Json(omit_empty)
+    pub answers: Vec<QuestionAnswer> = []
+    pub cancelled: bool = false
+}
+
+/// Slash command or skill advertised by a provider or discovered in a
+/// workspace (`provider.CommandInfo` wire shape).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CommandInfo {
+    pub name: str = ""
+    @std.Json(omit_empty)
+    pub description: str = ""
+    @std.Json(omit_empty)
+    pub kind: str = ""
+    @std.Json(omit_empty)
+    pub source: str = ""
+    @std.Json(omit_empty)
+    pub path: str = ""
+}
+
+/// Read-only preview of the `<context_handoff>` block for a provider.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct HandoffReport {
+    pub text: str = ""
+    pub mode: str = ""
+    pub total: i64 = 0
+    pub included: i64 = 0
+    pub dropped: i64 = 0
+    pub anchor_pinned: bool = false
+    pub chars: i64 = 0
+    pub approx_tokens: i64 = 0
+}
+
+/// Handoff preview response for one thread and target provider.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct HandoffPreview {
+    pub provider: ProviderKind = ProviderKind.Opencode
+    pub active_provider: ProviderKind = ProviderKind.Opencode
+    pub handoff: HandoffReport = HandoffReport {}
+}
+
+/// One provider turn's persisted token/cost telemetry.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageEvent {
+    pub id: str = ""
+    pub thread_id: str = ""
+    pub provider: ProviderKind = ProviderKind.Opencode
+    pub model: str = ""
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cached_read_tokens: i64 = 0
+    pub cached_write_tokens: i64 = 0
+    pub thought_tokens: i64 = 0
+    pub total_tokens: i64 = 0
+    pub context_used: i64 = 0
+    pub context_size: i64 = 0
+    pub cost_usd: f64 = 0.0
+    pub created_at: i64 = 0
+}
+
+/// Aggregate usage over a time window.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct UsageBucket {
+    pub turns: i64 = 0
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cached_read_tokens: i64 = 0
+    pub cached_write_tokens: i64 = 0
+    pub thought_tokens: i64 = 0
+    pub total_tokens: i64 = 0
+    pub cost_usd: f64 = 0.0
+}
+
+/// Window aggregates for one provider (`store.ProviderUsageSummary`).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderUsageSummary {
+    pub today: UsageBucket = UsageBucket {}
+    pub week: UsageBucket = UsageBucket {}
+    pub all_time: UsageBucket = UsageBucket {}
+}
+
+/// One provider's usage entry in `GET /api/usage`.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ProviderUsage {
+    @std.Json(omit_empty)
+    pub tier: Option<TierInfo> = .None
+    @std.Json(omit_empty)
+    pub quota: Option<QuotaSnapshot> = .None
+    pub today: UsageBucket = UsageBucket {}
+    pub week: UsageBucket = UsageBucket {}
+    pub all_time: UsageBucket = UsageBucket {}
+}
+
+/// Named usage entry carried by the engine's typed event channel.
+@derive(Eq, Show)
+pub struct ProviderUsageEntry {
+    pub name: ProviderKind = ProviderKind.Opencode
+    pub summary: ProviderUsage = ProviderUsage {}
+}
+
+/// Full thread detail payload for the native app boundary.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadDetail {
+    pub thread: Thread = Thread {}
+    pub messages: Vec<Message> = []
+    pub has_more: bool = false
+    pub children: Vec<Thread> = []
+    @std.Json(omit_empty)
+    pub active_turn: Option<ActiveTurnSnapshot> = .None
+    @std.Json(omit_empty)
+    pub checkpoint: Option<CheckpointSummary> = .None
+    @std.Json(omit_empty)
+    pub pending_question: Option<PendingQuestion> = .None
+    pub queue: Vec<QueueItem> = []
+    pub queue_paused: bool = false
+    @std.Json(omit_empty)
+    pub usage: Option<UsageInfo> = .None
+    pub worktree_missing: bool = false
+}

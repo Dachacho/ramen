@@ -1,0 +1,418 @@
+namespace provider_acp
+
+pub struct ConfigValue {
+    pub value: str = ""
+    pub name: str = ""
+}
+
+pub struct ConfigOption {
+    pub id: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub opt_type: str = ""
+    pub current_value: str = ""
+    pub values: Vec<ConfigValue> = []
+}
+
+pub struct ModelEntry {
+    pub model_id: str = ""
+    pub name: str = ""
+}
+
+pub struct SessionResult {
+    pub session_id: str = ""
+    pub available_models: Vec<ModelEntry> = []
+    pub current_model: str = ""
+    pub config_options: Vec<ConfigOption> = []
+    pub tier: Option<types.TierInfo> = .None
+    pub quota_windows: Vec<types.QuotaWindow> = []
+}
+
+@derive(Copy)
+pub struct PromptUsage {
+    pub present: bool = false
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub cached_read_tokens: i64 = 0
+    pub cached_write_tokens: i64 = 0
+    pub thought_tokens: i64 = 0
+    pub total_tokens: i64 = 0
+}
+
+pub struct PromptResult {
+    pub stop_reason: str = ""
+    pub usage: PromptUsage = PromptUsage {},
+}
+
+priv fn cursor_as_bool(c: std.json.Cursor) -> Option<bool> {
+    let out: Option<bool> = try {
+        .Some(c.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    out
+}
+
+priv fn bool_field(obj: std.json.Cursor, key: str) -> Option<bool> {
+    match c_opt_field(obj, key) {
+        .Some(c) => cursor_as_bool(c),
+        .None => .None,
+    }
+}
+
+priv fn nested_bool(obj: std.json.Cursor, outer: str, inner: str) -> Option<bool> {
+    match c_opt_field(obj, outer) {
+        .Some(child) => bool_field(child, inner),
+        .None => .None,
+    }
+}
+
+priv fn close_present(obj: std.json.Cursor) -> Option<bool> {
+    match c_get_field(obj, "close") {
+        .Some(c) => {
+            let raw = c_raw_text(c)
+            .Some(raw != "null" && raw != "false")
+        }
+        .None => .None,
+    }
+}
+
+priv fn apply_caps_obj(mut caps: types.Capabilities, obj: std.json.Cursor) {
+    match nested_bool(obj, "mcpCapabilities", "http") {
+        .Some(v) => {
+            caps.supports_mcp = v
+        }
+        .None => match nested_bool(obj, "mcp_capabilities", "http") {
+            .Some(v) => {
+                caps.supports_mcp = v
+            }
+            .None => {}
+        },
+    }
+    match nested_bool(obj, "promptCapabilities", "image") {
+        .Some(v) => {
+            caps.supports_images = v
+        }
+        .None => match nested_bool(obj, "prompt_capabilities", "image") {
+            .Some(v) => {
+                caps.supports_images = v
+            }
+            .None => {}
+        },
+    }
+    match bool_field(obj, "loadSession") {
+        .Some(v) => {
+            caps.supports_session_load = v
+        }
+        .None => match bool_field(obj, "load_session") {
+            .Some(v) => {
+                caps.supports_session_load = v
+            }
+            .None => {}
+        },
+    }
+}
+
+/// Accept camelCase and snake_case ACP capability aliases; camelCase wins.
+pub fn parse_initialize_caps(result_raw: str, base: types.Capabilities) -> types.Capabilities {
+    let mut_caps = base
+    let text = result_raw.trim()
+    if text.is_empty() {
+        return base
+    }
+    let root = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return base
+    }
+    let snake_top = c_opt_field(root, "agent_capabilities")
+    let camel_top = c_opt_field(root, "agentCapabilities")
+    match snake_top {
+        .Some(obj) => apply_caps_obj(mut mut_caps, obj),
+        .None => {}
+    }
+    match camel_top {
+        .Some(obj) => apply_caps_obj(mut mut_caps, obj),
+        .None => {}
+    }
+    // First present close capability wins: camelCase preferred at both levels.
+    let close_order: Vec<(Option<std.json.Cursor>, str)> = [
+        (camel_top, "sessionCapabilities"),
+        (camel_top, "session_capabilities"),
+        (snake_top, "sessionCapabilities"),
+        (snake_top, "session_capabilities"),
+    ]
+    for pair in close_order {
+        let (top_opt, key) = pair
+        match top_opt {
+            .Some(top) => match c_opt_field(top, key) {
+                .Some(session_caps) => match close_present(session_caps) {
+                    .Some(v) => {
+                        mut_caps.supports_session_close = v
+                        return mut_caps
+                    }
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    mut_caps
+}
+
+priv fn parse_config_values(arr: std.json.Cursor) -> Vec<ConfigValue> {
+    let out: Vec<ConfigValue> = []
+    let cursor = arr
+    let running = true
+    while running {
+        let next: Option<std.json.Cursor> = try {
+            cursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next {
+            .None => {
+                running = false
+            }
+            .Some(entry) => {
+                let value_raw = c_str_or(entry, "value", "")
+                let value = value_raw.trim()
+                if !value.is_empty() {
+                    let name_raw = c_str_or(entry, "name", "")
+                    let name = if name_raw.trim().is_empty() { value.clone() } else { name_raw.trim() }
+                    out.push(ConfigValue { value: value.clone(), name: name })
+                }
+                if c_opt_field(entry, "options") is .Some(nested) {
+                    let kids = parse_config_values(nested)
+                    for kid in kids {
+                        out.push(kid.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_config_options(raw: str) -> Vec<ConfigOption> {
+    let out: Vec<ConfigOption> = []
+    let text = raw.trim()
+    if text.is_empty() {
+        return out
+    }
+    let root = std.json.Cursor.new(text)
+    let cursor = root
+    let running = true
+    while running {
+        let next: Option<std.json.Cursor> = try {
+            cursor.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next {
+            .None => {
+                running = false
+            }
+            .Some(opt) => {
+                let id = c_str_or(opt, "id", "")
+                let name = c_str_or(opt, "name", "")
+                let category = c_str_or(opt, "category", "")
+                let opt_type = c_str_or(opt, "type", "")
+                let current_value = c_str_or(opt, "currentValue", "")
+                let values: Vec<ConfigValue> = match c_opt_field(opt, "options") {
+                    .Some(arr) => parse_config_values(arr),
+                    .None => [],
+                }
+                out.push(ConfigOption {
+                    id: id,
+                    name: name,
+                    category: category,
+                    opt_type: opt_type,
+                    current_value: current_value,
+                    values: values,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_session_result(result_raw: str) -> SessionResult {
+    let res = SessionResult {}
+    let text = result_raw.trim()
+    if text.is_empty() || text == "null" {
+        return res
+    }
+    let root = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return res
+    }
+    res.session_id = c_str_or(root, "sessionId", "")
+    match c_opt_field(root, "models") {
+        .Some(models) => {
+            match c_opt_field(models, "availableModels") {
+                .Some(arr) => {
+                    let cursor = arr
+                    let running = true
+                    while running {
+                        let next: Option<std.json.Cursor> = try {
+                            cursor.next_elem()?
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match next {
+                            .None => {
+                                running = false
+                            }
+                            .Some(item) => {
+                                let model_id = c_str_or(item, "modelId", "")
+                                let name = c_str_or(item, "name", "")
+                                if !model_id.trim().is_empty() {
+                                    res.available_models.push(ModelEntry {
+                                        model_id: model_id.trim(),
+                                        name: name.trim(),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+            res.current_model = c_str_or(models, "currentModelId", "")
+        }
+        .None => {}
+    }
+    match c_opt_field(root, "configOptions") {
+        .Some(arr) => {
+            // Re-serialize the raw array is unnecessary: parse_config_options
+            // accepts a JSON text, so walk the array cursor directly here.
+            let cursor = arr
+            let running = true
+            while running {
+                let next: Option<std.json.Cursor> = try {
+                    cursor.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                match next {
+                    .None => {
+                        running = false
+                    }
+                    .Some(opt) => {
+                        let id = c_str_or(opt, "id", "")
+                        let name = c_str_or(opt, "name", "")
+                        let category = c_str_or(opt, "category", "")
+                        let opt_type = c_str_or(opt, "type", "")
+                        let current_value = c_str_or(opt, "currentValue", "")
+                        let values: Vec<ConfigValue> = match c_opt_field(opt, "options") {
+                            .Some(opts) => parse_config_values(opts),
+                            .None => [],
+                        }
+                        res.config_options.push(ConfigOption {
+                            id: id,
+                            name: name,
+                            category: category,
+                            opt_type: opt_type,
+                            current_value: current_value,
+                            values: values,
+                        })
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match c_opt_field(root, "_meta") {
+        .Some(meta) => match c_opt_field(meta, "antigravity") {
+            .Some(anti) => {
+                match c_opt_field(anti, "tier") {
+                    .Some(tier) => {
+                        let name = c_str_or(tier, "name", "")
+                        let id = c_str_or(tier, "id", "")
+                        let upgrade = c_str_or(tier, "upgradeUri", "")
+                        if !name.trim().is_empty() || !id.trim().is_empty() {
+                            res.tier = .Some(types.TierInfo {
+                                name: name.trim(),
+                                id: id.trim(),
+                                upgrade_uri: upgrade.trim(),
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+                match c_get_field(anti, "quota") {
+                    .Some(quota) => {
+                        let raw = c_raw_text(quota)
+                        res.quota_windows = parse_antigravity_quota(raw)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    res
+}
+
+pub fn model_option_index(opts: Vec<ConfigOption>) -> Option<u64> {
+    for i in 0..opts.len() {
+        let o = opts[i]
+        if o.opt_type == "select" && (o.category == "model" || o.id == "model") {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn effort_option_index(opts: Vec<ConfigOption>) -> Option<u64> {
+    for i in 0..opts.len() {
+        let o = opts[i]
+        if o.opt_type == "select" && o.category == "thought_level" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn parse_prompt_result(result_raw: str) -> PromptResult {
+    let res = PromptResult {}
+    let text = result_raw.trim()
+    if text.is_empty() || text == "null" {
+        return res
+    }
+    let root = std.json.Cursor.new(text)
+    let kind_ok: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !kind_ok {
+        return res
+    }
+    res.stop_reason = c_str_or(root, "stopReason", "")
+    match c_opt_field(root, "usage") {
+        .Some(usage) => {
+            res.usage.present = true
+            res.usage.input_tokens = c_opt_i64(usage, "inputTokens") ?? 0
+            res.usage.output_tokens = c_opt_i64(usage, "outputTokens") ?? 0
+            res.usage.cached_read_tokens = c_opt_i64(usage, "cachedReadTokens") ?? 0
+            res.usage.cached_write_tokens = c_opt_i64(usage, "cachedWriteTokens") ?? 0
+            res.usage.thought_tokens = c_opt_i64(usage, "thoughtTokens") ?? 0
+            res.usage.total_tokens = c_opt_i64(usage, "totalTokens") ?? 0
+        }
+        .None => {}
+    }
+    res
+}

@@ -1,0 +1,60 @@
+namespace workspace_ops
+
+/// Coarse error categories callers map to HTTP status codes.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    NotFound
+    Invalid
+    Forbidden
+    Conflict
+    Other
+}
+
+/// Structured workspace operation failure.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind = ErrorKind.Other
+    pub message: str = ""
+}
+
+pub fn Error.new(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone() }
+}
+
+priv fn fail_io(e: std.sys.IoError, context: str) -> Error {
+    let kind = match e.kind {
+        .NotFound => ErrorKind.NotFound,
+        .Denied => ErrorKind.Forbidden,
+        _ => ErrorKind.Other,
+    }
+    Error { kind, message: "$context: $e" }
+}
+
+priv fn fail_bad(message: str) -> Error {
+    Error { kind: .Invalid, message: message.clone() }
+}
+
+priv fn fail_forbidden(message: str) -> Error {
+    Error { kind: .Forbidden, message: message.clone() }
+}
+
+priv fn fail_conflict(message: str) -> Error {
+    Error { kind: .Conflict, message: message.clone() }
+}
+
+priv fn fail_not_found(message: str) -> Error {
+    Error { kind: .NotFound, message: message.clone() }
+}
+
+/// Clones a checked str slice without keeping a borrow alive.
+priv fn slice_owned(s: str, from: u64, to: u64) -> str {
+    s[from..to].clone()
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    s.byte(i)
+}
+
+priv fn contains_any_control(s: str) -> bool {
+    s.contains("\x00") || s.contains("\r") || s.contains("\n")
+}

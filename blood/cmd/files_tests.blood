@@ -1,0 +1,101 @@
+namespace cmd
+
+test "token file is created 0600 with 256-bit hex and then reused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cmd-token")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "token")
+        let first = load_or_create_token(path)?
+        assert first.1
+        assert first.0.len() == 64u64
+        let st = std.sys.Fs.lstat(path)?
+        assert st.kind is .File
+        assert (st.mode & 0o777u16) == 0o600u16
+        let second = load_or_create_token(path)?
+        assert !second.1
+        assert second.0 == first.0
+    }
+}
+
+test "too-short token file is replaced and non-regular file is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cmd-token-replace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let path = std.path.join(root, "token")
+        let bytes: Vec<u8> = std.bytes.of_str("short\n")
+        std.sys.Fs.write(path, bytes)?
+        let created = load_or_create_token(path)?
+        assert created.1
+        assert created.0.len() == 64u64
+        let text = std.sys.Fs.read_text(path)?
+        assert text.trim() == created.0
+        let dir_path = std.path.join(root, "as-dir")
+        std.sys.Fs.make_dir_all(dir_path)?
+        let failed = try {
+            let _ = load_or_create_token(dir_path)?
+            false
+        } catch {
+            Failure { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "loopback token generator honors explicit, no-auth and non-loopback rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cmd-token-cfg")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let db = std.path.join(root, "state.db")
+        let explicit = Config {
+            db: db.clone(),
+            token: "explicit-token-123456",
+            ..Config {}
+        }
+        let got = ensure_loopback_token(explicit.clone())?
+        assert got == "explicit-token-123456"
+        let no_auth = Config { db: db.clone(), no_auth: true, ..Config {} }
+        assert ensure_loopback_token(no_auth.clone())? == ""
+        let generated = ensure_loopback_token(Config { db: db.clone(), ..Config {} })?
+        assert generated.len() == 64u64
+        let stored = load_or_create_token(std.path.join(root, "token"))?
+        assert !stored.1
+        assert stored.0 == generated
+        let remote = Config { addr: "0.0.0.0:7337", db, token: "abc", ..Config {} }
+        assert ensure_loopback_token(remote.clone())? == "abc"
+    }
+}
+
+test "web root and worktree root resolution" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cmd-paths")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.r#test.TempDir.path(dir)
+        let explicit = Config { static_root: root.clone(), ..Config {} }
+        assert resolve_web_root(explicit) == root
+
+        let home = std.path.join(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+        let current = default_worktree_root(home)
+        assert current == std.path.join(home, "Library/Caches/ramen/worktrees")
+        let legacy = std.path.join(home, "Library/Caches/acp-connector/worktrees")
+        std.sys.Fs.make_dir_all(legacy)?
+        assert default_worktree_root(home) == legacy
+        let current_dir = std.path.join(home, "Library/Caches/ramen/worktrees")
+        std.sys.Fs.make_dir_all(current_dir)?
+        assert default_worktree_root(home) == current_dir
+    }
+}
+
+test "project roots default to home folders unless configured" {
+    let defaults = default_project_roots("/Users/tester")
+    assert defaults.len() == 6u64
+    assert defaults[0] == "/Users/tester/Desktop"
+    assert defaults[5] == "/Users/tester/workspace"
+    let configured = Config { project_roots: ["/tmp/repo"], ..Config {} }
+    let roots = effective_project_roots(configured, "/Users/tester")
+    assert roots.len() == 1u64
+    assert roots[0] == "/tmp/repo"
+}

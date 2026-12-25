@@ -1,0 +1,291 @@
+namespace store
+
+@derive(std.Json, Eq, Show)
+priv struct QueueAttachmentJson {
+    @std.Json(rename: "ID")
+    priv id: str = ""
+    @std.Json(rename: "Name")
+    priv name: str = ""
+    @std.Json(rename: "MimeType")
+    priv mime_type: str = ""
+    @std.Json(rename: "RelPath")
+    priv rel_path: str = ""
+}
+
+@derive(sql.Row)
+priv struct QueueRow {
+    priv id: str,
+    priv content: str,
+    priv provider: str,
+    priv model: str,
+    priv created_at: i64,
+    priv attachments: Vec<u8>,
+    priv model_mentions: str,
+}
+
+@derive(Copy, sql.Row)
+priv struct QueueThreadRow {
+    priv one: i64,
+}
+
+@derive(sql.Row)
+priv struct QueueIdRow {
+    priv id: str,
+}
+
+priv fn encode_queue_attachments(attachments: Vec<QueueAttachment>) -> Vec<u8> {
+    let json_items: Vec<QueueAttachmentJson> = Vec.with_capacity<QueueAttachmentJson>(attachments.len());
+    for att in attachments {
+        json_items.push(QueueAttachmentJson {
+            id: att.id.clone(),
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            rel_path: att.rel_path.clone(),
+        })
+    }
+    let text = std.json.encode(json_items);
+    std.bytes.of_str(text)
+}
+
+priv fn decode_queue_attachments(data: Vec<u8>) -> Vec<QueueAttachment> fails { sql.Error } {
+    let text = bytes_to_str(data)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return []
+    }
+    let json_items = decode_json<Vec<QueueAttachmentJson>>(trimmed)?;
+    let out: Vec<QueueAttachment> = Vec.with_capacity<QueueAttachment>(json_items.len());
+    for item in json_items {
+        out.push(QueueAttachment {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            mime_type: item.mime_type.clone(),
+            rel_path: item.rel_path.clone(),
+        })
+    }
+    out
+}
+
+priv fn encode_model_mentions(mentions: Vec<types.ModelMention>) -> str {
+    if mentions.len() == 0u64 {
+        return ""
+    }
+    std.json.encode(mentions)
+}
+
+priv fn decode_model_mentions(text: str) -> Vec<types.ModelMention> fails { sql.Error } {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return []
+    }
+    decode_json<Vec<types.ModelMention>>(trimmed)?
+}
+
+priv fn row_to_queued_prompt(row: QueueRow) -> QueuedPrompt fails { sql.Error } {
+    let QueueRow { id, content, provider, model, created_at, attachments, model_mentions } = row.clone();
+    let provider_opt: Option<types.ProviderKind> = if provider.is_empty() {
+        .None
+    } else {
+        .Some(map_provider_wire(provider)?)
+    };
+    QueuedPrompt {
+        id,
+        content,
+        provider: provider_opt,
+        model,
+        created_at,
+        attachments: decode_queue_attachments(attachments)?,
+        model_mentions: decode_model_mentions(model_mentions)?,
+    }
+}
+
+priv fn list_queue_db(thread_id: str) -> Vec<QueuedPrompt> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, content, provider, model, created_at, attachments, model_mentions
+        FROM queued_prompts WHERE thread_id = $thread_id ORDER BY position ASC
+    """.query_as<QueueRow>()?;
+    let out: Vec<QueuedPrompt> = Vec.with_capacity<QueuedPrompt>(rows.len());
+    for row in rows {
+        out.push(row_to_queued_prompt(row)?)
+    }
+    move out
+}
+
+pub fn Store.list_queue(s: Store, thread_id: str) -> Vec<QueuedPrompt> needs { sql.Db } fails { Error } {
+    match (try list_queue_db(thread_id)) {
+        .Ok(items) => items,
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+/// Restore a thread's persisted queue on startup. Non-empty queues always come
+/// back paused because no new process may dispatch them until the user resumes.
+pub fn Store.restore_queue(s: Store, thread_id: str) -> types.QueueState needs { sql.Db } fails { Error } {
+    let rows = s.list_queue(thread_id)?;
+    let items: Vec<types.QueueItem> = Vec.with_capacity<types.QueueItem>(rows.len());
+    for row in move rows {
+        items.push(row.to_item())
+    }
+    let paused = items.len() > 0u64;
+    types.QueueState { items, paused }
+}
+
+priv fn enqueue_db(
+    thread_id: str,
+    item: QueuedPrompt,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let qid = item.id.clone();
+    let content = item.content.clone();
+    let provider_str = match item.provider {
+        .Some(p) => provider_wire(p),
+        .None => "",
+    };
+    let model = item.model.clone();
+    let created_at = item.created_at;
+    let attachments_blob = encode_queue_attachments(item.attachments);
+    let mentions_text = encode_model_mentions(item.model_mentions);
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let thread = tx.query_opt<QueueThreadRow>(sql"SELECT 1 AS one FROM threads WHERE id = $thread_id")?;
+        if thread is .None {
+            return false
+        }
+        let current_position = tx.scalar<i64>(
+            sql"SELECT COALESCE(MAX(position), 0) FROM queued_prompts WHERE thread_id = $thread_id",
+        )?;
+        let position = current_position + 1i64;
+        let _ = tx.exec(
+            sql"""
+            INSERT INTO queued_prompts
+                (thread_id, id, position, content, provider, model, created_at, attachments, model_mentions)
+            VALUES (
+                $thread_id,
+                $qid,
+                $position,
+                $content,
+                $provider_str,
+                $model,
+                $created_at,
+                $attachments_blob,
+                $mentions_text
+            )
+            """,
+        )?;
+        true
+    })?
+}
+
+pub fn Store.enqueue(
+    s: Store,
+    thread_id: str,
+    item: QueuedPrompt,
+) -> () needs { sql.Db } fails { Error } {
+    match (try enqueue_db(thread_id, item)) {
+        .Ok(found) => if !found { fail Error.NotFound },
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn edit_queued_db(
+    thread_id: str,
+    id: str,
+    content: str,
+    provider: Option<types.ProviderKind>,
+    model: str,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let provider_str = match provider {
+        .Some(p) => provider_wire(p),
+        .None => "",
+    };
+    let changed = sql.exec(
+        "UPDATE queued_prompts SET content = ?, provider = ?, model = ? WHERE thread_id = ? AND id = ?",
+        [sql.text(content), sql.text(provider_str), sql.text(model), sql.text(thread_id), sql.text(id)],
+    )?;
+    if changed == 0i64 {
+        fail sql.Error.NotFound
+    }
+}
+
+pub fn Store.edit_queued(
+    s: Store,
+    thread_id: str,
+    id: str,
+    content: str,
+    provider: Option<types.ProviderKind>,
+    model: str,
+) -> () needs { sql.Db } fails { Error } {
+    match (try edit_queued_db(thread_id, id, content, provider, model)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn remove_queued_db(thread_id: str, id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM queued_prompts WHERE thread_id = ? AND id = ?", [sql.text(thread_id), sql.text(id)])?;
+}
+
+pub fn Store.remove_queued(s: Store, thread_id: str, id: str) -> () needs { sql.Db } fails { Error } {
+    match (try remove_queued_db(thread_id, id)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn clear_queue_db(thread_id: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM queued_prompts WHERE thread_id = ?", [sql.text(thread_id)])?;
+}
+
+pub fn Store.clear_queue(s: Store, thread_id: str) -> () needs { sql.Db } fails { Error } {
+    match (try clear_queue_db(thread_id)) {
+        .Ok(_) => (),
+        .Err(e) => fail map_sql_error(e),
+    }
+}
+
+priv fn reorder_queue_db(thread_id: str, ids: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let desired: Vec<str> = ids.clone();
+    sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let current_rows = tx.query_as<QueueIdRow>(
+            sql"SELECT id FROM queued_prompts WHERE thread_id = $thread_id ORDER BY position ASC",
+        )?;
+        if current_rows.len() != desired.len() {
+            return false
+        }
+        let seen: Set<str> = Set.new<str>();
+        for id in desired {
+            if !seen.insert(id.clone()) {
+                return false
+            }
+        }
+        if seen.len() != desired.len() {
+            return false
+        }
+        for row in current_rows {
+            if !seen.contains(row.id) {
+                return false
+            }
+        }
+        let idx = 0u64;
+        for id in ids {
+            let pos = idx.to_i64();
+            let changed = tx.exec(
+                sql"UPDATE queued_prompts SET position = $pos WHERE thread_id = $thread_id AND id = $id",
+            )?;
+            if changed != 1i64 {
+                fail sql.Error.Constraint
+            }
+            idx += 1u64
+        }
+        true
+    })?
+}
+
+pub fn Store.reorder_queue(
+    s: Store,
+    thread_id: str,
+    ids: Vec<str>,
+) -> () needs { sql.Db } fails { Error } {
+    match (try reorder_queue_db(thread_id, ids)) {
+        .Ok(valid) => if !valid { fail Error.Conflict { message: "queue changed, please try again" } },
+        .Err(e) => fail map_sql_error(e),
+    }
+}

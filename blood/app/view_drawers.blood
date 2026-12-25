@@ -1,0 +1,416 @@
+namespace app
+
+// Right-side drawers: Git Diff (+ commit/push/PR/merge actions), Subagents
+// split pane with live transcript, and Usage/quota detail.
+
+priv fn dr_text(mut v: ui.View<Msg>, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn dr_mono(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn dr_btn(mut v: ui.View<Msg>, p: Palette, bg: ui.Color, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(p.surface2),
+        pressed_opacity: .Some(0.72),
+        radius: 7.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: th_mono(11.0),
+        color: .Some(fg),
+        animate: true,
+    })
+}
+
+priv fn dr_field_style(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface2),
+        radius: 7.0,
+
+        color: .Some(p.text),
+        pad: ui.Insets.xy(7.0, 4.0),
+    })
+}
+
+pub fn drawer_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    // Dock on wide layouts. In compact windows the same panel lives on
+    // the root overlay so opening it cannot squeeze the reading column.
+    if !floating_drawer(v, s) {
+        dr_panel(mut v, p, s, false)
+    }
+}
+
+priv fn dr_panel(mut v: ui.View<Msg>, p: Palette, s: State, floating: bool) {
+    let agents = s.drawer_kind == .Subagents
+    let style = v.style(ui.Style {
+        bg: .Some(if floating { p.bg } else { p.sidebar }),
+        radius: if floating { RADIUS_POPOVER } else { 0.0 },
+        border_w: if floating { 1.0 } else { 0.0 }, border: .Some(p.line_strong),
+        shadow_blur: if floating { 24.0 } else { 0.0 }, shadow_alpha: 0.35, shadow_dy: 8.0,
+        overlay: floating, blocks_input: true,
+    })
+    let title = match s.drawer_kind { .Diff => "Git diff", .Subagents => "Subagents", .Usage => "Usage" }
+    let icon: Glyph = match s.drawer_kind { .Diff => .Diff, .Subagents => .Agents, .Usage => .Usage }
+    let rows = std.f32.max(1.0, tl_agent_count(s).to_f32())
+    let agent_height = 84.0 + rows * 62.0 + if s.selected_subagent.is_empty() { 0.0 } else { 165.0 }
+    let height: ui.Sizing = if agents { .Fixed(std.f32.min(v.vp().h - 88.0, agent_height)) } else { .Fill }
+    v.col("drawer", ui.Box {
+        w: .Fixed(if agents { 464.0 } else { DRAWER_W }), h: height, gap: 12.0,
+        pad: ui.Insets.xy(18.0, 12.0), style,
+    }) { mut v =>
+        v.row("dhead", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center }) { mut v =>
+            glyph(mut v, "glyph", icon, 17.0, p.dim)
+            v.text("title", title, mono(mut v, 14.0, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            match s.drawer_kind {
+                .Diff => icon_action(mut v, p, "refresh", .Refresh, "Refresh diff", .RefreshDiff)
+                .Usage => icon_action(mut v, p, "refresh", .Refresh, "Refresh usage", .RefreshUsage)
+                .Subagents => ()
+            }
+            icon_action(mut v, p, "close", .Close, "Close drawer", .CloseDrawer)
+        }
+        rule(mut v, p, "head-rule")
+        match s.drawer_kind {
+            .Diff => dr_diff(mut v, p, s),
+            .Subagents => dr_subagents(mut v, p, s),
+            .Usage => dr_usage(mut v, p, s),
+        }
+    }
+}
+
+priv fn dr_diff(mut v: ui.View<Msg>, p: Palette, s: State) {
+    v.scroll("diff-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        // Git status
+        match s.git_status {
+            .Some(st) => {
+                let card = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+                v.col("git-status", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card }) { mut v =>
+                    let branch_line = if st.is_git { st.branch.clone() } else { "Not a git repository" }
+                    v.row("row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        glyph(mut v, "branch-icon", .Branch, 15.0, p.dim)
+                        v.text("branch", short_label(branch_line, 29), dr_mono(mut v, 11.0, p.dim))
+                        v.spacer("flex", .Fill, .Hug)
+                        if st.is_worktree { v.text("wt", "worktree", dr_text(mut v, 10.0, ui.FACE_MEDIUM, p.faint)) }
+                        if st.has_remote { v.text("remote", "remote", dr_text(mut v, 10.0, ui.FACE_MEDIUM, p.faint)) }
+                        if st.has_gh { v.text("gh", "gh", dr_text(mut v, 10.0, ui.FACE_MEDIUM, p.faint)) }
+                    }
+                    let details: Vec<str> = []
+                    if st.scope is .Some(sc) { details.push("${sc.files} files") }
+                    if st.dirty { details.push("dirty") }
+                    if st.ahead > 0 { details.push("ahead ${st.ahead}") }
+                    if details.len() > 0 {
+                        v.text("scope", std.text.join(details, " · "), dr_mono(mut v, 11.0, p.faint))
+                    }
+                    if !st.pr_url.trim().is_empty() {
+                        v.text("pr-url", st.pr_url.clone(), dr_mono(mut v, 10.0, p.sage))
+                    }
+                }
+            }
+            .None => {
+                v.text("git-none", "Git status not loaded.", dr_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+            }
+        }
+        // Summary
+        match s.diff_summary {
+            .Some(sum) => {
+                v.text("diff-summary", "+${sum.added} −${sum.deleted}${if sum.truncated { " · truncated" } else { "" }}", dr_mono(mut v, 11.0, p.dim))
+            }
+            .None => ()
+        }
+        v.row("git-toggle", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, style: quiet(mut v, p) }) { mut v =>
+            v.on_click(.ToggleGitActions)
+            glyph(mut v, "toggle", if s.git_actions_open { .Down } else { .Right }, 12.0, p.dim)
+            v.text("title", "Commit, push or create a PR", mono(mut v, 11.5, p.dim))
+        }
+        if s.git_actions_open {
+            // Actions
+            let card = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+            v.col("git-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+                v.row("suggest", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.text("label", "Commit", dr_text(mut v, 11.5, ui.FACE_SEMIBOLD, p.text))
+                    v.spacer("flex", .Fill, .Hug)
+                    v.button_styled("suggest-commit", "Suggest", dr_btn(mut v, p, p.surface2, p.dim), .GitSuggest("commit"))
+                    v.button_styled("push-toggle", if s.git_push { "Push on" } else { "Push off" }, dr_btn(mut v, p, p.surface2, if s.git_push { p.text } else { p.dim }), .GitPushToggled)
+                    v.button_styled("commit", "Commit", dr_btn(mut v, p, p.surface2, p.text), .GitCommit)
+                }
+                let msg_spec = ui.FieldSpec {
+                    w: .Fill,
+                    h: .Fixed(30.0),
+                    font: .Some(th_font(12.0, ui.FACE_REGULAR)),
+                    style: dr_field_style(mut v, p),
+                }
+                v.field("git-message", "Commit message", s.git_message.clone(), msg_spec, { move text => .GitMessageChanged(move text) })
+                v.row("push-row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.text("label", "Push / PR", dr_text(mut v, 11.5, ui.FACE_SEMIBOLD, p.text))
+                    v.spacer("flex", .Fill, .Hug)
+                    v.button_styled("push", "Push", dr_btn(mut v, p, p.surface2, p.dim), .GitPush)
+                    v.button_styled("suggest-pr", "Suggest PR", dr_btn(mut v, p, p.surface2, p.dim), .GitSuggest("pr"))
+                    v.button_styled("merge", "Merge", dr_btn(mut v, p, p.surface2, p.danger), .GitMerge)
+                }
+                v.field("git-title", "PR title", s.git_title.clone(), msg_spec, { move text => .GitTitleChanged(move text) })
+                v.field("git-body", "PR body", s.git_body.clone(), msg_spec, { move text => .GitBodyChanged(move text) })
+                v.row("pr-row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.button_styled("create-pr", "Create PR", dr_btn(mut v, p, p.surface2, p.text), .GitCreatePr)
+                    v.spacer("flex", .Fill, .Hug)
+                    if s.git_action is .Some(act) {
+                        let label = if act.ok { "${act.action} ok" } else { "${act.action} failed" }
+                        v.text("action", label, dr_text(mut v, 10.5, ui.FACE_MEDIUM, if act.ok { p.sage } else { p.danger }))
+                    }
+                }
+            }
+        }
+        if s.diff_files.len() == 0 {
+            v.text("no-diff", if s.diff_loaded { "No changes." } else { "No diff loaded." }, dr_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+        }
+        let file_limit = std.num.min(s.diff_files.len(), 80u64)
+        for i in 0..file_limit {
+            rule(mut v, p, "sep-${i}")
+            dr_diff_file(mut v, p, s.diff_files[i].clone(), i)
+        }
+        if s.diff_files.len() > file_limit {
+            v.text("more-files", "… ${s.diff_files.len() - file_limit} more files", dr_text(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+        }
+        if s.diff_truncated {
+            v.text("trunc", "Diff output was truncated by the server.", dr_text(mut v, 10.5, ui.FACE_MEDIUM, p.warn))
+        }
+    }
+}
+
+priv fn dr_diff_file(mut v: ui.View<Msg>, p: Palette, f: types.DiffFile, index: u64) {
+    let card = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+    v.col_at("diff-file", index, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let name = if f.path.is_empty() { f.previous.clone() } else { f.path.clone() }
+            v.text("path", short_label(name, 38), dr_mono(mut v, 11.0, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            if f.binary {
+                v.text("bin", "binary", dr_text(mut v, 9.5, ui.FACE_MEDIUM, p.faint))
+            } else if f.untracked {
+                v.text("untracked", "new", dr_text(mut v, 9.5, ui.FACE_MEDIUM, p.sage))
+            }
+            v.text("stats", "+${f.added} −${f.deleted}", dr_mono(mut v, 10.0, p.faint))
+        }
+        if !f.patch.trim().is_empty() {
+            let rows = diff_rows(f.patch.clone())
+            let shown = std.num.min(rows.len(), 160u64)
+            v.col("patch", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets.xy(10.0, 8.0), style: v.style(ui.Style { bg: .Some(p.code_bg), radius: 8.0 }) }) { mut v =>
+                for ri in 0..shown {
+                    let row = rows[ri].clone()
+                    let color = if row.kind == "add" {
+                        p.sage
+                    } else if row.kind == "del" {
+                        p.danger
+                    } else if row.kind == "hunk" {
+                        p.warn
+                    } else if row.kind == "ctx" {
+                        p.dim
+                    } else {
+                        p.faint
+                    }
+                    v.text("drow-${ri}", if row.text.is_empty() { " " } else { row.text }, dr_mono(mut v, 11.0, color))
+                }
+                if rows.len() > shown {
+                    v.text("more-rows", "… ${rows.len() - shown} more lines", dr_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+                }
+            }
+        }
+    }
+}
+
+priv fn dr_subagents(mut v: ui.View<Msg>, p: Palette, s: State) {
+    v.scroll("agents-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        let shown: Vec<str> = []
+        if current_live_turn(s) is .Some(turn) {
+            for sub in turn.subagents {
+                let id = if sub.child_thread_id.is_empty() { sub.task_id.clone() } else { sub.child_thread_id.clone() }
+                let end = if sub.finished_at > 0 { sub.finished_at } else { s.now_ms }
+                let age = if sub.started_at > 0 && end >= sub.started_at { format_duration(end - sub.started_at) } else { "" }
+                dr_agent_row(mut v, p, s, id, sub.title, sub.status, sub.summary, age)
+                shown.push(id)
+            }
+        }
+        for child in s.children {
+            if !shown.contains(child.id) {
+                dr_agent_row(mut v, p, s, child.id, child.title, child.status, "Child thread", format_relative(s.now_ms, child.updated_at))
+            }
+        }
+        if shown.len() == 0 && s.children.len() == 0 {
+            v.text("none", "No subagents for this thread.", mono(mut v, 12.0, p.faint))
+        }
+        if !s.selected_subagent.is_empty() {
+            rule(mut v, p, "agent-sep")
+            dr_agent_transcript(mut v, p, s, s.selected_subagent)
+        }
+    }
+}
+
+priv fn dr_agent_row(mut v: ui.View<Msg>, p: Palette, s: State, id: str, title: str, status: str, summary: str, age: str) {
+    let selected = s.selected_subagent == id
+    let color = if status == "running" { p.sage } else if status == "error" || status == "failed" { p.danger } else { p.dim }
+    v.row("agent-${id}", ui.Box { h: .Fixed(54.0), gap: 10.0, align: .Center, style: quiet(mut v, p), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.on_click(.SelectSubagent(if selected { "" } else { id.clone() }))
+        glyph(mut v, "task", .Spark, 17.0, p.dim)
+        v.col("description", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("title", if title.trim().is_empty() { "Subagent" } else { short_label(title, 32) }, mono(mut v, 12.5, p.text))
+            if !summary.is_empty() { v.text("summary", short_label(summary, 35), mono(mut v, 11.0, p.faint)) }
+        }
+        v.text("status", short_label(status, 10), mono(mut v, 11.0, color))
+        v.text("age", age, mono(mut v, 11.0, p.faint))
+        glyph(mut v, "open", if selected { .Down } else { .Right }, 12.0, p.faint)
+    }
+}
+
+priv fn dr_agent_transcript(mut v: ui.View<Msg>, p: Palette, s: State, id: str) {
+    let card = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+    v.col("agent-transcript", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("label", "Transcript", dr_text(mut v, 11.5, ui.FACE_SEMIBOLD, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("open-thread", "Open thread", dr_btn(mut v, p, p.surface2, p.dim), .SelectThread(id.clone()))
+        }
+        let shown = false
+        match s.subagent_detail {
+            .Some(cd) => {
+                if cd.thread.id == id {
+                    shown = true
+                    if cd.messages.len() == 0 {
+                        v.text("empty", "No messages yet.", dr_text(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+                    }
+                    for i in 0..cd.messages.len() {
+                        dr_transcript_msg(mut v, p, cd.messages[i].clone(), i)
+                    }
+                }
+            }
+            .None => ()
+        }
+        match live_turn_for(s, id.clone()) {
+            .Some(turn) => {
+                shown = true
+                if !turn.thought.trim().is_empty() {
+                    v.text("thought", turn.thought.clone(), dr_text(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+                }
+                if !turn.text.trim().is_empty() {
+                    v.text("text", turn.text.clone(), dr_text(mut v, 12.0, ui.FACE_REGULAR, p.text))
+                }
+                for i in 0..turn.tools.len() {
+                    let tool = turn.tools[i].clone()
+                    v.text("tool", "· ${tool.name} · ${tool.status}", dr_mono(mut v, 10.0, p.dim))
+                }
+            }
+            .None => ()
+        }
+        if !shown {
+            v.text("no-transcript", "Select a subagent to view its live transcript.", dr_text(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+        }
+    }
+}
+
+priv fn dr_transcript_msg(mut v: ui.View<Msg>, p: Palette, m: types.Message, index: u64) {
+    let role = match m.role {
+        .User => "You",
+        .Assistant => "Agent",
+        .System => "System",
+        .ToolSummary => "Tool",
+    }
+    let color = if m.role == types.MessageRole.User { p.dim } else { p.text }
+    v.col_at("tmsg", index, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("role", role, dr_text(mut v, 10.0, ui.FACE_SEMIBOLD, p.faint))
+        if !m.content.trim().is_empty() {
+            v.text("text", m.content.clone(), dr_text(mut v, 11.5, ui.FACE_REGULAR, color))
+        }
+    }
+}
+
+priv fn dr_usage(mut v: ui.View<Msg>, p: Palette, s: State) {
+    v.scroll("usage-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("footer-meta", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("rss", "RSS ${format_bytes(s.rss_bytes)}", dr_mono(mut v, 11.0, p.dim))
+            v.spacer("flex", .Fill, .Hug)
+            v.text("providers", "${s.usage.len()} providers", dr_text(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+        }
+        if s.usage.len() == 0 {
+            v.text("empty", "No usage reported yet.", dr_text(mut v, 11.5, ui.FACE_REGULAR, p.faint))
+        }
+        for i in 0..s.usage.len() {
+            rule(mut v, p, "provider-${i}")
+            dr_usage_entry(mut v, p, s, s.usage[i].clone(), i)
+        }
+    }
+}
+
+priv fn dr_usage_entry(mut v: ui.View<Msg>, p: Palette, s: State, entry: types.ProviderUsageEntry, index: u64) {
+    let card = v.style(ui.Style { pad: ui.Insets.xy(2.0, 6.0) })
+    v.col_at("usage-entry", index, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("name", provider_section(entry.name), dr_text(mut v, 13.0, ui.FACE_SEMIBOLD, p.text))
+            v.spacer("flex", .Fill, .Hug)
+            match entry.summary.tier.clone() {
+                .Some(t) => {
+                    if !t.name.trim().is_empty() {
+                        v.text("tier", t.name.clone(), dr_text(mut v, 10.5, ui.FACE_MEDIUM, p.dim))
+                    }
+                }
+                .None => ()
+            }
+        }
+        match entry.summary.quota.clone() {
+            .Some(q) => {
+                let meta = ""
+                if !q.plan.trim().is_empty() { meta.push(q.plan.trim().clone()) }
+                if !q.source.trim().is_empty() {
+                    if !meta.is_empty() { meta.push(" · ") }
+                    meta.push(q.source.trim().clone())
+                }
+                if !meta.is_empty() {
+                    v.text("qmeta", meta, dr_text(mut v, 10.5, ui.FACE_REGULAR, p.faint))
+                }
+                for wi in 0..q.windows.len() {
+                    let w = q.windows[wi].clone()
+                    let pct = std.num.max(0.0, std.num.min(100.0, w.remaining_percent))
+                    let fill_w: f32 = (366.0 * pct / 100.0).to_f32()
+                    v.col_at("qwin", wi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            let label = if w.label.trim().is_empty() { "Quota" } else { w.label.trim().clone() }
+                            v.text("label", label, dr_text(mut v, 11.0, ui.FACE_MEDIUM, p.dim))
+                            v.spacer("flex", .Fill, .Hug)
+                            let reset = format_reset(w.resets_at, s.now_ms)
+                            if !reset.is_empty() {
+                                v.text("reset", reset, dr_text(mut v, 10.0, ui.FACE_REGULAR, p.faint))
+                            }
+                            let amount = if w.limited { "limited" } else { "${format_percent(w.remaining_percent)} left" }
+                            v.text("pct", amount, dr_text(mut v, 10.5, ui.FACE_MEDIUM, p.text))
+                        }
+                        let track = v.style(ui.Style { bg: .Some(p.surface2), radius: 3.0 })
+                        let fill = v.style(ui.Style { bg: .Some(if pct <= 20.0 { p.danger } else if pct <= 40.0 { p.warn } else { p.sage }), radius: 3.0 })
+                        v.stack("bar", ui.Box { w: .Fixed(366.0), h: .Fixed(3.0) }) { mut v =>
+                            v.rect("track", ui.Box { w: .Fill, h: .Fill, style: track })
+                            v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: fill })
+                        }
+                    }
+                }
+                for bi in 0..q.budgets.len() {
+                    let b = q.budgets[bi].clone()
+                    let left = b.limit_usd - b.spent_usd
+                    v.text("budget-${bi}", "${if b.id.is_empty() { "Budget" } else { "${b.id}" }} · ${format_usd(b.spent_usd)} / ${format_usd(b.limit_usd)} · ${format_usd(left)} left", dr_mono(mut v, 10.5, p.dim))
+                }
+            }
+            .None => ()
+        }
+        dr_usage_table_row(mut v, p, "", "Today", "7 days", "All time")
+        dr_usage_table_row(mut v, p, "Tokens", format_compact(entry.summary.today.total_tokens.to_u64()), format_compact(entry.summary.week.total_tokens.to_u64()), format_compact(entry.summary.all_time.total_tokens.to_u64()))
+        dr_usage_table_row(mut v, p, "Turns", "${entry.summary.today.turns}", "${entry.summary.week.turns}", "${entry.summary.all_time.turns}")
+        dr_usage_table_row(mut v, p, "Cost", format_usd(entry.summary.today.cost_usd), format_usd(entry.summary.week.cost_usd), format_usd(entry.summary.all_time.cost_usd))
+    }
+}
+
+priv fn dr_usage_table_row(mut v: ui.View<Msg>, p: Palette, label: str, a: str, b: str, c: str) {
+    v.row("trow-${label}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed(70.0), .Hug, mono(mut v, 11.0, p.dim))
+        let number = v.style(ui.Style { font: th_mono(11.0), color: .Some(if label.is_empty() { p.faint } else { p.text }), text_align: .Some(.Right) })
+        v.text_box("today", a, .Fill, .Hug, number)
+        v.text_box("week", b, .Fill, .Hug, number)
+        v.text_box("all", c, .Fill, .Hug, number)
+    }
+}

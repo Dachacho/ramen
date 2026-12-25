@@ -1,0 +1,76 @@
+namespace types
+
+/// Mobile access mode. Wire strings match `internal/mobile` constants.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum MobileMode {
+    Off
+    Tailscale
+    Lan
+}
+
+pub fn MobileMode.wire(mode: MobileMode) -> str {
+    match mode {
+        .Off => "off"
+        .Tailscale => "tailscale"
+        .Lan => "lan"
+    }
+}
+
+pub fn MobileMode.parse(text: str) -> Option<MobileMode> {
+    match text {
+        "off" => .Some(.Off)
+        "tailscale" => .Some(.Tailscale)
+        "lan" => .Some(.Lan)
+        _ => .None
+    }
+}
+
+/// Live Tailscale probe state.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct TailscaleInfo {
+    pub installed: bool = false
+    pub running: bool = false
+    @std.Json(omit_empty)
+    pub dns_name: str = ""
+    @std.Json(omit_empty)
+    pub owner_login: str = ""
+    @std.Json(omit_empty)
+    pub error: str = ""
+}
+
+/// Live LAN listener probe state.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct LanInfo {
+    pub available: bool = false
+    @std.Json(omit_empty)
+    pub ip: str = ""
+}
+
+/// A short-lived pairing code and QR payload for one mobile client.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PairInfo {
+    pub code: str = ""
+    pub pair_url: str = ""
+    pub qr_svg: str = ""
+    pub expires_at: i64 = 0
+}
+
+/// `GET /api/mobile/status` response, including the active pairing code when
+/// enabled (`pairing` encodes as `null` while disabled).
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct MobileStatus {
+    pub enabled: bool = false
+    pub mode: MobileMode = MobileMode.Off
+    @std.Json(omit_empty)
+    pub url: str = ""
+    @std.Json(omit_empty)
+    pub error: str = ""
+    pub tailscale: TailscaleInfo = TailscaleInfo {}
+    pub lan: LanInfo = LanInfo {}
+    pub pairing: Option<PairInfo> = .None
+}

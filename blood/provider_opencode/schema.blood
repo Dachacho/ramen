@@ -1,0 +1,199 @@
+namespace provider_opencode
+
+@derive(std.Json)
+pub struct EventEnvelope {
+    @std.Json(rename: "type")
+    pub typ: str = ""
+    pub data: Option<EventData> = .None
+    pub durable: Option<Durable> = .None
+}
+
+@derive(std.Json)
+pub struct Durable {
+    pub seq: i64 = 0
+    @std.Json(rename: "aggregateID")
+    pub aggregate_id: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct EventData {
+    @std.Json(rename: "sessionID")
+    pub session_id: Option<str> = .None
+    @std.Json(rename: "parentID")
+    pub parent_id: Option<str> = .None
+    pub title: Option<str> = .None
+    @std.Json(rename: "assistantMessageID")
+    pub assistant_message_id: Option<str> = .None
+    pub ordinal: Option<i64> = .None
+    pub delta: Option<str> = .None
+    pub text: Option<str> = .None
+    pub name: Option<str> = .None
+    pub id: Option<str> = .None
+    pub input: Option<std.json.Value> = .None
+    pub content: Option<std.json.Value> = .None
+    pub reason: Option<str> = .None
+    pub error: Option<std.json.Value> = .None
+    pub cost: Option<f64> = .None
+    pub tokens: Option<TokenUsage> = .None
+    pub form: Option<FormInfo> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct TokenUsage {
+    pub input: i64 = 0
+    pub output: i64 = 0
+    pub reasoning: i64 = 0
+    pub cache: Option<TokenCache> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct TokenCache {
+    pub read: i64 = 0
+    pub write: i64 = 0
+}
+
+@derive(std.Json)
+pub struct FormInfo {
+    pub id: str = ""
+    @std.Json(rename: "sessionID")
+    pub session_id: Option<str> = .None
+    pub title: str = ""
+    pub fields: Vec<FormField> = []
+}
+
+@derive(std.Json)
+pub struct FormField {
+    pub key: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    @std.Json(rename: "type")
+    pub typ: str = ""
+    pub hidden: bool = false
+    pub required: bool = false
+    pub custom: bool = false
+    pub options: Vec<FormOption> = []
+}
+
+@derive(std.Json)
+pub struct FormOption {
+    pub value: str = ""
+    pub label: str = ""
+    pub description: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionCreatedEnvelope {
+    pub data: Option<SessionCreatedData> = .None
+}
+
+@derive(std.Json)
+pub struct SessionCreatedData {
+    pub id: str = ""
+}
+
+@derive(std.Json)
+pub struct MessageListEnvelope {
+    pub data: Vec<MessageRecord> = []
+}
+
+@derive(std.Json)
+pub struct MessageRecord {
+    pub id: str = ""
+    @std.Json(rename: "type")
+    pub typ: Option<str> = .None
+    pub outcome: Option<str> = .None
+    pub time: Option<MessageTime> = .None
+    pub content: Vec<ContentPart> = []
+}
+
+@derive(std.Json, Copy)
+pub struct MessageTime {
+    pub created: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ContentPart {
+    @std.Json(rename: "type")
+    pub typ: Option<str> = .None
+    pub text: Option<str> = .None
+    pub name: Option<str> = .None
+    pub input: Option<std.json.Value> = .None
+    pub state: Option<PartState> = .None
+}
+
+@derive(std.Json)
+pub struct PartState {
+    pub status: Option<str> = .None
+    pub input: Option<std.json.Value> = .None
+    pub output: Option<std.json.Value> = .None
+    pub content: Option<std.json.Value> = .None
+}
+
+/// Strict JSON request bodies (`additionalProperties: false` on the server).
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LocationBody {
+    pub directory: str = ""
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CreateSessionBody {
+    pub title: str = "ramen"
+    pub location: LocationBody = LocationBody {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelRefBody {
+    @std.Json(rename: "providerID")
+    pub provider_id: str = ""
+    pub id: str = ""
+}
+
+@derive(std.Json)
+pub struct ModelSwitchBody {
+    pub model: ModelRefBody = ModelRefBody {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptFileBody {
+    pub uri: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct PromptBody {
+    pub text: str = ""
+    @std.Json(omit_empty)
+    pub files: Vec<PromptFileBody> = []
+}
+
+@derive(std.Json)
+pub struct PromptMessageEnvelope {
+    pub data: Option<PromptMessageData> = .None
+}
+
+@derive(std.Json)
+pub struct PromptMessageData {
+    pub id: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionListEnvelope {
+    pub data: Vec<SessionRecord> = []
+}
+
+@derive(std.Json)
+pub struct SessionRecord {
+    pub id: str = ""
+    @std.Json(rename: "parentID")
+    pub parent_id: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct FormListEnvelope {
+    pub data: Vec<FormInfo> = []
+}

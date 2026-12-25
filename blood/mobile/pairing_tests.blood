@@ -1,0 +1,185 @@
+namespace mobile
+
+test "pairing code expansion, expiry, and single-use exchange" {
+    let book = PairingBook.with_ttl(1000)
+    assert book.ttl_ms() == 1000
+
+    let info = book.ensure_with_code("https://mac.tailnet.ts.net", 1000, "code-one")?
+    assert info.code == "code-one"
+    assert info.pair_url == "https://mac.tailnet.ts.net/#pair=code-one"
+    assert info.expires_at == 2000
+    assert info.qr_svg.starts_with("<svg")
+
+    // ensure returns the existing unexpired code
+    let again = book.ensure_with_code("https://ignored.example", 1500, "code-new")?
+    assert again.code == "code-one"
+    assert again.expires_at == 2000
+    assert book.pending_count(1500) == 1
+
+    assert !book.consume("wrong", 1500)
+    assert book.consume("code-one", 1999)
+    assert !book.consume("code-one", 1999)
+    assert book.pending_count(1999) == 0
+
+    // an expired code cannot be consumed at its exact expiry instant
+    let expired = book.ensure_with_code("https://mac.tailnet.ts.net/", 5000, "code-two")?
+    assert expired.pair_url == "https://mac.tailnet.ts.net/#pair=code-two"
+    assert expired.expires_at == 6000
+    assert !book.consume("code-two", 6000)
+    assert book.pending_count(6000) == 0
+
+    // after expiry ensure mints fresh state
+    let third = book.ensure_with_code("", 7000, "code-three")?
+    assert third.pair_url == "/#pair=code-three"
+    assert book.consume("code-three", 7001)
+}
+
+test "pairing rotation voids older codes" {
+    let book = PairingBook.with_ttl(5000)
+    let first = book.rotate_with_code("https://host", 100, "code-a")?
+    assert first.code == "code-a"
+    assert first.expires_at == 5100
+    let second = book.rotate_with_code("https://host", 200, "code-b")?
+    assert second.code == "code-b"
+    assert book.pending_count(200) == 1
+    assert !book.consume("code-a", 300)
+    assert book.consume("code-b", 300)
+    assert book.pending_count(300) == 0
+
+    let third = book.rotate_with_code("https://host", 400, "code-c")?
+    assert third.code == "code-c"
+    book.clear()
+    assert book.pending_count(400) == 0
+    assert !book.consume("code-c", 401)
+}
+
+test "pairing book wrapper generates URL-safe codes and QR" {
+    provide { std.sys.Random.Fixed } {
+        let book = PairingBook.new()
+        assert book.ttl_ms() == pairing_ttl_ms
+        let info = book.ensure("https://example.ts.net/", 0)?
+        assert info.code.len() == 22
+        assert !info.code.contains("=")
+        assert info.code == generate_pairing_code()?
+        assert info.expires_at == pairing_ttl_ms
+        let want = "https://example.ts.net/#pair="
+        want.push(info.code)
+        assert info.pair_url == want
+        assert info.qr_svg.starts_with("<svg")
+        assert book.consume(info.code, 10)
+
+        let rotated = book.rotate("https://example.ts.net", 20)?
+        assert rotated.expires_at == 20 + pairing_ttl_ms
+        assert rotated.code.len() == 22
+        assert book.pending_count(20) == 1
+    }
+}
+
+test "pairing exchange consumes the code and persists the token" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let book = PairingBook.with_ttl(1000)
+        let info = book.ensure_with_code("https://host", 100, "exchange-code")?
+        let token_path = mobile_token_path("/data")
+        let token = match exchange_pairing_code(mut book, info.code, 500, token_path, "")? {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert token.len() == 64
+        assert read_mobile_token(token_path) == Option.Some(token.clone())
+        // A second exchange with the same code is rejected.
+        let second = exchange_pairing_code(mut book, "exchange-code", 500, token_path, "")?
+        assert second is .None
+        // An expired code is rejected.
+        let info2 = book.ensure_with_code("https://host", 100, "expired-code")?
+        let expired = exchange_pairing_code(mut book, info2.code, 1100, token_path, "")?
+        assert expired is .None
+    }
+}
+
+test "token rotation rules" {
+    let not_loopback = check_token_rotation(RotationContext { direct_loopback: false, fixed_token_set: false })
+    match not_loopback {
+        .Ok(()) => assert false,
+        .Err(err) => assert err == TokenRotateError.NotLoopback,
+    }
+    let fixed_blocked = check_token_rotation(RotationContext { direct_loopback: true, fixed_token_set: true })
+    match fixed_blocked {
+        .Ok(()) => assert false,
+        .Err(err) => assert err == TokenRotateError.FixedToken,
+    }
+    let allowed = check_token_rotation(RotationContext { direct_loopback: true, fixed_token_set: false })
+    match allowed {
+        .Ok(()) => assert true,
+        .Err(err) => assert false,
+    }
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let path = mobile_token_path("/data")
+        assert path == "/data/mobile-token"
+
+        // fixed --token is returned verbatim and never persisted
+        let fixed = ensure_mobile_token(path, "  fixed-token  ")?
+        assert fixed == "fixed-token"
+        assert read_mobile_token(path) is .None
+
+        // loopback rotation is rejected when a fixed token is configured
+        let refused_fixed = try {
+            let _ = rotate_mobile_token(path, "fixed-token", true)?
+            false
+        } catch {
+            TokenRotateError.FixedToken => true,
+            _ => ?,
+        }
+        assert refused_fixed
+
+        // non-loopback rotation is rejected
+        let refused_remote = try {
+            let _ = rotate_mobile_token(path, "", false)?
+            false
+        } catch {
+            TokenRotateError.NotLoopback => true,
+            _ => ?,
+        }
+        assert refused_remote
+
+        // loopback rotation persists a fresh token
+        let token = rotate_mobile_token(path, "", true)?
+        assert token.len() == 64
+        assert std.enc.is_lower_hex(token)
+        assert read_mobile_token(path) == Option.Some(token.clone())
+
+        // ensure reuses the persisted token
+        let reused = ensure_mobile_token(path, "")?
+        assert reused == token
+        assert read_mobile_token(path) == Option.Some(token)
+    }
+}
+
+test "mobile settings persistence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let path = mobile_settings_path("/data")
+        assert path == "/data/mobile-settings.json"
+        assert read_mobile_settings(path).mode == types.MobileMode.Off
+        write_mobile_settings(path, MobileSettings { mode: types.MobileMode.Lan })?
+        assert read_mobile_settings(path).mode == types.MobileMode.Lan
+        assert read_mobile_settings("/missing").mode == types.MobileMode.Off
+    }
+}
+
+test "manager default status has no pairing and active host empty" {
+    let m = Manager.new("127.0.0.1:7337")
+    let status = m.current_status()
+    assert !status.enabled
+    assert status.mode == types.MobileMode.Off
+    assert status.url == ""
+    assert status.error == ""
+    assert status.pairing is .None
+    assert !m.enabled()
+    assert m.mode() == types.MobileMode.Off
+    assert m.active_tailscale_host() == ""
+    assert m.active_tailscale_owner() == ""
+    assert m.lan_plan() is .None
+}

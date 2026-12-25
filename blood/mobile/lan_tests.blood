@@ -1,0 +1,102 @@
+namespace mobile
+
+test "private LAN IPv4 filtering" {
+    let cases: Vec<(str, bool)> = [
+        ("10.0.0.1", true),
+        ("10.255.255.254", true),
+        ("172.16.0.1", true),
+        ("172.31.255.254", true),
+        ("172.32.0.1", false),
+        ("172.15.255.255", false),
+        ("192.168.0.1", true),
+        ("192.168.255.254", true),
+        ("192.169.0.1", false),
+        ("100.64.0.1", false),
+        ("100.127.255.254", false),
+        ("100.128.0.1", false),
+        ("169.254.1.1", false),
+        ("127.0.0.1", false),
+        ("0.0.0.0", false),
+        ("8.8.8.8", false),
+        ("224.0.0.1", false),
+        ("::1", false),
+        ("fd00::1", false),
+    ]
+    for case in cases {
+        assert is_private_lan_ipv4_str(case.0) == case.1
+    }
+}
+
+test "LAN IP selection prefers 192.168 and keeps first acceptable" {
+    let addrs: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.parse("100.101.102.103")?,
+        std.sys.Ipv4Addr.parse("169.254.10.2")?,
+        std.sys.Ipv4Addr.parse("10.1.2.3")?,
+        std.sys.Ipv4Addr.parse("192.168.1.20")?,
+        std.sys.Ipv4Addr.parse("172.20.1.5")?,
+    ]
+    let picked = select_lan_ip(addrs.view_of())
+    match picked {
+        .Some(ip) => assert ip.text() == "192.168.1.20",
+        .None => assert false,
+    }
+
+    let plain: Vec<std.sys.Ipv4Addr> = [
+        std.sys.Ipv4Addr.parse("10.0.0.6")?,
+        std.sys.Ipv4Addr.parse("10.0.0.5")?,
+    ]
+    let first = select_lan_ip(plain.view_of())
+    match first {
+        .Some(ip) => assert ip.text() == "10.0.0.6",
+        .None => assert false,
+    }
+
+    let empty: Vec<std.sys.Ipv4Addr> = []
+    assert select_lan_ip(empty.view_of()) is .None
+}
+
+test "listen address parsing and LAN listener planning" {
+    let wildcard = parse_listen_addr("0.0.0.0:7337")?
+    assert is_wildcard_host(wildcard.host)
+    assert wildcard.port == 7337
+
+    let v6 = parse_listen_addr("[::]:7337")?
+    assert is_wildcard_host(v6.host)
+    assert v6.port == 7337
+
+    let bare = parse_listen_addr(":7337")?
+    assert is_wildcard_host(bare.host)
+
+    let loopback = parse_listen_addr("127.0.0.1:7337")?
+    assert !is_wildcard_host(loopback.host)
+    assert loopback.port == 7337
+
+    let reuse = plan_lan("0.0.0.0:7337", "192.168.1.42")?
+    assert reuse.reuse_primary
+    assert reuse.primary_url() == "http://192.168.1.42:7337"
+    assert reuse.secondary_addr == ""
+
+    let secondary = plan_lan("127.0.0.1:7337", "192.168.1.42")?
+    assert !secondary.reuse_primary
+    assert secondary.secondary_addr == "192.168.1.42:7337"
+    assert secondary.fallback_addr == "192.168.1.42:0"
+    assert secondary.url_for_port(7338) == "http://192.168.1.42:7338"
+
+    let bad = try {
+        let _ = parse_listen_addr("not-an-address")?
+        false
+    } catch {
+        MobileError.InvalidListenAddr { detail: _ } => true,
+        _ => ?,
+    }
+    assert bad
+
+    let no_ip = try {
+        let _ = plan_lan("0.0.0.0:7337", "")?
+        false
+    } catch {
+        MobileError.NoLanIp => true,
+        _ => ?,
+    }
+    assert no_ip
+}

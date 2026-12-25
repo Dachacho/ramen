@@ -1,0 +1,479 @@
+namespace app
+
+// Breadcrumbs, conversation and live activity share the composer's reading width.
+
+priv fn tl_text_style(mut v: ui.View<Msg>, size: f32, weight: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_font(size, weight), color: .Some(color) })
+}
+
+priv fn tl_mono_style(mut v: ui.View<Msg>, size: f32, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: th_mono(size), color: .Some(color) })
+}
+
+priv fn tl_button_style(mut v: ui.View<Msg>, p: Palette, bg: ui.Color, fg: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(p.surface2),
+        pressed_opacity: .Some(0.72),
+        radius: 7.0,
+        pad: ui.Insets.xy(9.0, 5.0),
+        font: th_mono(11.0),
+        color: .Some(fg),
+        animate: true,
+    })
+}
+
+priv fn tl_agent_count(s: State) -> u64 {
+    let ids: Vec<str> = []
+    if current_live_turn(s) is .Some(turn) {
+        for a in turn.subagents {
+            ids.push(if a.child_thread_id.is_empty() { a.task_id.clone() } else { a.child_thread_id.clone() })
+        }
+    }
+    for child in s.children {
+        if !ids.contains(child.id) { ids.push(child.id.clone()) }
+    }
+    ids.len()
+}
+
+priv fn tl_pill(mut v: ui.View<Msg>, p: Palette, active: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if active { p.surface2 } else { p.surface }), hover_bg: .Some(p.surface2),
+        radius: 9.0, border_w: 1.0, border: .Some(p.line), pressed_opacity: .Some(0.7),
+    })
+}
+
+pub fn topbar_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let width = main_width(v, s)
+    v.row("topbar", ui.Box { h: .Fixed(56.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        if s.sidebar_collapsed { icon_action(mut v, p, "expand", .Panel, "Show sidebar", .ToggleSidebar) }
+        if selected_thread(s) is .Some(t) {
+            let wt = opt_str(t.worktree_branch.clone())
+            let branch = if wt.trim().is_empty() { t.git_branch.trim() } else { wt.trim() }
+            if branch.is_empty() && s.git_status is .Some(st) && st.is_git { branch = st.branch.trim() }
+            if !branch.is_empty() && width > 680.0 {
+                glyph(mut v, "git", .Branch, 14.0, p.faint)
+                v.text("branch", short_label(branch, 18), mono(mut v, 12.0, p.dim))
+                v.text("slash", "/", mono(mut v, 13.0, p.faint))
+            }
+            if !s.renaming_thread_id.is_empty() {
+                v.row("rename-row", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    v.field("rename", "Thread title", s.rename_text.clone(), ui.FieldSpec { h: .Fixed(30.0), style: cp_field_style(mut v, p) }, { move text => .RenameChanged(move text) })
+                    v.on_key(.Enter, ui.Mods {}, .CommitRename)
+                    icon_action(mut v, p, "save", .Check, "Save title", .CommitRename)
+                    icon_action(mut v, p, "cancel", .Close, "Cancel rename", .CancelRename)
+                }
+            } else {
+                let title = if t.title.trim().is_empty() { "Untitled thread" } else { t.title.clone() }
+                let available = width - if !branch.is_empty() && width > 680.0 { 535.0 } else { 365.0 }
+                v.row("title", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: quiet(mut v, p) }) { mut v =>
+                    v.on_click(.StartRename(t.id.clone()))
+                    v.text("label", short_label(title, (available / 8.1).to_u64()), mono(mut v, 13.0, p.text))
+                }
+                v.spacer("flex", .Fill, .Hug)
+            }
+            let count = tl_agent_count(s)
+            let agents = tl_pill(mut v, p, s.drawer_open && s.drawer_kind == .Subagents)
+            v.row("drawer-subagents", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: agents, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.on_click(.ToggleDrawer(.Subagents))
+                v.describe(0u8, "Subagents")
+                glyph(mut v, "agents", .Agents, 16.0, p.dim)
+                v.text("count", "${count}", mono(mut v, 12.0, p.dim))
+            }
+            let git = tl_pill(mut v, p, s.drawer_open && s.drawer_kind == .Diff)
+            v.row("git-group", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(5.0, 0.0), style: git }) { mut v =>
+                icon_action(mut v, p, "drawer-diff", .Diff, "Git diff", .ToggleDrawer(.Diff))
+                v.rect("separator", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+                v.row("actions", ui.Box { w: .Hug, h: .Fill, gap: 6.0, pad: ui.Insets.xy(5.0, 0.0), align: .Center, style: quiet(mut v, p) }) { mut v =>
+                    v.on_click(.ToggleGitActions)
+                    glyph(mut v, "commit", .Commit, 16.0, p.dim)
+                    v.text("label", "Git", mono(mut v, 12.0, p.dim))
+                    glyph(mut v, "caret", .Down, 12.0, p.faint)
+                }
+            }
+        } else {
+            v.spacer("flex", .Fill, .Hug)
+        }
+        icon_action(mut v, p, "mobile", .Phone, "Mobile pairing", .OpenMobileModal)
+        v.row("drawer-usage", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: quiet(mut v, p) }) { mut v =>
+            v.on_click(.ToggleDrawer(.Usage))
+            v.describe(0u8, "Usage")
+            glyph(mut v, "usage", .Usage, 18.0, p.dim)
+            dot_view(mut v, if s.initialized { p.sage } else { p.faint })
+        }
+    }
+}
+
+priv fn tl_code_block(mut v: ui.View<Msg>, p: Palette, key: str, lang: str, code: str) {
+    let lines = code.split("\n")
+    let card_style = v.style(ui.Style {
+        bg: .Some(p.code_bg),
+        radius: 10.0,
+        border_w: 1.0,
+        border: .Some(p.line),
+    })
+    let header_style = mono(mut v, 11.0, p.faint)
+    let line_count: f32 = if lines.len() == 0 { 1.0 } else { lines.len().to_f32() }
+    let body_h: f32 = std.num.min(360.0, std.num.max(30.0, line_count * 19.0 + 2.0))
+    v.col("code-${key}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_style, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: .Fixed(22.0), gap: 8.0, align: .Center }) { mut v =>
+            let label = if lang.trim().is_empty() { "text" } else { lang.trim().clone() }
+            v.text("lang", label, header_style)
+            v.spacer("flex", .Fill, .Hug)
+            v.button_styled("copy", "Copy", tl_button_style(mut v, p, p.code_bg, p.dim), .CopyText(code.clone()))
+        }
+        v.scroll("body", ui.Box { w: .Fill, h: .Fixed(body_h), gap: 0.0 }) { mut v =>
+            let lx = syntax.start(lang.trim().clone())
+            let shown = std.num.min(lines.len(), 80u64)
+            for li in 0..shown {
+                let line = lines[li].clone()
+                let spans: Vec<syntax.Span> = []
+                syntax.lex_line(mut lx, line.clone(), mut spans)
+                v.row_at("cl", li, ui.Box { w: .Fill, min_h: 19.0, h: .Hug, gap: 0.0 }) { mut v =>
+                    if spans.len() == 0 {
+                        v.text("plain", if line.is_empty() { " " } else { line.clone() }, tl_mono_style(mut v, 11.5, p.text))
+                    }
+                    for si in 0..spans.len() {
+                        let sp = spans[si]
+                        let piece: str = ""
+                        if sp.start < line.len() && sp.end <= line.len() && sp.start <= sp.end {
+                            piece = line[sp.start..sp.end].clone()
+                        }
+                        if !piece.is_empty() {
+                            let tok_style = v.style(ui.Style {
+                                font: th_mono(12.5),
+                                color: .Some(th_tone_color(p, sp.tone)),
+                            })
+                            v.text("tok-${si}", piece, tok_style)
+                        }
+                    }
+                }
+            }
+            if lines.len() > shown {
+                v.text("more", "… ${lines.len() - shown} more lines", tl_mono_style(mut v, 10.5, p.faint))
+            }
+        }
+    }
+}
+
+priv fn tl_markdown(mut v: ui.View<Msg>, p: Palette, text: str, key_prefix: str) {
+    let blocks = markdown_blocks(text)
+    let prose_style = tl_text_style(mut v, 15.0, ui.FACE_REGULAR, p.text)
+    for bi in 0..blocks.len() {
+        match blocks[bi] {
+            .Prose(raw) => {
+                let plain = markdown_plain(raw).trim()
+                if !plain.trim().is_empty() {
+                    v.col_at("p", bi, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                        if raw.trim().starts_with("#") && plain.contains("\n\n") {
+                            let end = plain.find("\n\n") ?? 0u64
+                            v.text("heading", plain[0..end].clone(), tl_text_style(mut v, 17.0, ui.FACE_SEMIBOLD, p.text))
+                            v.spacer("gap", .Hug, .Fixed(9.0))
+                            v.text("prose", plain[end..plain.len()].trim(), prose_style)
+                        } else {
+                            v.text("prose", plain, prose_style)
+                        }
+                    }
+                }
+            }
+            .Code { lang, code } => {
+                tl_code_block(mut v, p, "${key_prefix}-${bi}", lang, code)
+            }
+        }
+    }
+}
+
+priv fn tl_latest_user_index(s: State) -> i64 {
+    let idx: i64 = -1
+    for i in 0..s.messages.len() {
+        if s.messages[i].role == types.MessageRole.User {
+            idx = i.to_i64()
+        }
+    }
+    idx
+}
+
+priv fn tl_header(mut v: ui.View<Msg>, p: Palette, s: State, provider: Option<types.ProviderKind>, model: str, when: str, content: str) {
+    let label = base_name(split_model_effort(model).0)
+    let kind = if provider is .Some(k) { k } else { s.selected_provider }
+    for info in s.models {
+        if info.provider == kind && split_model_effort(info.id).0 == split_model_effort(model).0 && !info.label.is_empty() {
+            label = info.label.clone()
+            break
+        }
+    }
+    if label.is_empty() { label = provider_label(kind) }
+    v.row("header", ui.Box { h: .Fixed(22.0), gap: 9.0, align: .Center }) { mut v =>
+        glyph(mut v, "provider", if kind == .Claude || kind == .Acp { .Spark } else { .Terminal }, 16.0, p.dim)
+        v.text("model", short_label(label, 32), mono(mut v, 12.0, p.dim))
+        v.text("time", when, mono(mut v, 11.0, p.faint))
+        v.spacer("flex", .Fill, .Hug)
+        if !content.is_empty() {
+            v.button_styled("copy", "Copy", tl_button_style(mut v, p, p.bg, p.dim), .CopyText(content.clone()))
+        }
+    }
+}
+
+priv fn tl_agent_pill(mut v: ui.View<Msg>, p: Palette, key: str, count: u64, label: str, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 12.0, border_w: 1.0, border: .Some(p.line), hover_bg: .Some(p.surface) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        v.on_click(msg.clone())
+        glyph(mut v, "agents", .Agents, 14.0, p.faint)
+        let noun = if count == 1 { "task" } else { "tasks" }
+        v.text("summary", "${label} · ${count} ${noun}", mono(mut v, 11.0, p.dim))
+        glyph(mut v, "more", .Right, 11.0, p.faint)
+    }
+}
+
+priv fn tl_message(mut v: ui.View<Msg>, p: Palette, s: State, m: types.Message, index: u64, editable: bool) {
+    let mid = if m.id.is_empty() { "m-${index}" } else { m.id.clone() }
+    if m.role == types.MessageRole.User {
+        if m.content.starts_with("[subagent results]") {
+            let id = "results-${mid}"
+            let count = std.num.max(1u64, m.content.split("\n### ").len() - 1)
+            v.col("wake-${mid}", ui.Box { gap: 8.0 }) { mut v =>
+                tl_agent_pill(mut v, p, "results", count, "Subagent results", .ToggleTool(id.clone()))
+                if s.collapsed_tools.contains(id) {
+                    v.text("body", m.content.clone(), tl_text_style(mut v, 14.0, ui.FACE_REGULAR, p.dim))
+                }
+            }
+            return
+        }
+        let bubble = v.style(ui.Style { bg: .Some(p.surface2), radius: RADIUS_BUBBLE, pad: ui.Insets.xy(17.0, 12.0) })
+        v.row("user-${mid}", ui.Box { w: .Fill, justify: .End, gap: 8.0, align: .Center }) { mut v =>
+            if editable { icon_action(mut v, p, "edit", .Edit, "Edit message", .StartEdit(mid.clone())) }
+            v.col("bubble", ui.Box { w: .Hug, max_w: reading_width(v, s)*0.84, gap: 10.0, style: bubble }) { mut v =>
+                if !m.content.trim().is_empty() {
+                    v.text("text", m.content.clone(), tl_text_style(mut v, 15.0, ui.FACE_REGULAR, p.text))
+                }
+                for i in 0..m.attachments.len() {
+                    let att = m.attachments[i].clone()
+                    v.row_at("attachment", i, ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                        v.on_click(.OpenLightbox(att.url.clone(), att.name.clone()))
+                        glyph(mut v, "image", .Image, 16.0, p.dim)
+                        v.text("name", if att.name.is_empty() { "Image" } else { short_label(att.name, 32) }, mono(mut v, 11.0, p.dim))
+                        glyph(mut v, "open", .Right, 11.0, p.faint)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if m.role == types.MessageRole.System {
+        if m.content.contains("\"kind\":\"subagent\"") || m.content.contains("\"taskId\"") {
+            let status = tl_json_field(m.content, "\"status\":\"")
+            let label = if status == "running" { "Subagent running" } else { "Subagent results" }
+            tl_agent_pill(mut v, p, "agent-${mid}", 1, label, .OpenDrawer(.Subagents))
+        } else {
+            v.text("note-${mid}", m.content.clone(), mono(mut v, 12.0, p.dim))
+        }
+        return
+    }
+    if m.role == types.MessageRole.ToolSummary {
+        tl_tool_line(mut v, p, s, "summary-${mid}", m.content, m.content, p.faint)
+        return
+    }
+    v.col("assistant-${mid}", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        let age = if m.created_at > 0 { format_relative(s.now_ms, m.created_at) } else { "" }
+        tl_header(mut v, p, s, m.provider, m.model, age, m.content)
+        tl_markdown(mut v, p, m.content, "md-${mid}")
+    }
+}
+
+priv fn tl_json_field(content: str, marker: str) -> str {
+    let idx = content.find(marker) ?? 999_999u64
+    if idx >= content.len() {
+        return ""
+    }
+    let start = idx + marker.len()
+    let end = start
+    while end < content.len() {
+        let b = content.byte(end)
+        if b == '"' {
+            break
+        }
+        end += 1
+    }
+    if end <= content.len() && start <= end {
+        return content[start..end].clone()
+    }
+    ""
+}
+
+pub fn timeline_view(mut v: ui.View<Msg>, p: Palette, s: State) {
+    if s.drafting || s.selected_thread_id.is_empty() {
+        tl_draft_state(mut v, p, s)
+        return
+    }
+    v.stack("reading", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        tl_history(mut v, p, s)
+        // Soften the scroll edge without intercepting tool clicks or wheel events.
+        let pass = v.style(ui.Style { blocks_input: false })
+        v.col("edge", ui.Box { h: .Fill, justify: .End, style: pass }) { mut v =>
+            let fade = v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: ui.Color.clear(), to: p.canvas, vertical: true }),
+                overlay: true, blocks_input: false,
+            })
+            v.rect("fade", ui.Box { h: .Fixed(18.0), style: fade })
+        }
+    }
+}
+
+priv fn tl_history(mut v: ui.View<Msg>, p: Palette, s: State) {
+    let canvas_style = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.scroll("timeline", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        style: canvas_style,
+        pad: ui.Insets.xy(std.f32.max(20.0, (center_width(v, s) - reading_width(v, s)) * 0.5), 16.0),
+    }) { mut v =>
+        v.col("column", ui.Box { w: .Fill, max_w: READING_MAX_W, h: .Hug, gap: 30.0 }) { mut v =>
+            if s.worktree_missing {
+                let warn_style = v.style(ui.Style {
+                    bg: .Some(p.surface),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(10.0, 6.0),
+                    border_w: 1.0,
+                    border: .Some(p.warn),
+                })
+                v.col("missing", ui.Box { w: .Fill, h: .Hug, style: warn_style }) { mut v =>
+                    v.text("text", "Worktree is missing on disk. Changes may be unavailable.", tl_text_style(mut v, 11.5, ui.FACE_MEDIUM, p.warn))
+                }
+            }
+            if s.has_more {
+                let load_style = tl_button_style(mut v, p, p.surface, p.dim)
+                if s.loading_earlier {
+                    v.text("earlier-loading", "Loading earlier messages…", tl_text_style(mut v, 11.0, ui.FACE_REGULAR, p.faint))
+                } else {
+                    v.button_styled("load-earlier", "Load earlier messages", load_style, .LoadEarlier)
+                }
+            }
+            let latest_user = tl_latest_user_index(s)
+            for i in 0..s.messages.len() {
+                let editable = i.to_i64() == latest_user && s.editing is .None && !active_running(s) && !s.messages[i].id.is_empty()
+                tl_message(mut v, p, s, s.messages[i].clone(), i, editable)
+            }
+            match current_live_turn(s) {
+                .Some(live) => tl_live_turn(mut v, p, s, live),
+                .None => ()
+            }
+            if s.checkpoint is .Some(cp) {
+                if !s.checkpoint_dismissed {
+                    tl_checkpoint(mut v, p, s, cp.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn tl_checkpoint(mut v: ui.View<Msg>, p: Palette, s: State, cp: types.CheckpointSummary) {
+    let label = if cp.undo { "Undo revert" } else { "Revert changes" }
+    let summary = if !cp.notice.trim().is_empty() { cp.notice.clone() } else if cp.count > 0 { "${cp.count} files changed" } else { "Workspace checkpoint" }
+    v.row("checkpoint", ui.Box { h: .Fixed(30.0), gap: 7.0, align: .Center }) { mut v =>
+        glyph(mut v, "files", .Diff, 14.0, p.faint)
+        v.button_styled("summary", short_label(summary, if reading_width(v, s) < 460.0 { 18u64 } else { 36u64 }), tl_button_style(mut v, p, p.bg, p.dim), .OpenDrawer(.Diff))
+        v.spacer("flex", .Fill, .Hug)
+        if cp.pending || cp.excluded {
+            v.text("status", if cp.pending { "Pending" } else { "Unavailable" }, mono(mut v, 11.0, p.faint))
+        } else {
+            v.row("revert", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: quiet(mut v, p) }) { mut v =>
+                v.on_click(.RevertCheckpoint)
+                glyph(mut v, "undo", .Undo, 14.0, p.dim)
+                v.text("label", label, mono(mut v, 11.0, p.dim))
+            }
+        }
+        icon_action(mut v, p, "dismiss", .Close, "Dismiss checkpoint", .DismissCheckpoint)
+    }
+}
+
+priv fn tl_tool_line(mut v: ui.View<Msg>, p: Palette, s: State, id: str, label: str, output: str, ink: ui.Color) {
+    let key = "detail-${id}"
+    let open = s.collapsed_tools.contains(key)
+    v.col("tool-${id}", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("row", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 8.0, style: quiet(mut v, p), pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.on_click(.ToggleTool(key.clone()))
+            glyph(mut v, "activity", .Activity, 16.0, ink)
+            v.text("label", short_label(label, ((reading_width(v, s) - 70.0) / 7.5).to_u64()), mono(mut v, 12.0, p.dim))
+            glyph(mut v, "arrow", if open { .Down } else { .Right }, 12.0, p.faint)
+        }
+        if open { v.text("output", output.clone(), mono(mut v, 11.5, p.dim)) }
+    }
+}
+
+priv fn tl_live_turn(mut v: ui.View<Msg>, p: Palette, s: State, live: LiveTurn) {
+    v.col("live", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        let elapsed = if live.started_at > 0 && live.running { format_duration(std.num.max(0i64, s.now_ms - live.started_at)) } else { live.status.clone() }
+        tl_header(mut v, p, s, live.provider, live.model, elapsed, live.text)
+        if !live.error.is_empty() { v.text("err", live.error.clone(), mono(mut v, 12.0, p.danger)) }
+        if !live.thought.trim().is_empty() {
+            let key = "live-thought-${live.thread_id}"
+            let collapsed = s.collapsed_thoughts.contains(key)
+            v.row("thought", ui.Box { w: .Hug, gap: 6.0, align: .Center, style: quiet(mut v, p) }) { mut v =>
+                v.on_click(.ToggleThought(key.clone()))
+                v.text("label", "Thought", mono(mut v, 11.5, p.faint))
+                glyph(mut v, "arrow", if collapsed { .Right } else { .Down }, 11.0, p.faint)
+            }
+            if !collapsed {
+                v.text("thought-text", live.thought.clone(), tl_text_style(mut v, 13.5, ui.FACE_REGULAR, p.dim))
+            }
+        }
+        if live.tools.len() > 0 {
+            v.col("activity", ui.Box { gap: 2.0 }) { mut v =>
+                if live.tools.len() > 2 || s.collapsed_activity {
+                    let label = if s.collapsed_activity { "Show" } else { "Hide" }
+                    v.button_styled("toggle", "${label} ${live.tools.len()} tool calls", tl_button_style(mut v, p, p.bg, p.dim), .ToggleActivity)
+                }
+                if !s.collapsed_activity {
+                    for i in 0..live.tools.len() {
+                        let tool = live.tools[i].clone()
+                        let verb = if tool.name == "shell" { "Ran" } else if tool.name == "read_file" { "Read" } else { tool.name.clone() }
+                        let title = if tool.summary.is_empty() { verb.clone() } else { "${verb} \"${tool.summary}\"" }
+                        let color = if tool.status == "running" { p.sage } else if tool.status == "failed" || tool.status == "error" { p.danger } else { p.faint }
+                        let out = if tool.output.is_empty() { "${tool.status} · ${tool.summary}" } else { tool.output.clone() }
+                        tl_tool_line(mut v, p, s, "${i}-${tool.id}", title, out, color)
+                    }
+                }
+            }
+        }
+        // A persisted delegation event already has a row in the conversation.
+        let pending = 0u64
+        for agent in live.subagents {
+            let visible = false
+            for m in s.messages {
+                if m.role == types.MessageRole.System && !agent.task_id.is_empty() && tl_json_field(m.content, "\"taskId\":\"") == agent.task_id {
+                    visible = true
+                    break
+                }
+            }
+            if !visible { pending += 1 }
+        }
+        if pending > 0 {
+            tl_agent_pill(mut v, p, "agents", pending, "Subagents", .OpenDrawer(.Subagents))
+        }
+        if !live.text.is_empty() { tl_markdown(mut v, p, live.text, "live-${live.thread_id}") }
+    }
+}
+
+priv fn tl_draft_state(mut v: ui.View<Msg>, p: Palette, s: State) {
+    v.col("draft-state", ui.Box { w: .Fill, h: .Fill, gap: 16.0, align: .Center, justify: .End, pad: ui.Insets.xy(18.0, 18.0) }) { mut v =>
+        if !s.model_picker_open {
+            glyph(mut v, "mark", .Bowl, 60.0, p.bg)
+            v.text("heading", "What are we building?", tl_text_style(mut v, 27.0, ui.FACE_SEMIBOLD, p.text))
+            let folders = recent_folders(s)
+            v.row("recent", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let count = std.num.min(folders.len(), if reading_width(v, s) < 550.0 { 2u64 } else { 3u64 })
+                for i in 0..count {
+                    let path = folders[i].clone()
+                    let chosen = path == s.draft_cwd || (s.draft_cwd.is_empty() && s.projects.len() > 0 && s.projects[0].path == path)
+                    v.row_at("project", i, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style: tl_pill(mut v, p, chosen) }) { mut v =>
+                        v.on_click(.PickProject(path.clone()))
+                        glyph(mut v, "folder", .Folder, 14.0, p.faint)
+                        v.text("label", short_label(project_name(path), 16), mono(mut v, 11.5, if chosen { p.text } else { p.dim }))
+                    }
+                }
+                icon_action(mut v, p, "browse", .Plus, "Choose another project", .ChooseProject)
+            }
+        }
+    }
+}

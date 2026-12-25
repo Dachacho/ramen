@@ -1,0 +1,95 @@
+namespace cmd
+
+pub fn resolve_acp_bin(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    provider_acp.detect_acp_binary_in(cfg.acp_bin, path_env, home)
+}
+
+pub fn resolve_claude_bin(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if claude_disabled_value(cfg.claude_bin) {
+        return ""
+    }
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    provider_acp.detect_claude_binary_in(cfg.claude_bin, path_env, home)
+}
+
+pub fn discover_codex(cfg: Config) -> Option<provider_codex.CodexProvider>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw = cfg.codex_bin.trim().clone()
+    if !raw.is_empty() {
+        match std.sys.which(raw, std.sys.WhichMode.BinaryOnly) {
+            .Some(path) => return .Some(provider_codex.CodexProvider.new(path)),
+            .None => return .None,
+        }
+    }
+    provider_codex.discover()
+}
+
+/// Constructs the four provider adapters from parsed config and starts (or
+/// probes) the OpenCode server when auto-spawn is enabled.
+pub fn build_provider_set(cfg: Config, opencode_password: str) -> engine.ProviderSet
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Tls, http.HostLookup,
+    } {
+    let oc_config = provider_opencode.OpenCodeConfig {
+        base_url: cfg.opencode_url.clone(),
+        password: opencode_password.clone(),
+        auto_spawn: cfg.auto_opencode,
+        ..provider_opencode.OpenCodeConfig {}
+    }
+    let opencode = provider_opencode.OpenCodeProvider.new(oc_config)
+    let oc_probe = provider_opencode.OpenCodeProvider.share(opencode)
+    ensure_opencode_started(oc_probe)
+    oc_probe.release()
+
+    let acp_bin = resolve_acp_bin(cfg)
+    if !acp_bin.is_empty() {
+        log_line("acp binary: ${acp_bin}")
+    } else {
+        log_line("acp binary: not found (ACP provider disabled until installed)")
+    }
+    let acp_cfg = provider_acp.AcpConfig.acp()
+    acp_cfg.binary = acp_bin
+    acp_cfg.idle_timeout_ns = cfg.acp_idle_timeout_ns
+    let acp = provider_acp.AcpProvider.new(move acp_cfg)
+
+    let claude_bin = resolve_claude_bin(cfg)
+    let claude: Option<provider_acp.AcpProvider> = if !claude_bin.is_empty() {
+        log_line("claude acp binary: ${claude_bin}")
+        let claude_cfg = provider_acp.AcpConfig.claude()
+        claude_cfg.binary = claude_bin
+        claude_cfg.idle_timeout_ns = cfg.acp_idle_timeout_ns
+        .Some(provider_acp.AcpProvider.new(move claude_cfg))
+    } else {
+        log_line("claude acp binary: not found (install with `npm i -g @agentclientprotocol/claude-agent-acp`, then sign in with `claude-agent-acp --cli auth login --claudeai`)")
+        .None
+    }
+
+    let codex: Option<provider_codex.CodexProvider> = discover_codex(cfg)
+    match codex {
+        .Some(cx) => log_line("codex binary: ${cx.binary}"),
+        .None => (),
+    }
+
+    engine.ProviderSet {
+        opencode: .Some(opencode),
+        acp: .Some(acp),
+        claude,
+        codex,
+    }
+}
+
+priv fn ensure_opencode_started(opencode: provider_opencode.OpenCodeProvider)
+    needs {
+        std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Tls, http.HostLookup,
+    } {
+    let res: Result<(), types.ProviderError> = try provider_opencode.ensure_server(opencode)
+    match res {
+        .Ok(_) => (),
+        .Err(err) => log_line("opencode: ${err.message}"),
+    }
+}

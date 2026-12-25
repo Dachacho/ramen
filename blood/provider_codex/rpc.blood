@@ -1,0 +1,1225 @@
+namespace provider_codex
+
+// Short-lived Codex app-server process, NDJSON RPC, and turn streaming.
+
+const CODEX_LINE_LIMIT: u64 = 8 * 1024 * 1024
+const CODEX_PENDING_MAX: u64 = 256
+const CODEX_PENDING_BYTES: u64 = 8 * 1024 * 1024
+const CODEX_STDERR_MAX: u64 = 4096
+const CODEX_POLL_NS: u64 = 100_000_000
+const CODEX_IDLE_SETTLE_NS: u64 = 3_000_000_000
+const CODEX_INTERRUPT_GRACE_NS: u64 = 1_200_000_000
+const CODEX_CALL_TIMEOUT_NS: u64 = 60_000_000_000
+const CODEX_TOOL_SUMMARY_MAX: u64 = 500
+const CODEX_SUBAGENT_MAX: u64 = 280
+const CODEX_MODELS_MAX_PAGES: u64 = 100
+
+pub const DEFAULT_TURN_IDLE_NS: u64 = 240_000_000_000
+
+pub struct CallResult {
+    pub ok: bool = false
+    pub result: str = ""
+    pub error_message: str = ""
+    pub error_code: i64 = 0
+}
+
+pub enum ReadStatus {
+    Line { text: str }
+    Eof
+    TimedOut
+}
+
+pub linear struct Connection {
+    io: std.sys.IoChild
+    pending: std.bytes.Bytes
+    stderr_tail: std.bytes.Bytes
+    frames: Vec<str>
+    pending_bytes: u64
+    next_id: u64
+    closed_stdin: bool
+}
+
+pub struct ThoughtState {
+    pub id: str = ""
+    pub streamed: str = ""
+    pub summary: bool = false
+}
+
+pub struct ChildThread {
+    pub id: str = ""
+    pub title: str = ""
+}
+
+pub struct TurnAcc {
+    pub parent_thread_id: str = ""
+    pub session_id: str = ""
+    pub turn_id: str = ""
+    pub text: str = ""
+    pub last_item: str = ""
+    pub tools: Vec<str> = []
+    pub have_usage: bool = false
+    pub first: TokenUsage = TokenUsage {}
+    pub total: TokenUsage = TokenUsage {}
+    pub context_used: i64 = 0
+    pub context_size: i64 = 0
+    pub last_err: str = ""
+    pub idle_seen: bool = false
+    pub idle_deadline: u64 = 0
+    pub thoughts: Vec<ThoughtState> = []
+    pub child_threads: Vec<ChildThread> = []
+    pub active_mcp: Vec<str> = []
+}
+
+priv fn perr(kind: types.ProviderErrorKind, message: str) -> types.ProviderError {
+    types.ProviderError.new(kind, message)
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn join_pair(prefix: str, detail: str) -> str {
+    let out = prefix.clone()
+    if !detail.is_empty() {
+        out.push(": ")
+        out.push(detail)
+    }
+    out
+}
+
+// ── Process and line I/O ────────────────────────────────────────────────────
+
+pub fn open_connection(binary: str) -> Connection needs { std.sys.Process } fails { types.ProviderError } {
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "app-server")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "model_provider=\"openai\"")
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let io = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, path } => fail perr(.Transport, "start Codex: ${kind.message()}: ${path}")
+    }
+    Connection {
+        io: io
+        pending: std.bytes.Bytes.with_capacity(65536)
+        stderr_tail: std.bytes.Bytes.with_capacity(4096)
+        frames: []
+        pending_bytes: 0
+        next_id: 0
+        closed_stdin: false
+    }
+}
+
+pub fn close_connection(move conn: Connection) needs { std.sys.Process } {
+    let Connection {
+        io
+        pending: _
+        stderr_tail: _
+        frames: _
+        pending_bytes: _
+        next_id: _
+        closed_stdin: _
+    } = move conn
+    std.sys.IoChild.abort(move io)
+}
+
+priv fn graceful_close(mut conn: Connection) needs { std.sys.Process } {
+    if !conn.closed_stdin {
+        std.sys.IoChild.close_stdin(mut conn.io)
+        conn.closed_stdin = true
+    }
+    let _waited: Option<std.sys.Exit> = try {
+        std.sys.IoChild.wait_within(mut conn.io, 2_000_000_000)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn drain_stderr(mut conn: Connection) {
+    let rounds: u64 = 0
+    while rounds < 64 {
+        let got: u64 = try {
+            std.sys.IoChild.read_stderr_within(mut conn.io, mut conn.stderr_tail, 0)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0 { break }
+        if conn.stderr_tail.len() > CODEX_STDERR_MAX {
+            conn.stderr_tail.consume(conn.stderr_tail.len() - CODEX_STDERR_MAX)
+        }
+        rounds += 1
+    }
+}
+
+priv fn stderr_tail_text(conn: Connection) -> str {
+    let raw = std.text.from_utf8_lossy(conn.stderr_tail.view_of())
+    std.text.trim(raw)
+}
+
+priv fn close_error_message(conn: Connection) -> str {
+    let base = "Codex app-server closed unexpectedly"
+    let tail = stderr_tail_text(conn)
+    if tail.is_empty() { return base }
+    base.push(": ")
+    base.push(tail)
+    base
+}
+
+priv fn write_line(mut conn: Connection, line: str) fails { types.ProviderError } {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 1)
+    buf.push_str(line)
+    buf.push_byte('\n')
+    try {
+        std.sys.IoChild.write_all(mut conn.io, buf.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if std.tasks.scope_cancelled() {
+                fail perr(.Cancelled, "Codex turn cancelled")
+            }
+            fail perr(.Transport, "write Codex request: ${kind.message()}: ${path}")
+        }
+    }
+}
+
+priv fn read_line_raw(mut conn: Connection, timeout_ns: u64) -> ReadStatus needs { std.sys.Clock } fails { types.ProviderError } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let raw = conn.pending.view_of()
+        let idx = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+        if idx < raw.len() {
+            let cut = if idx > 0 && raw[idx - 1] == '\r' { idx - 1 } else { idx }
+            let line = std.text.from_utf8_lossy(raw[0..cut])
+            conn.pending.consume(idx + 1)
+            return ReadStatus.Line { text: line }
+        }
+        if conn.pending.len() > CODEX_LINE_LIMIT {
+            fail perr(.Protocol, "Codex response line exceeded 8 MiB")
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return ReadStatus.TimedOut }
+        let wait = std.num.min(deadline - now, CODEX_POLL_NS)
+        drain_stderr(mut conn)
+        let got: u64 = try {
+            std.sys.IoChild.read_stdout_within(mut conn.io, mut conn.pending, wait)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return ReadStatus.TimedOut,
+            std.sys.IoError { kind, path } => {
+                if std.tasks.scope_cancelled() {
+                    fail perr(.Cancelled, "Codex turn cancelled")
+                }
+                fail perr(.Transport, "read Codex output: ${kind.message()}: ${path}")
+            }
+        }
+        if got == 0 {
+            drain_stderr(mut conn)
+            return ReadStatus.Eof
+        }
+    }
+}
+
+// ── Pending notification queue ──────────────────────────────────────────────
+
+priv fn queue_pending(mut conn: Connection, line: str, method: str) fails { types.ProviderError } {
+    let size = line.len()
+    if delta_method(method) && !conn.frames.is_empty() {
+        let last_i = conn.frames.len() - 1
+        if conn.frames.get_cloned(last_i) is .Some(last) {
+            if frame_method(last) == method {
+                if merge_delta_raw(last, line, method) is .Some(merged) {
+                    let old_size = last.len()
+                    let new_size = merged.len()
+                    if conn.pending_bytes - old_size + new_size > CODEX_PENDING_BYTES {
+                        fail perr(.Protocol, "Codex notification buffer exceeded: coalesced ${method} needs ${new_size} bytes")
+                    }
+                    let set_ok = try {
+                        conn.frames.set(last_i, merged)?
+                        true
+                    } catch {
+                        std.NotFound { .. } => false
+                    }
+                    if !set_ok { fail perr(.Protocol, "Codex pending frame vanished") }
+                    conn.pending_bytes = conn.pending_bytes - old_size + new_size
+                    return
+                }
+            }
+        }
+    }
+    if method == "account/rateLimits/updated" {
+        for i in 0..conn.frames.len() {
+            if conn.frames.get_cloned(i) is .Some(existing) {
+                if frame_method(existing) == method {
+                    let old_size = existing.len()
+                    if conn.pending_bytes - old_size + size > CODEX_PENDING_BYTES {
+                        return
+                    }
+                    let set_ok = try {
+                        conn.frames.set(i, line.clone())?
+                        true
+                    } catch {
+                        std.NotFound { .. } => false
+                    }
+                    if !set_ok { fail perr(.Protocol, "Codex pending frame vanished") }
+                    conn.pending_bytes = conn.pending_bytes - old_size + size
+                    return
+                }
+            }
+        }
+    }
+    let projected = conn.pending_bytes + size
+    if !critical_notification(method) && (conn.frames.len() >= CODEX_PENDING_MAX || projected > CODEX_PENDING_BYTES) {
+        return
+    }
+    if conn.frames.len() >= CODEX_PENDING_MAX || projected > CODEX_PENDING_BYTES {
+        fail perr(.Protocol, "Codex notification buffer exceeded: ${method} needs ${size} bytes with ${conn.frames.len()} frames queued")
+    }
+    conn.frames.push(line.clone())
+    conn.pending_bytes = projected
+}
+
+pub fn discard_pre_turn_terminals(mut conn: Connection, current_turn_id: str) {
+    if conn.frames.is_empty() { return }
+    let old = std.mem.replace(mut conn.frames, Vec.new<str>())
+    let kept: Vec<str> = []
+    let seen_current = false
+    let has_current = !current_turn_id.is_empty()
+    for raw in move old {
+        let method = frame_method(raw)
+        let turn_id = frame_turn_id(raw)
+        if !has_current {
+            if !pre_turn_terminal(method) { kept.push(raw) }
+            continue
+        }
+        if !seen_current {
+            if turn_id == current_turn_id || (method == "turn/started" && turn_id.is_empty()) {
+                seen_current = true
+            }
+        }
+        if seen_current {
+            if pre_turn_terminal(method) && !turn_id.is_empty() && turn_id != current_turn_id {
+                continue
+            }
+            kept.push(raw)
+            continue
+        }
+        if !pre_turn_terminal(method) { kept.push(raw) }
+    }
+    let total: u64 = 0
+    for raw in kept {
+        total += raw.len()
+    }
+    conn.pending_bytes = total
+    conn.frames = kept
+}
+
+// ── JSON-RPC calls ──────────────────────────────────────────────────────────
+
+priv fn rpc_call(mut conn: Connection, method: str, params_json: str) -> CallResult needs { std.sys.Clock } fails { types.ProviderError } {
+    conn.next_id += 1
+    let id = conn.next_id
+    let request = "{\"id\":"
+    request.push_u64(id)
+    request.push(",\"method\":")
+    request.push(json_quote(method))
+    request.push(",\"params\":")
+    request.push(params_json)
+    request.push("}")
+    write_line(mut conn, request)?
+    let deadline = std.sys.Clock.now() + CODEX_CALL_TIMEOUT_NS
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail perr(.Cancelled, "Codex request cancelled")
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail perr(.Timeout, "Codex ${method} timed out")
+        }
+        let wait = std.num.min(deadline - now, CODEX_POLL_NS)
+        let status = read_line_raw(mut conn, wait)?
+        match status {
+            .TimedOut => continue
+            .Eof => fail perr(.Transport, close_error_message(conn))
+            .Line { text: line } => {
+                let frame = parse_incoming_frame(line)?
+                if frame.is_server_request {
+                    let reply = "{\"id\":"
+                    reply.push(frame.id_raw)
+                    reply.push(",\"error\":{\"code\":-32601,\"message\":\"unsupported client request\"}}")
+                    write_line(mut conn, reply)?
+                    continue
+                }
+                if frame.has_id {
+                    if frame.id_number is .Some(n) && n == id {
+                        if frame.is_error {
+                            return CallResult {
+                                ok: false
+                                error_message: frame.error_message
+                                error_code: frame.error_code
+                            }
+                        }
+                        return CallResult { ok: true, result: frame.result }
+                    }
+                    continue
+                }
+                if !frame.method.is_empty() {
+                    queue_pending(mut conn, line, frame.method)?
+                }
+                continue
+            }
+        }
+    }
+}
+
+pub fn initialize_connection(mut conn: Connection) needs { std.sys.Clock } fails { types.ProviderError } {
+    let init = rpc_call(mut conn, "initialize", initialize_params())?
+    if !init.ok {
+        fail perr(.Protocol, join_pair("Codex initialize", init.error_message))
+    }
+    write_line(mut conn, "{\"method\":\"initialized\"}")?
+    let auth = rpc_call(mut conn, "account/read", "{}")?
+    if !auth.ok {
+        fail perr(.Auth, join_pair("Codex account/read", auth.error_message))
+    }
+    let account_type = parse_account_type(auth.result)
+    if account_type == "chatgpt" { return }
+    if account_type.is_empty() {
+        fail perr(.Auth, "Codex is not signed in. Run `codex login` on the connector host")
+    }
+    fail perr(.Auth, "Codex requires ChatGPT sign-in (found \"${account_type}\"). Run `codex login` and choose ChatGPT")
+}
+
+// ── Models and quota ────────────────────────────────────────────────────────
+
+pub fn execute_models(mut p: CodexProvider, cwd: str) -> Vec<types.ModelInfo> needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    let _ = cwd
+    if p.binary.is_empty() {
+        fail perr(.Transport, "Codex CLI binary not configured")
+    }
+    let conn = open_connection(p.binary)?
+    defer close_connection(move conn)
+    initialize_connection(mut conn)?
+    let models: Vec<types.ModelInfo> = []
+    let cursor: str = ""
+    let seen: Vec<str> = []
+    let pages: u64 = 0
+    loop {
+        if pages >= CODEX_MODELS_MAX_PAGES { break }
+        let params = model_list_params_json(cursor)
+        let res = rpc_call(mut conn, "model/list", params)?
+        if !res.ok {
+            fail perr(.Protocol, join_pair("Codex model/list", res.error_message))
+        }
+        let page = parse_model_page(res.result)?
+        for model in page.models {
+            models.push(model.clone())
+        }
+        let next = page.next_cursor
+        if next.is_empty() { break }
+        if seen.contains(next) { break }
+        seen.push(next.clone())
+        cursor = next
+    }
+    graceful_close(mut conn)
+    models
+}
+
+pub fn execute_quota(mut p: CodexProvider) -> Option<types.QuotaSnapshot> needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    if p.binary.is_empty() {
+        fail perr(.Transport, "Codex CLI binary not configured")
+    }
+    let conn = open_connection(p.binary)?
+    defer close_connection(move conn)
+    initialize_connection(mut conn)?
+    let res = rpc_call(mut conn, "account/rateLimits/read", "{}")?
+    if !res.ok {
+        fail perr(.Protocol, join_pair("Codex account/rateLimits/read", res.error_message))
+    }
+    let fetched_at = now_ms()
+    let snapshot = parse_rate_limits_read(res.result, fetched_at)
+    if snapshot is .Some(q) {
+        p.quota = .Some(q.clone())
+        graceful_close(mut conn)
+        return .Some(q)
+    }
+    graceful_close(mut conn)
+    .None
+}
+
+// ── Turn execution ──────────────────────────────────────────────────────────
+
+pub fn execute_send(
+    mut p: CodexProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult needs { std.sys.Process, std.sys.Clock } fails { types.ProviderError } {
+    if p.binary.is_empty() {
+        fail perr(.Transport, "Codex CLI binary not configured")
+    }
+    let conn = open_connection(p.binary)?
+    defer close_connection(move conn)
+    initialize_connection(mut conn)?
+
+    let selection = parse_model_selection(params.model)
+    let mcp_url = std.text.trim(params.mcp_url)
+    let thread_id: str = ""
+    let recovered: str = ""
+    let resuming = !params.session_id.is_empty()
+    if resuming {
+        let resume_params = thread_params_json(
+            params.cwd,
+            selection,
+            mcp_url,
+            params.session_id,
+            true,
+        )
+        let resumed = rpc_call(mut conn, "thread/resume", resume_params)?
+        if resumed.ok {
+            thread_id = parse_thread_id(resumed.result)
+            if thread_id.is_empty() {
+                fail perr(.Protocol, "Codex returned an unexpected thread ID")
+            }
+        } else if is_missing_session_message(resumed.error_message) {
+            match recover_context() {
+                .Some(prefix) => recovered = prefix,
+                .None => {}
+            }
+            let start_params = thread_params_json(
+                params.cwd,
+                selection,
+                mcp_url,
+                "",
+                false,
+            )
+            let started = rpc_call(mut conn, "thread/start", start_params)?
+            if !started.ok {
+                fail perr(.Protocol, join_pair("Codex thread/start", started.error_message))
+            }
+            thread_id = parse_thread_id(started.result)
+            if thread_id.is_empty() {
+                fail perr(.Protocol, "Codex returned an unexpected thread ID")
+            }
+        } else {
+            fail perr(.Protocol, join_pair("Codex thread/resume", resumed.error_message))
+        }
+    } else {
+        let start_params = thread_params_json(
+            params.cwd,
+            selection,
+            mcp_url,
+            "",
+            false,
+        )
+        let started = rpc_call(mut conn, "thread/start", start_params)?
+        if !started.ok {
+            fail perr(.Protocol, join_pair("Codex thread/start", started.error_message))
+        }
+        thread_id = parse_thread_id(started.result)
+        if thread_id.is_empty() {
+            fail perr(.Protocol, "Codex returned an unexpected thread ID")
+        }
+    }
+
+    let prompt = recovered
+    prompt.push(params.prompt)
+    discard_pre_turn_terminals(mut conn, "")
+    let turn_params = turn_params_json(
+        thread_id,
+        prompt,
+        selection,
+        params.attachments,
+    )
+    let started = rpc_call(mut conn, "turn/start", turn_params)?
+    if !started.ok {
+        fail perr(.Protocol, join_pair("Codex turn/start", started.error_message))
+    }
+    let turn_id = parse_turn_id(started.result)
+    if turn_id.is_empty() {
+        fail perr(.Protocol, "Codex returned no turn ID")
+    }
+    discard_pre_turn_terminals(mut conn, turn_id)
+
+    let acc = TurnAcc {
+        parent_thread_id: params.thread_id.clone()
+        session_id: thread_id.clone()
+        turn_id: turn_id.clone()
+    }
+    let outcome: Result<types.SendResult, types.ProviderError> = try {
+        .Ok(run_turn_stream(
+            mut conn,
+            mut p,
+            mut acc,
+            { => std.tasks.scope_cancelled() },
+            busy,
+            emit,
+        )?)
+    } catch {
+        types.ProviderError { kind, message } => .Err(types.ProviderError { kind: kind, message: message }),
+    }
+    match final_usage_event(acc) {
+        .Some(usage_event) => emit(usage_event),
+        .None => {}
+    }
+    match outcome {
+        .Ok(result) => {
+            graceful_close(mut conn)
+            result
+        }
+        .Err(error) => fail error,
+    }
+}
+
+priv fn final_usage_event(acc: TurnAcc) -> Option<types.StreamEvent> {
+    if !acc.have_usage { return .None }
+    let delta = usage_sub(acc.total, acc.first)
+    let usage = types.UsageInfo {
+        provider: .Some(types.ProviderKind.Codex)
+        input_tokens: delta.input_tokens
+        output_tokens: delta.output_tokens
+        cached_read_tokens: delta.cached_input_tokens
+        cached_write_tokens: delta.cache_write_input_tokens
+        thought_tokens: delta.reasoning_output_tokens
+        total_tokens: delta.total_tokens
+        context_used: acc.context_used
+        context_size: acc.context_size
+        final: true
+    }
+    .Some(types.StreamEvent {
+        r#type: types.EventType.UsageUpdate
+        thread_id: acc.parent_thread_id.clone()
+        usage: .Some(usage)
+    })
+}
+
+fn usage_sub(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: a.input_tokens - b.input_tokens
+        output_tokens: a.output_tokens - b.output_tokens
+        cached_input_tokens: a.cached_input_tokens - b.cached_input_tokens
+        cache_write_input_tokens: a.cache_write_input_tokens - b.cache_write_input_tokens
+        reasoning_output_tokens: a.reasoning_output_tokens - b.reasoning_output_tokens
+        total_tokens: a.total_tokens - b.total_tokens
+    }
+}
+
+fn success_result(acc: TurnAcc) -> types.SendResult {
+    types.SendResult {
+        session_id: acc.session_id.clone()
+        final_text: acc.text.clone()
+        tool_summaries: acc.tools.clone()
+    }
+}
+
+priv fn run_turn_stream(
+    mut conn: Connection,
+    mut p: CodexProvider,
+    mut acc: TurnAcc,
+    cancel: () -> bool,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+ ) -> types.SendResult needs { std.sys.Clock } fails { types.ProviderError } {
+    let last_activity = std.sys.Clock.now()
+    let cancel_sent = false
+    let cancel_deadline: u64 = 0
+    loop {
+        if !conn.frames.is_empty() {
+            let raw = match conn.frames.get_cloned(0) {
+                .Some(r) => r,
+                .None => "",
+            }
+            conn.frames.drop_front(1)
+            let raw_len = raw.len()
+            if conn.pending_bytes >= raw_len {
+                conn.pending_bytes -= raw_len
+            } else {
+                conn.pending_bytes = 0
+            }
+            let mono = std.sys.Clock.now()
+            let wall = now_ms()
+            match process_stream_frame(raw, mut p, mut acc, emit, mono, wall)? {
+                .Some(done) => return done,
+                .None => {}
+            }
+            last_activity = std.sys.Clock.now()
+            continue
+        }
+
+        if !cancel_sent && cancel() {
+            let interrupt = interrupt_params_json(acc.session_id, acc.turn_id)
+            write_line(mut conn, interrupt)?
+            cancel_sent = true
+            cancel_deadline = std.sys.Clock.now() + CODEX_INTERRUPT_GRACE_NS
+        }
+        let now = std.sys.Clock.now()
+        if cancel_sent && now >= cancel_deadline {
+            fail perr(.Cancelled, "Codex turn cancelled")
+        }
+        if acc.idle_seen && now >= acc.idle_deadline {
+            if acc.last_err.is_empty() {
+                return success_result(acc)
+            }
+            fail perr(.Other, acc.last_err)
+        }
+        let idle_limit = p.turn_idle_timeout_ns
+        if idle_limit > 0 && now >= last_activity + idle_limit {
+            if acc.active_mcp.is_empty() && !busy() {
+                fail perr(.Timeout, "Codex turn idle timeout with no events")
+            }
+            last_activity = now
+        }
+
+        let status = read_line_raw(mut conn, CODEX_POLL_NS)?
+        match status {
+            .TimedOut => continue
+            .Eof => {
+                if acc.idle_seen && acc.last_err.is_empty() {
+                    return success_result(acc)
+                }
+                if !acc.last_err.is_empty() {
+                    fail perr(.Other, acc.last_err)
+                }
+                if cancel_sent {
+                    fail perr(.Cancelled, "Codex turn cancelled")
+                }
+                fail perr(.Transport, close_error_message(conn))
+            }
+            .Line { text: raw } => {
+                let mono = std.sys.Clock.now()
+                let wall = now_ms()
+                match process_stream_frame(raw, mut p, mut acc, emit, mono, wall)? {
+                    .Some(done) => return done,
+                    .None => {}
+                }
+                last_activity = std.sys.Clock.now()
+            }
+        }
+    }
+}
+
+pub fn process_stream_frame(
+    raw: str,
+    mut p: CodexProvider,
+    mut acc: TurnAcc,
+    emit: (types.StreamEvent) -> (),
+    now_mono_ns: u64,
+    now_wall_ms: i64,
+) -> Option<types.SendResult> fails { types.ProviderError } {
+    let doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail perr(.Protocol, "Codex notification is not valid JSON")
+    }
+    let root = doc.root()
+    let method = node_str(root, "method")
+    if method.is_empty() { return .None }
+    let params = match root.get("params") {
+        .Some(node) => node,
+        .None => return .None,
+    }
+
+    let params_thread = node_str(params, "threadId")
+    if !params_thread.is_empty() && params_thread != acc.session_id {
+        if method == "item/started" || method == "item/completed" {
+            if params.get("item") is .Some(item) {
+                emit_child_tool_update(acc, emit, method, params_thread, item)
+            }
+        }
+        return .None
+    }
+    let params_turn = node_str(params, "turnId")
+    if !params_turn.is_empty() && params_turn != acc.turn_id {
+        return .None
+    }
+
+    match method {
+        "item/agentMessage/delta" => {
+            acc.last_err = ""
+            let item_id = node_str(params, "itemId")
+            let delta = node_str(params, "delta")
+            append_text_delta(mut acc, item_id, delta, emit)
+        }
+        "item/reasoning/summaryTextDelta" => {
+            acc.last_err = ""
+            let item_id = node_str(params, "itemId")
+            let delta = node_str(params, "delta")
+            if thoughts_delta(mut acc, item_id, delta, true) {
+                emit(types.StreamEvent {
+                    r#type: types.EventType.ThoughtDelta
+                    thread_id: acc.parent_thread_id.clone()
+                    text: delta
+                })
+            }
+        }
+        "item/reasoning/textDelta" => {
+            acc.last_err = ""
+            let item_id = node_str(params, "itemId")
+            let delta = node_str(params, "delta")
+            if thoughts_delta(mut acc, item_id, delta, false) {
+                emit(types.StreamEvent {
+                    r#type: types.EventType.ThoughtDelta
+                    thread_id: acc.parent_thread_id.clone()
+                    text: delta
+                })
+            }
+        }
+        "item/started" | "item/completed" => {
+            acc.last_err = ""
+            if params.get("item") is .Some(item) {
+                handle_item_event(mut acc, method, item, emit)
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            let parsed = parse_usage_update(params)
+            let last = parsed.last
+            let total = parsed.total
+            if !acc.have_usage {
+                acc.first = TokenUsage {
+                    input_tokens: total.input_tokens - last.input_tokens
+                    output_tokens: total.output_tokens - last.output_tokens
+                    cached_input_tokens: total.cached_input_tokens - last.cached_input_tokens
+                    cache_write_input_tokens: total.cache_write_input_tokens - last.cache_write_input_tokens
+                    reasoning_output_tokens: total.reasoning_output_tokens - last.reasoning_output_tokens
+                    total_tokens: total.total_tokens - last.total_tokens
+                }
+                acc.have_usage = true
+            }
+            acc.total = total
+            acc.context_size = parsed.context_window
+            acc.context_used = last.total_tokens
+            let delta = usage_sub(acc.total, acc.first)
+            emit(types.StreamEvent {
+                r#type: types.EventType.UsageUpdate
+                thread_id: acc.parent_thread_id.clone()
+                usage: .Some(types.UsageInfo {
+                    provider: .Some(types.ProviderKind.Codex)
+                    input_tokens: delta.input_tokens
+                    output_tokens: delta.output_tokens
+                    cached_read_tokens: delta.cached_input_tokens
+                    cached_write_tokens: delta.cache_write_input_tokens
+                    thought_tokens: delta.reasoning_output_tokens
+                    total_tokens: delta.total_tokens
+                    context_used: acc.context_used
+                    context_size: acc.context_size
+                    final: false
+                })
+            })
+        }
+        "account/rateLimits/updated" => {
+            match parse_rate_limits_notification(params, now_wall_ms) {
+                .Some(snapshot) => p.quota = .Some(snapshot),
+                .None => {}
+            }
+        }
+        "error" => {
+            let msg = ""
+            if params.get("error") is .Some(err) {
+                let candidate = node_str(err, "message")
+                msg = std.text.trim(candidate)
+            }
+            if !msg.is_empty() { acc.last_err = msg }
+            if !node_bool(params, "willRetry") {
+                if acc.last_err.is_empty() {
+                    fail perr(.Other, "Codex reported an unrecoverable error")
+                }
+                fail perr(.Other, acc.last_err)
+            }
+        }
+        "thread/status/changed" => {
+            let status_type = ""
+            if params.get("status") is .Some(status) {
+                status_type = node_str(status, "type")
+            }
+            if status_type == "systemError" {
+                let detail = if acc.last_err.is_empty() { "system error" } else { acc.last_err.clone() }
+                fail perr(.Other, join_pair("Codex turn failed", detail))
+            }
+            if status_type == "idle" {
+                if !acc.idle_seen {
+                    acc.idle_seen = true
+                    acc.idle_deadline = now_mono_ns + CODEX_IDLE_SETTLE_NS
+                }
+            }
+        }
+        "turn/completed" => {
+            let turn = match params.get("turn") {
+                .Some(t) => t,
+                .None => return .None,
+            }
+            let turn_id = node_str(turn, "id")
+            if turn_id != acc.turn_id { return .None }
+            let status = node_str(turn, "status")
+            if status == "interrupted" {
+                fail perr(.Cancelled, "Codex turn interrupted")
+            }
+            if status != "completed" {
+                let detail = ""
+                if turn.get("error") is .Some(err) {
+                    detail = node_str(err, "message")
+                }
+                if detail.is_empty() { detail = acc.last_err.clone() }
+                fail perr(.Other, "Codex turn ${status}: ${detail}")
+            }
+            if acc.text.is_empty() {
+                let parts: Vec<str> = []
+                if turn.get("items") is .Some(items) {
+                    let it = items.elems()
+                    while it.next(items) is .Some(item) {
+                        if node_str(item, "type") != "agentMessage" { continue }
+                        let text = node_str(item, "text")
+                        if std.text.trim(text).is_empty() { continue }
+                        parts.push(text)
+                    }
+                }
+                let joined = join_strings(parts)
+                if !joined.is_empty() {
+                    acc.text = joined.clone()
+                    emit(types.StreamEvent {
+                        r#type: types.EventType.TextDelta
+                        thread_id: acc.parent_thread_id.clone()
+                        text: joined
+                    })
+                }
+            }
+            return .Some(success_result(acc))
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn append_text_delta(mut acc: TurnAcc, item_id: str, delta: str, emit: (types.StreamEvent) -> ()) {
+    if delta.is_empty() { return }
+    let out = ""
+    if acc.text.len() > 0 && acc.last_item != item_id {
+        out.push("\n\n")
+    }
+    acc.last_item = item_id.clone()
+    out.push(delta)
+    acc.text.push(out)
+    emit(types.StreamEvent {
+        r#type: types.EventType.TextDelta
+        thread_id: acc.parent_thread_id.clone()
+        text: out
+    })
+}
+
+priv fn thoughts_delta(mut acc: TurnAcc, id: str, delta: str, summary: bool) -> bool {
+    if delta.is_empty() { return false }
+    let found = acc.thoughts.find_index { t => t.id == id }
+    let index = match found {
+        .Some(i) => i,
+        .None => {
+            acc.thoughts.push(ThoughtState { id: id.clone() })
+            acc.thoughts.len() - 1
+        }
+    }
+    if summary {
+        acc.thoughts[index].summary = true
+    } else if acc.thoughts[index].summary {
+        return false
+    }
+    acc.thoughts[index].streamed.push(delta)
+    true
+}
+
+priv fn thoughts_complete(mut acc: TurnAcc, id: str, body: str) -> str {
+    let trimmed = std.text.trim(body)
+    let found = acc.thoughts.find_index { t => t.id == id }
+    if found is .None { return trimmed }
+    let index = match found {
+        .Some(i) => i,
+        .None => return trimmed,
+    }
+    let prior: ThoughtState = acc.thoughts.swap_remove(index) ?? ThoughtState {}
+    if trimmed.is_empty() { return "" }
+    if prior.streamed.is_empty() { return trimmed }
+    if trimmed.starts_with(prior.streamed) {
+        let cut = prior.streamed.len()
+        let tail_view: view str = trimmed[cut..]
+        return tail_view.to_owned()
+    }
+    ""
+}
+
+priv fn lookup_child(acc: TurnAcc, id: str) -> str {
+    for child in acc.child_threads {
+        if child.id == id { return child.title.clone() }
+    }
+    ""
+}
+
+priv fn record_child(mut acc: TurnAcc, id: str, title: str) {
+    if id.is_empty() { return }
+    let found = acc.child_threads.find_index { c => c.id == id }
+    match found {
+        .Some(i) => {
+            let prev = acc.child_threads[i].title.clone()
+            if prev != "subagent" && title == "subagent" { return }
+            acc.child_threads[i].title = title.clone()
+        }
+        .None => acc.child_threads.push(ChildThread { id: id.clone(), title: title.clone() }),
+    }
+}
+
+priv fn mcp_add(mut acc: TurnAcc, id: str) {
+    if id.is_empty() { return }
+    if !acc.active_mcp.contains(id) { acc.active_mcp.push(id.clone()) }
+}
+
+priv fn mcp_remove(mut acc: TurnAcc, id: str) {
+    if id.is_empty() { return }
+    let found = acc.active_mcp.find_index { x => x == id }
+    match found {
+        .Some(i) => {
+            let last = acc.active_mcp.len() - 1
+            acc.active_mcp.swap(i, last)
+            let _ = acc.active_mcp.try_pop()
+        }
+        .None => {}
+    }
+}
+
+priv fn emit_child_tool_update(
+    acc: TurnAcc,
+    emit: (types.StreamEvent) -> (),
+    method: str,
+    child_id: str,
+    item: std.json.DocNode,
+) {
+    let child_title = lookup_child(acc, child_id)
+    if child_title.is_empty() { return }
+    let item_type = node_str(item, "type")
+    match item_type {
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {}
+        _ => return,
+    }
+    let (tool_name, raw_summary) = tool_display(item)
+    let summary = truncate_line(raw_summary, CODEX_TOOL_SUMMARY_MAX)
+    let status = "running"
+    if method == "item/completed" {
+        let item_status = node_str(item, "status")
+        status = if item_status.is_empty() { "completed" } else { item_status }
+    }
+    let outer = tool_name.clone()
+    outer.push(": ")
+    outer.push(summary)
+    emit(types.StreamEvent {
+        r#type: types.EventType.SubagentUpdate
+        thread_id: acc.parent_thread_id.clone()
+        tool_id: child_id.clone()
+        tool_name: child_title
+        status: "running"
+        summary: truncate_line(outer, CODEX_SUBAGENT_MAX)
+        native: true
+        subagent_tool: .Some(types.SubagentToolUpdate {
+            id: node_str(item, "id")
+            name: tool_name
+            status: status
+            summary: summary
+        })
+    })
+}
+
+priv fn handle_item_event(
+    mut acc: TurnAcc,
+    method: str,
+    item: std.json.DocNode,
+    emit: (types.StreamEvent) -> (),
+) {
+    let item_type = node_str(item, "type")
+    let item_id = node_str(item, "id")
+    let completed = method == "item/completed"
+
+    if item_type == "mcpToolCall" && !item_id.is_empty() {
+        if completed {
+            mcp_remove(mut acc, item_id)
+        } else {
+            mcp_add(mut acc, item_id)
+        }
+    }
+
+    match item_type {
+        "agentMessage" => {
+            if completed && acc.last_item != item_id {
+                let text = node_str(item, "text")
+                append_text_delta(mut acc, item_id, text, emit)
+            }
+        }
+        "reasoning" => {
+            if completed {
+                let body = join_strings(item_strings(item, "summary"))
+                if std.text.trim(body).is_empty() {
+                    body = join_strings(item_strings(item, "content"))
+                }
+                let rest = thoughts_complete(mut acc, item_id, body)
+                if !rest.is_empty() {
+                    emit(types.StreamEvent {
+                        r#type: types.EventType.ThoughtDelta
+                        thread_id: acc.parent_thread_id.clone()
+                        text: rest
+                    })
+                }
+            }
+        }
+        "collabAgentToolCall" => {
+            let agent_ids: Vec<str> = []
+            if item.get("receiverThreadIds") is .Some(ids) {
+                let it = ids.elems()
+                while it.next(ids) is .Some(elem) {
+                    match elem.as_str() {
+                        .Some(id) => {
+                            if !id.is_empty() { agent_ids.push(id) }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            if agent_ids.is_empty() { agent_ids.push(item_id.clone()) }
+            let raw_title = node_str(item, "agentPath")
+            let title = if raw_title.is_empty() { "subagent" } else { raw_title }
+            if item.get("receiverThreadIds") is .Some(ids) {
+                let it = ids.elems()
+                while it.next(ids) is .Some(elem) {
+                    match elem.as_str() {
+                        .Some(id) => record_child(mut acc, id, title),
+                        .None => {}
+                    }
+                }
+            }
+            let prompt = node_str(item, "prompt")
+            let tool = node_str(item, "tool")
+            let item_status = node_str(item, "status")
+            let states = item.get("agentsStates")
+            for agent_id in agent_ids {
+                let status = "running"
+                let summary = prompt.clone()
+                match states {
+                    .Some(map) => {
+                        if map.get(agent_id) is .Some(state) {
+                            let st = node_str(state, "status")
+                            if !st.is_empty() { status = collab_status(st) }
+                            let msg = node_str(state, "message")
+                            if !msg.is_empty() {
+                                summary = msg
+                            } else if prompt.is_empty() {
+                                summary = ""
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if status == "running" {
+                    if tool == "closeAgent" && item_status == "completed" {
+                        status = "done"
+                    } else if item_status == "failed" || item_status == "interrupted" {
+                        status = collab_status(item_status)
+                    }
+                }
+                emit(types.StreamEvent {
+                    r#type: types.EventType.SubagentUpdate
+                    thread_id: acc.parent_thread_id.clone()
+                    tool_id: agent_id.clone()
+                    tool_name: title.clone()
+                    status: status
+                    summary: truncate_line(summary, CODEX_SUBAGENT_MAX)
+                    native: true
+                })
+            }
+        }
+        "subAgentActivity" => {
+            let raw_title = node_str(item, "agentPath")
+            let title = if raw_title.is_empty() { "subagent" } else { raw_title }
+            let agent_thread = node_str(item, "agentThreadId")
+            record_child(mut acc, agent_thread, title)
+            let tool_id = if !agent_thread.is_empty() { agent_thread } else { item_id }
+            let kind = node_str(item, "kind")
+            let prompt = node_str(item, "prompt")
+            emit(types.StreamEvent {
+                r#type: types.EventType.SubagentUpdate
+                thread_id: acc.parent_thread_id.clone()
+                tool_id: tool_id
+                tool_name: title
+                status: activity_status(kind)
+                summary: truncate_line(prompt, CODEX_SUBAGENT_MAX)
+                native: true
+            })
+        }
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+            let (tool_name, raw_summary) = tool_display(item)
+            let summary = truncate_line(raw_summary, CODEX_TOOL_SUMMARY_MAX)
+            if completed {
+                let raw_status = node_str(item, "status")
+                let status = if raw_status.is_empty() { "completed" } else { raw_status }
+                emit(types.StreamEvent {
+                    r#type: types.EventType.ToolEnd
+                    thread_id: acc.parent_thread_id.clone()
+                    tool_id: item_id
+                    tool_name: tool_name.clone()
+                    status: status
+                    summary: summary.clone()
+                })
+                let line = tool_name
+                line.push(": ")
+                line.push(summary)
+                acc.tools.push(truncate_chars(line, CODEX_TOOL_SUMMARY_MAX))
+            } else {
+                emit(types.StreamEvent {
+                    r#type: types.EventType.ToolStart
+                    thread_id: acc.parent_thread_id.clone()
+                    tool_id: item_id
+                    tool_name: tool_name
+                    status: "running"
+                    summary: summary
+                })
+            }
+        }
+        _ => {}
+    }
+}
+
+// ── Binary discovery ────────────────────────────────────────────────────────
+
+const BUNDLED_CODEX: str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+
+priv fn executable_version(binary: str) -> Vec<u64> needs { std.sys.Process } {
+    if binary.is_empty() { return [] }
+    let cmd = std.sys.command(binary)
+    std.sys.arg(mut cmd, "--version")
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    parse_codex_version(out.stdout)
+}
+
+pub fn discover_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let override_name = std.sys.Env.var_non_empty("CODEX_BIN").unwrap_or("")
+    if !std.text.trim(override_name).is_empty() {
+        match std.sys.which(std.text.trim(override_name), std.sys.WhichMode.BinaryOnly) {
+            .Some(resolved) => return .Some(resolved),
+            .None => return .None,
+        }
+    }
+    let path_bin = std.sys.which("codex", std.sys.WhichMode.BinaryOnly).unwrap_or("")
+    let bundle_bin = ""
+    if std.os.target() is .MacOs {
+        bundle_bin = std.sys.which(BUNDLED_CODEX, std.sys.WhichMode.BinaryOnly).unwrap_or("")
+    }
+    if path_bin.is_empty() && bundle_bin.is_empty() { return .None }
+    if path_bin.is_empty() { return .Some(bundle_bin) }
+    if bundle_bin.is_empty() || path_bin == bundle_bin { return .Some(path_bin) }
+    let path_version = executable_version(path_bin)
+    let bundle_version = executable_version(bundle_bin)
+    let chosen = choose_codex_binary("", path_bin, bundle_bin, path_version, bundle_version)
+    if chosen.is_empty() { .None } else { .Some(chosen) }
+}

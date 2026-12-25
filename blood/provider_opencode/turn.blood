@@ -1,0 +1,782 @@
+namespace provider_opencode
+
+const MSG_CONNECTED: u8 = 1u8
+const MSG_RECONNECTED: u8 = 2u8
+const MSG_EVENT: u8 = 3u8
+const MSG_ERROR: u8 = 4u8
+
+priv struct ReaderMsg {
+    pub kind: u8 = 0u8
+    pub typ: str = ""
+    pub text: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+priv struct RouteEnvelope {
+    @std.Json(rename: "type")
+    pub typ: str = ""
+    pub data: Option<RouteData> = .None
+}
+
+@derive(std.Json)
+priv struct RouteData {
+    @std.Json(rename: "sessionID")
+    pub session_id: Option<str> = .None
+    @std.Json(rename: "parentID")
+    pub parent_id: Option<str> = .None
+    pub form: Option<RouteForm> = .None
+}
+
+@derive(std.Json)
+priv struct RouteForm {
+    @std.Json(rename: "sessionID")
+    pub session_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct MinimalType {
+    @std.Json(rename: "type")
+    pub typ: str = ""
+}
+
+priv enum AttemptOutcome {
+    Done { result: types.SendResult }
+    RetryAfterRecovery
+    Failed { error: types.ProviderError }
+}
+
+priv fn reader_send(
+    ch: std.sync.Channel<ReaderMsg>,
+    kind: u8,
+    typ: str,
+    text: str,
+    detail: str,
+) {
+    let msg: ReaderMsg = ReaderMsg {
+        kind,
+        typ: typ.clone(),
+        text: text.clone(),
+        detail: detail.clone(),
+    }
+    let sent: std.Result<(), std.sync.SendError<ReaderMsg>> = ch.send(msg)
+    match move sent {
+        .Ok(()) => (),
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => { let _ = item },
+        },
+    }
+}
+
+priv fn decode_route_envelope(text: str) -> RouteEnvelope {
+    let decoded: Option<RouteEnvelope> = try {
+        .Some(std.json.decode<RouteEnvelope>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match decoded {
+        .Some(value) => value,
+        .None => {
+            let minimal: Option<MinimalType> = try {
+                .Some(std.json.decode<MinimalType>(text)?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            match minimal {
+                .Some(value) => RouteEnvelope { typ: value.typ, data: .None },
+                .None => RouteEnvelope {},
+            }
+        },
+    }
+}
+
+priv fn route_session_id(route: RouteEnvelope) -> str {
+    let data_holder: Option<RouteData> = route.data.clone()
+    let data: RouteData = match data_holder {
+        .Some(value) => value,
+        .None => return "",
+    }
+    match data.session_id {
+        .Some(sid) => {
+            if sid.len() > 0 {
+                return sid.clone()
+            }
+        },
+        .None => (),
+    }
+    match data.form {
+        .Some(form) => match form.session_id {
+            .Some(sid) => sid.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn route_parent_id(route: RouteEnvelope) -> str {
+    let data_holder: Option<RouteData> = route.data.clone()
+    match data_holder {
+        .Some(data) => match data.parent_id {
+            .Some(pid) => pid.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+/// Single shared SSE stream reader: filters server-wide `/api/event` frames to
+/// `session_id` (plus child `session.created` announcements to that parent),
+/// joins multi-line `data:` frames through `http.SseParser`, reconnects with
+/// backoff and tells the turn loop on every reconnect.
+priv fn sse_reader_loop(
+    base_url: str,
+    password: str,
+    backoff_ms: u64,
+    session_id: str,
+    cancel_source: std.tasks.CancelSource,
+    ch: std.sync.Channel<ReaderMsg>,
+)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let ever_connected: bool = false
+    let stop: bool = false
+    while !stop && !cancel_source.is_cancelled() {
+        let event_url: str = "$base_url/api/event"
+        let opened: std.Result<http.HttpStream, types.ProviderError> = try {
+            let token: std.tasks.CancelToken = cancel_source.token()
+            .Ok(open_event_stream(event_url, password, token)?)
+        } catch {
+            err => .Err { error: err }
+        }
+        let stream: http.HttpStream = match move opened {
+            .Ok(s) => s,
+            .Err(err) => {
+                if cancel_source.is_cancelled() {
+                    break
+                }
+                if !ever_connected {
+                    reader_send(ch, MSG_ERROR, "", "", err.message.clone())
+                    break
+                }
+                if backoff_ms > 0 {
+                    std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+                }
+                continue
+            },
+        }
+        let status: u16 = http.HttpStream.status(stream)
+        if status != 200 {
+            http.HttpStream.close(move stream)
+            if !ever_connected {
+                let detail: str = "opencode: event stream returned HTTP $status"
+                reader_send(ch, MSG_ERROR, "", "", detail)
+                break
+            }
+            if backoff_ms > 0 {
+                std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+            }
+            continue
+        }
+        if ever_connected {
+            reader_send(ch, MSG_RECONNECTED, "", "", "")
+        } else {
+            ever_connected = true
+            reader_send(ch, MSG_CONNECTED, "", "", "")
+        }
+        let parser: http.SseParser = http.SseParser.new()
+        while !stop && !cancel_source.is_cancelled() {
+            let token: std.tasks.CancelToken = cancel_source.token()
+            let next: std.Result<Option<http.SseEvent>, types.ProviderError> = try {
+                .Ok(http.HttpStream.next_sse_with_cancel(mut stream, mut parser, token)?)
+            } catch {
+                err => .Err { error: types.ProviderError.new(.Transport, "opencode: event stream read: ${std.text.show(err)}") }
+            }
+            match next {
+                .Ok(.None) => break,
+                .Err(_) => break,
+                .Ok(.Some(ev)) => {
+                    if ev.data.len() == 0 {
+                        continue
+                    }
+                    let route: RouteEnvelope = decode_route_envelope(ev.data)
+                    if route.typ.len() == 0 {
+                        continue
+                    }
+                    let sid: str = route_session_id(route)
+                    let parent: str = route_parent_id(route)
+                    let is_child_created: bool = route.typ == "session.created" && parent == session_id && sid.len() > 0
+                    let belongs: bool = sid == session_id || is_child_created
+                    if !belongs {
+                        continue
+                    }
+                    let terminal: bool = sid == session_id && is_terminal_event(route.typ)
+                    reader_send(ch, MSG_EVENT, route.typ, ev.data, "")
+                    if terminal {
+                        stop = true
+                        break
+                    }
+                },
+            }
+        }
+        http.HttpStream.close(move stream)
+        if stop || cancel_source.is_cancelled() {
+            break
+        }
+        if backoff_ms > 0 {
+            std.time.sleep(std.time.millis(backoff_ms.to_i64()))
+        }
+    }
+}
+
+priv fn wait_for_connected(ch: std.sync.Channel<ReaderMsg>, timeout_ms: u64) -> ()
+    fails { types.ProviderError } {
+    let wait_ns: u64 = timeout_ms * 1_000_000u64
+    loop {
+        match ch.recv_timeout(wait_ns) {
+            .Ok(msg) => {
+                if msg.kind == MSG_CONNECTED {
+                    return
+                }
+                if msg.kind == MSG_ERROR {
+                    fail types.ProviderError.new(.Transport, "opencode: event stream unavailable: ${msg.detail}")
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                fail types.ProviderError.new(.Timeout, "opencode: event stream did not connect within $timeout_ms ms")
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => {
+                fail types.ProviderError.new(.Transport, "opencode: event stream closed before connecting")
+            },
+        }
+    }
+}
+
+pub fn create_session(
+    provider: OpenCodeProvider,
+    cwd: str,
+) -> str
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    let body_obj: CreateSessionBody = CreateSessionBody {
+        title: "ramen",
+        location: LocationBody { directory: cwd.clone() },
+    }
+    let body: str = std.json.encode<CreateSessionBody>(body_obj)
+    let base: str = provider.base_url()
+    let reply: HttpReply = http_post_json("$base/api/session", provider.password(), body, provider.config.request_timeout_ms)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail provider_error_for_reply("POST", "/api/session", reply)
+    }
+    let env: SessionCreatedEnvelope = try {
+        std.json.decode<SessionCreatedEnvelope>(reply.body)?
+    } catch {
+        _ => fail types.ProviderError.new(.Protocol, "opencode: malformed session create response")
+    }
+    match env.data {
+        .Some(data) => {
+            if data.id.len() == 0 {
+                fail types.ProviderError.new(.Protocol, "opencode: session create returned no id")
+            }
+            data.id.clone()
+        },
+        .None => fail types.ProviderError.new(.Protocol, "opencode: session create returned no data"),
+    }
+}
+
+pub fn select_model_reply(
+    provider: OpenCodeProvider,
+    session_id: str,
+    model: str,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    let trimmed: str = model.trim()
+    if trimmed.len() == 0 {
+        return HttpReply { status: 200u16, body: "" }
+    }
+    let ref: ModelRef = split_model_ref(trimmed, provider.config.default_provider_id)?
+    let body_obj: ModelSwitchBody = ModelSwitchBody {
+        model: ModelRefBody { provider_id: ref.provider_id, id: ref.model_id },
+    }
+    let body: str = std.json.encode<ModelSwitchBody>(body_obj)
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}/model"
+    http_post_json(path, provider.password(), body, provider.config.request_timeout_ms)?
+}
+
+pub fn prompt_reply(
+    provider: OpenCodeProvider,
+    session_id: str,
+    prompt_text: str,
+    attachments: Vec<types.ImageAttachment>,
+) -> HttpReply
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs,
+    }
+    fails { types.ProviderError } {
+    let files: Vec<PromptFileBody> = []
+    for att in attachments {
+        let data: Vec<u8> = try {
+            std.sys.Fs.read(att.path)?
+        } catch {
+            err => fail types.ProviderError.other("opencode: attachment ${att.name}: ${std.text.show(err)}")
+        }
+        let encoded: str = std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+        let uri: str = "data:"
+        uri.push(att.mime_type)
+        uri.push(";base64,")
+        uri.push(encoded)
+        files.push(PromptFileBody { uri, name: att.name.clone() })
+    }
+    let body_obj: PromptBody = PromptBody { text: prompt_text.clone(), files }
+    let body: str = std.json.encode<PromptBody>(body_obj)
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}/prompt"
+    http_post_json(path, provider.password(), body, provider.config.request_timeout_ms)?
+}
+
+pub fn interrupt_reply(
+    provider: OpenCodeProvider,
+    session_id: str,
+) -> HttpReply
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    let base: str = provider.base_url()
+    let path: str = "$base/api/session/${url_encode_component(session_id)}/interrupt"
+    http_request(.Post, path, provider.password(), .None, provider.config.request_timeout_ms)?
+}
+
+priv fn cancel_bounded(provider: OpenCodeProvider, session_id: str) -> bool
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let replied: bool = try {
+        let _: HttpReply = interrupt_reply(provider, session_id)?
+        true
+    } catch {
+        types.ProviderError { .. } => false
+    }
+    replied
+}
+
+/// Aborts the active run in the server process that owns it.
+pub fn cancel(
+    provider: OpenCodeProvider,
+    session_id: str,
+) -> ()
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    }
+    fails { types.ProviderError } {
+    if session_id.len() == 0 {
+        return
+    }
+    ensure_server(provider)?
+    let reply: HttpReply = interrupt_reply(provider, session_id)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail provider_error_for_reply("POST", "/api/session/$session_id/interrupt", reply)
+    }
+}
+
+priv fn recover_prompt_context(recover_context: () -> Option<str>, prompt_text: str) -> str {
+    match recover_context() {
+        .Some(prefix) => {
+            if prefix.len() > 0 {
+                let combined: str = prefix
+                combined.push(prompt_text)
+                combined
+            } else {
+                prompt_text.clone()
+            }
+        },
+        .None => prompt_text.clone(),
+    }
+}
+
+priv fn recover_new_session(
+    provider: OpenCodeProvider,
+    cwd: str,
+    model: str,
+    recover_context: () -> Option<str>,
+    prompt_text: str,
+) -> (str, str)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { types.ProviderError } {
+    let combined: str = recover_prompt_context(recover_context, prompt_text)
+    let new_id: str = create_session(provider, cwd)?
+    let reply: HttpReply = select_model_reply(provider, new_id, model)?
+    if reply.status < 200 || reply.status >= 300 {
+        fail provider_error_for_reply("POST", "/api/session/$new_id/model", reply)
+    }
+    (new_id, combined)
+}
+
+priv struct EventDriveSpec {
+    session_id: str = ""
+    thread_id: str = ""
+    model: str = ""
+    baseline_idle: str = ""
+}
+
+priv fn drive_send_events(
+    provider: OpenCodeProvider,
+    spec: EventDriveSpec,
+    prompted_at: i64,
+    idle_ms: u64,
+    silent_cap_ms: u64,
+    busy: () -> bool,
+    ch: std.sync.Channel<ReaderMsg>,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, 
+    }
+    fails { types.ProviderError } {
+    let st: StreamState = new_stream_state()
+    let active_forms: Vec<str> = []
+    let turn_started: u64 = monotonic_ms()
+    let idle_wait_ns: u64 = idle_ms * 1_000_000u64
+    let outcome: std.Result<types.SendResult, types.ProviderError> = try {
+        let result: types.SendResult = loop {
+            match ch.recv_timeout(idle_wait_ns) {
+                .Ok(msg) => {
+                    if msg.kind == MSG_RECONNECTED {
+                        let rec: ReconcileResult = reconcile_outcome(provider, spec.session_id, spec.baseline_idle, prompted_at)
+                        if rec.ok {
+                            match outcome_error(rec.outcome) {
+                                .Some(err) => fail err,
+                                .None => (),
+                            }
+                            break types.SendResult {
+                                session_id: spec.session_id.clone(),
+                                final_text: rec.final_text,
+                                tool_summaries: rec.summaries,
+                            }
+                        }
+                        forms_recover(provider, spec.session_id, spec.thread_id, now_ms(), mut active_forms, emit)
+                        announce_children(provider, spec.session_id, spec.thread_id, emit)
+                        continue
+                    }
+                    if msg.kind == MSG_ERROR {
+                        fail types.ProviderError.new(.Transport, "opencode: event stream unavailable: ${msg.detail}")
+                    }
+                    if msg.kind != MSG_EVENT {
+                        continue
+                    }
+                    let ev: EventEnvelope = decode_event_envelope(msg.text)
+                    let tr: TranslateResult = translate_event(
+                        provider,
+                        ev,
+                        mut st,
+                        spec.session_id,
+                        spec.thread_id,
+                        spec.model,
+                        now_ms(),
+                        mut active_forms,
+                        emit,
+                    )
+                    match tr {
+                        .Done => break types.SendResult {
+                            session_id: spec.session_id.clone(),
+                            final_text: join_parts(st),
+                            tool_summaries: st.summaries.clone(),
+                        },
+                        .Failed { error } => fail error,
+                        .Continue => continue,
+                    }
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                    let rec: ReconcileResult = reconcile_outcome(provider, spec.session_id, spec.baseline_idle, prompted_at)
+                    if rec.ok {
+                        match outcome_error(rec.outcome) {
+                            .Some(err) => fail err,
+                            .None => (),
+                        }
+                        break types.SendResult {
+                            session_id: spec.session_id.clone(),
+                            final_text: rec.final_text,
+                            tool_summaries: rec.summaries,
+                        }
+                    }
+                    if active_forms.len() > 0 {
+                        continue
+                    }
+                    let still_working: bool = rec.tool_active || session_running(provider, spec.session_id) || busy()
+                    if still_working && monotonic_ms() - turn_started < silent_cap_ms {
+                        continue
+                    }
+                    let _ = cancel_bounded(provider, spec.session_id)
+                    fail types.ProviderError.new(.Timeout, "opencode: turn idle for $idle_ms ms with no events")
+                },
+                .Err(std.sync.RecvTimeoutError.Closed) => {
+                    let rec: ReconcileResult = reconcile_outcome(provider, spec.session_id, spec.baseline_idle, prompted_at)
+                    if rec.ok {
+                        match outcome_error(rec.outcome) {
+                            .Some(err) => fail err,
+                            .None => (),
+                        }
+                        break types.SendResult {
+                            session_id: spec.session_id.clone(),
+                            final_text: rec.final_text,
+                            tool_summaries: rec.summaries,
+                        }
+                    }
+                    fail types.ProviderError.new(.Transport, "opencode: event stream closed")
+                },
+            }
+        }
+        .Ok(result)
+    } catch {
+        err => .Err { error: err }
+    };
+    cleanup_active_forms(provider, spec.thread_id, mut active_forms, emit)
+    match outcome {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn run_send_attempt(
+    provider: OpenCodeProvider,
+    session_id: str,
+    session_is_new: bool,
+    recovery_attempted: bool,
+    thread_id: str,
+    model: str,
+    prompt_text: str,
+    attachments: Vec<types.ImageAttachment>,
+    baseline_idle: str,
+    connect_wait_ms: u64,
+    idle_ms: u64,
+    silent_cap_ms: u64,
+    backoff_ms: u64,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> AttemptOutcome
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    } {
+    let ch: std.sync.Channel<ReaderMsg> = std.sync.Channel.new<ReaderMsg>(512u64)
+    let cancel_source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let outcome: AttemptOutcome = scope {
+        let reader_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            sse_reader_loop(base, password, backoff_ms, session_id, cancel_source, ch)
+        }
+        let res: AttemptOutcome = try {
+            wait_for_connected(ch, connect_wait_ms)?
+            let prompt: HttpReply = prompt_reply(provider, session_id, prompt_text, attachments)?
+            if prompt.status == 404 && !session_is_new && !recovery_attempted {
+                AttemptOutcome.RetryAfterRecovery
+            } else {
+                if prompt.status < 200 || prompt.status >= 300 {
+                    fail provider_error_for_reply("POST", "/api/session/$session_id/prompt", prompt)
+                }
+                let prompted_at: i64 = now_ms()
+                let result: types.SendResult = drive_send_events(
+                    provider,
+                    EventDriveSpec {
+                        session_id: session_id.clone(),
+                        thread_id: thread_id.clone(),
+                        model: model.clone(),
+                        baseline_idle: baseline_idle.clone(),
+                    },
+                    prompted_at,
+                    idle_ms,
+                    silent_cap_ms,
+                    busy,
+                    ch,
+                    emit,
+                )?
+                AttemptOutcome.Done { result }
+            }
+        } catch {
+            err => AttemptOutcome.Failed { error: err }
+        };
+        cancel_source.cancel()
+        match std.tasks.Task.join<(), std.tasks.NoError>(move reader_task) {
+            .Ok(()) => (),
+            .Err { .. } => (),
+        }
+        res
+    }
+    std.tasks.CancelSource.close(move cancel_source)
+    let _ = std.sync.Channel.into_vec<ReaderMsg>(move ch)
+    outcome
+}
+
+/// Runs one OpenCode v2 turn. The prompt is fire-and-forget; completion comes
+/// from the shared SSE stream (`session.execution.succeeded|failed|interrupted`),
+/// with reconnect reconciliation through the persisted message list.
+pub fn send(
+    provider: OpenCodeProvider,
+    params: types.SendParams,
+    recover_context: () -> Option<str>,
+    busy: () -> bool,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs {
+        http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks,
+    }
+    fails { types.ProviderError } {
+    ensure_server(provider)?
+    let session_id: str = params.session_id.clone()
+    let session_is_new: bool = session_id.len() == 0
+    let prompt_text: str = params.prompt.clone()
+    let recovery_attempted: bool = false
+    if session_is_new {
+        session_id = create_session(provider, params.cwd)?
+    }
+    let model_reply: HttpReply = select_model_reply(provider, session_id, params.model)?
+    if model_reply.status == 404 && !session_is_new && !recovery_attempted {
+        recovery_attempted = true
+        let recovered: (str, str) = recover_new_session(provider, params.cwd, params.model, recover_context, prompt_text)?
+        session_id = recovered.0
+        prompt_text = recovered.1
+        session_is_new = true
+    } else if model_reply.status < 200 || model_reply.status >= 300 {
+        fail provider_error_for_reply("POST", "/api/session/$session_id/model", model_reply)
+    }
+    let baseline_idle: str = ""
+    if !session_is_new {
+        let msgs_outcome: std.Result<Vec<MessageRecord>, types.ProviderError> = try {
+            .Ok(fetch_messages(provider, session_id)?)
+        } catch {
+            err => .Err { error: err }
+        }
+        match msgs_outcome {
+            .Ok(messages) => {
+                baseline_idle = newest_idle_id(messages)
+            },
+            .Err(err) => {
+                if err.kind == .MissingSession && !recovery_attempted {
+                    recovery_attempted = true
+                    let recovered: (str, str) = recover_new_session(provider, params.cwd, params.model, recover_context, prompt_text)?
+                    session_id = recovered.0
+                    prompt_text = recovered.1
+                    session_is_new = true
+                    baseline_idle = ""
+                } else if err.kind == .MissingSession {
+                    fail err
+                } else {
+                    baseline_idle = ""
+                }
+            },
+        }
+    }
+    let connect_wait_ms: u64 = provider.config.connect_wait_ms
+    let idle_ms: u64 = provider.config.turn_idle_ms
+    let silent_cap_ms: u64 = provider.config.silent_cap_ms
+    let backoff_ms: u64 = provider.config.reconnect_backoff_ms
+    loop {
+        let outcome: AttemptOutcome = run_send_attempt(
+            provider,
+            session_id,
+            session_is_new,
+            recovery_attempted,
+            params.thread_id,
+            params.model,
+            prompt_text,
+            params.attachments,
+            baseline_idle,
+            connect_wait_ms,
+            idle_ms,
+            silent_cap_ms,
+            backoff_ms,
+            busy,
+            emit,
+        )
+        match outcome {
+            .Done { result } => return result,
+            .Failed { error } => fail error,
+            .RetryAfterRecovery => {
+                if recovery_attempted {
+                    fail types.ProviderError.missing_session("opencode: session $session_id vanished during prompt")
+                }
+                recovery_attempted = true
+                let recovered: (str, str) = recover_new_session(provider, params.cwd, params.model, recover_context, prompt_text)?
+                session_id = recovered.0
+                prompt_text = recovered.1
+                session_is_new = true
+                baseline_idle = ""
+            },
+        }
+    }
+}
+
+/// Passively mirrors an existing session (such as a subagent child) without
+/// prompting it. Streams its live events and completes on its terminal event.
+pub fn watch_session(
+    provider: OpenCodeProvider,
+    session_id: str,
+    thread_id: str,
+    model: str,
+    emit: (types.StreamEvent) -> (),
+) -> types.SendResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks, 
+    }
+    fails { types.ProviderError } {
+    if session_id.trim().len() == 0 {
+        fail types.ProviderError.other("opencode: watch requires a session id")
+    }
+    ensure_server(provider)?
+    let baseline_idle: str = latest_idle_message_id(provider, session_id)
+    if baseline_idle.len() > 0 {
+        let transcript: Transcript = reconcile_finished_transcript(provider, session_id)
+        match outcome_error(transcript.outcome) {
+            .Some(err) => fail err,
+            .None => (),
+        }
+        return types.SendResult {
+            session_id: session_id.clone(),
+            final_text: transcript.final_text,
+            tool_summaries: transcript.summaries,
+        }
+    }
+    let ch: std.sync.Channel<ReaderMsg> = std.sync.Channel.new<ReaderMsg>(512u64)
+    let cancel_source: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let base: str = provider.base_url()
+    let password: str = provider.password()
+    let idle_ms: u64 = provider.config.turn_idle_ms
+    let silent_cap_ms: u64 = provider.config.silent_cap_ms
+    let connect_wait_ms: u64 = provider.config.connect_wait_ms
+    let backoff_ms: u64 = provider.config.reconnect_backoff_ms
+    let result: std.Result<types.SendResult, types.ProviderError> = scope {
+        let reader_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            sse_reader_loop(base, password, backoff_ms, session_id, cancel_source, ch)
+        }
+        let res: std.Result<types.SendResult, types.ProviderError> = try {
+            wait_for_connected(ch, connect_wait_ms)?
+            let started_at: i64 = now_ms()
+            let result: types.SendResult = drive_send_events(
+                provider,
+                EventDriveSpec {
+                    session_id: session_id.clone(),
+                    thread_id: thread_id.clone(),
+                    model: model.clone(),
+                    baseline_idle: baseline_idle.clone(),
+                },
+                started_at,
+                idle_ms,
+                silent_cap_ms,
+                { => false },
+                ch,
+                emit,
+            )?
+            .Ok(result)
+        } catch {
+            err => .Err { error: err }
+        };
+        cancel_source.cancel()
+        match std.tasks.Task.join<(), std.tasks.NoError>(move reader_task) {
+            .Ok(()) => (),
+            .Err { .. } => (),
+        }
+        res
+    }
+    std.tasks.CancelSource.close(move cancel_source)
+    let _ = std.sync.Channel.into_vec<ReaderMsg>(move ch)
+    match result {
+        .Ok(value) => value,
+        .Err(err) => fail err,
+    }
+}

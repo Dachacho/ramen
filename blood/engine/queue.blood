@@ -1,0 +1,633 @@
+namespace engine
+
+@derive(Eq, Show)
+pub struct QueueAddInput {
+    pub content: str = ""
+    pub provider: types.ProviderKind = types.ProviderKind.Opencode
+    pub model: str = ""
+    pub mentions: Vec<types.ModelMention> = []
+    pub attachments: Vec<store.StoredAttachment> = []
+}
+
+pub struct QueueAddResult {
+    pub queued: bool = false
+    pub state: types.QueueState = types.QueueState {}
+    pub item: types.QueueItem = types.QueueItem {}
+    pub cancelled_turn_id: str = ""
+}
+
+pub struct SendNowResult {
+    pub dispatched: bool = false
+    pub queue: types.QueueState = types.QueueState {}
+}
+
+priv fn queue_item_from_prompt(thread_id: str, prompt: store.QueuedPrompt) -> types.QueueItem {
+    let metas: Vec<types.AttachmentMeta> = []
+    for att in prompt.attachments {
+        metas.push(types.AttachmentMeta {
+            id: att.id.clone(),
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            url: attachment_url(thread_id, att.id),
+        })
+    }
+    types.QueueItem {
+        id: prompt.id.clone(),
+        content: prompt.content.clone(),
+        provider: prompt.provider,
+        model: prompt.model.clone(),
+        created_at: prompt.created_at,
+        attachments: metas,
+        model_mentions: prompt.model_mentions.clone(),
+    }
+}
+
+priv fn queue_snapshot(q: PromptQueue, thread_id: str) -> types.QueueState {
+    let items: Vec<types.QueueItem> = []
+    for prompt in q.items {
+        items.push(queue_item_from_prompt(thread_id, prompt))
+    }
+    types.QueueState {
+        items,
+        paused: q.paused && q.items.len() > 0,
+    }
+}
+
+priv fn queue_load(
+    s: store.Store,
+    mut st: EngineState,
+    thread_id: str,
+) -> PromptQueue needs { sql.Db } fails { EngineError } {
+    match st.queues.get_cloned_str(thread_id.clone()) {
+        .Some(q) => return q,
+        .None => ()
+    }
+    let rows = try {
+        s.list_queue(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+    let paused = rows.len() > 0
+    PromptQueue { paused, send_now: "", items: rows }
+}
+
+priv fn queue_residence(mut st: EngineState, thread_id: str, q: PromptQueue) {
+    if q.items.len() == 0 || (q.paused && q.send_now.is_empty()) {
+        let _ = st.queues.remove(thread_id.clone())
+    } else {
+        st.queues.insert(thread_id.clone(), q.clone())
+    }
+}
+
+priv fn queue_publish_state(e: Engine, thread_id: str, state: types.QueueState) needs { std.sys.Clock } {
+    Shared.with_mutex(e.state, { mut st => {
+        let ev = types.StreamEvent {
+            r#type: types.EventType.QueueUpdated,
+            thread_id: thread_id.clone(),
+            queue: .Some(state.clone()),
+            ..types.StreamEvent {}
+        }
+        let _ = ev_hub_publish_locked(mut st, thread_id.clone(), ev)
+        ev_push_app_locked(mut st, types.EngineEvent.Queue { thread_id: thread_id.clone(), state: state.clone() })
+    } })
+    Engine.notify_wake(e)
+}
+
+priv fn queue_require_thread(s: store.Store, thread_id: str) needs { sql.Db } fails { EngineError } {
+    try {
+        let _ = s.get_thread(thread_id.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+}
+
+pub fn Engine.queue_state_for(e: Engine, thread_id: str) -> types.QueueState needs { sql.Db } {
+    let s = Engine.store_handle(e)
+    Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+        queue_snapshot(q, thread_id.clone())
+    } })
+}
+
+pub fn Engine.get_queue(e: Engine, thread_id: str) -> types.QueueState needs { sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let q = Shared.with_mutex(e.state, { mut st => {
+        queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+    } })
+    queue_snapshot(q, thread_id.clone())
+}
+
+pub fn Engine.enqueue_if_busy(
+    e: Engine,
+    thread_id: str,
+    input: QueueAddInput,
+    redirect_turn_id: str,
+) -> QueueAddResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let outcome = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        if st.closed {
+            return QueueAddResult {}
+        }
+        let turn_opt = st.turns.get_cloned_str(thread_id.clone())
+        let turn = match turn_opt {
+            .Some(t) => t,
+            .None => return QueueAddResult {},
+        }
+        if turn.mirrored {
+            fail EngineError.queue_conflict("cannot queue or redirect a mirrored turn")
+        }
+        if !redirect_turn_id.is_empty() && turn.turn_id != redirect_turn_id {
+            fail EngineError.queue_conflict("the active turn changed")
+        }
+        if !redirect_turn_id.is_empty() && !q.send_now.is_empty() {
+            fail EngineError.queue_conflict("another prompt is already scheduled to run next")
+        }
+        if q.items.len() >= MAX_QUEUED_PROMPTS {
+            fail EngineError.QueueFull
+        }
+        st.next_id += 1
+        let qid = "q_"
+        std.text.push_u64(mut qid, st.next_id)
+        let now = now_ms()
+        let q_atts: Vec<store.QueueAttachment> = []
+        let metas: Vec<types.AttachmentMeta> = []
+        for att in input.attachments {
+            q_atts.push(store.QueueAttachment {
+                id: att.id.clone(),
+                name: att.name.clone(),
+                mime_type: att.mime_type.clone(),
+                rel_path: att.rel_path.clone(),
+            })
+            metas.push(types.AttachmentMeta {
+                id: att.id.clone(),
+                name: att.name.clone(),
+                mime_type: att.mime_type.clone(),
+                url: attachment_url(thread_id.clone(), att.id.clone()),
+            })
+        }
+        let prompt = store.QueuedPrompt {
+            id: qid.clone(),
+            content: input.content.clone(),
+            provider: .Some(input.provider),
+            model: input.model.clone(),
+            created_at: now,
+            attachments: q_atts,
+            model_mentions: input.mentions.clone(),
+        }
+        queue_store_enqueue(s, thread_id.clone(), prompt.clone())?
+        q.items.push(prompt.clone())
+        let mut_cancelled = ""
+        if !redirect_turn_id.is_empty() {
+            q.send_now = qid.clone()
+            let mut_turn = turn.clone()
+            mut_turn.cancelled = true
+            mut_cancelled = mut_turn.turn_id.clone()
+            st.turns.insert(thread_id.clone(), move mut_turn)
+        }
+        let state = queue_snapshot(q.clone(), thread_id.clone())
+        queue_residence(mut st, thread_id.clone(), q)
+        QueueAddResult {
+            queued: true,
+            state: state.clone(),
+            item: types.QueueItem {
+                id: qid.clone(),
+                content: input.content.clone(),
+                provider: .Some(input.provider),
+                model: input.model.clone(),
+                created_at: now,
+                attachments: metas,
+                model_mentions: input.mentions.clone(),
+            },
+            cancelled_turn_id: mut_cancelled,
+        }
+    } })
+    if outcome.queued {
+        queue_publish_state(e, thread_id.clone(), outcome.state.clone())
+    }
+    outcome
+}
+
+priv fn queue_store_enqueue(s: store.Store, thread_id: str, prompt: store.QueuedPrompt) needs { sql.Db } fails { EngineError } {
+    try {
+        s.enqueue(thread_id.clone(), prompt.clone())?
+    } catch {
+        err => fail map_store_error(err)
+    }
+}
+
+pub fn Engine.reorder_queue(
+    e: Engine,
+    thread_id: str,
+    before: Vec<str>,
+    ids: Vec<str>,
+) -> types.QueueState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let state = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        if before.len() != q.items.len() || ids.len() != q.items.len() {
+            fail EngineError.queue_conflict("queue changed, please try again")
+        }
+        for i in 0..q.items.len() {
+            if before[i] != q.items[i].id {
+                fail EngineError.queue_conflict("queue changed, please try again")
+            }
+        }
+        let by_id: Map<str, store.QueuedPrompt> = Map.new<str, store.QueuedPrompt>()
+        for item in q.items {
+            by_id.insert(item.id.clone(), item.clone())
+        }
+        let next_items: Vec<store.QueuedPrompt> = Vec.with_capacity<store.QueuedPrompt>(ids.len())
+        let seen: Set<str> = Set.new<str>()
+        for key in ids {
+            if seen.contains(key.clone()) {
+                fail EngineError.queue_conflict("queue changed, please try again")
+            }
+            seen.insert(key.clone())
+            match by_id.lookup(key.clone()) {
+                .Some(item) => next_items.push(item.clone()),
+                .None => fail EngineError.queue_conflict("queue changed, please try again"),
+            }
+        }
+        try {
+            s.reorder_queue(thread_id.clone(), ids.clone())?
+        } catch {
+            err => fail map_store_error(err)
+        }
+        q.items = next_items
+        let snap = queue_snapshot(q.clone(), thread_id.clone())
+        queue_residence(mut st, thread_id.clone(), q)
+        snap
+    } })
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    state
+}
+
+pub fn Engine.edit_queue_item(
+    e: Engine,
+    thread_id: str,
+    item_id: str,
+    content_in: str,
+    provider: Option<types.ProviderKind>,
+    model: Option<str>,
+) -> types.QueueState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db }
+    fails { EngineError } {
+    let content = content_in.trim().clone()
+    if content.is_empty() {
+        fail EngineError.invalid("content is required")
+    }
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let state = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        let idx = queue_index(q.items.clone(), item_id.clone())
+        if idx < 0 {
+            fail EngineError.invalid("queued prompt not found")
+        }
+        let i = idx.to_u64()
+        let item = q.items[i].clone()
+        item.content = content.clone()
+        match provider {
+            .Some(kind) => item.provider = .Some(kind),
+            .None => ()
+        }
+        match model {
+            .Some(raw) => {
+                let trimmed = raw.trim().clone()
+                if !trimmed.is_empty() {
+                    item.model = trimmed
+                }
+            }
+            .None => ()
+        }
+        try {
+            s.edit_queued(thread_id.clone(), item_id.clone(), content.clone(), item.provider, item.model.clone())?
+        } catch {
+            err => fail map_store_error(err)
+        }
+        q.items[i] = item.clone()
+        let snap = queue_snapshot(q.clone(), thread_id.clone())
+        queue_residence(mut st, thread_id.clone(), q)
+        snap
+    } })
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    state
+}
+
+priv fn queue_index(items: Vec<store.QueuedPrompt>, id: str) -> i64 {
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn queue_item_files(thread_id: str, item: store.QueuedPrompt) -> Vec<store.StoredAttachment> {
+    let out: Vec<store.StoredAttachment> = []
+    for att in item.attachments {
+        out.push(store.StoredAttachment {
+            id: att.id.clone(),
+            thread_id: thread_id.clone(),
+            message_id: "",
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            size_bytes: 0i64,
+            rel_path: att.rel_path.clone(),
+            created_at: 0i64,
+        })
+    }
+    out
+}
+
+pub fn Engine.delete_queue_item(
+    e: Engine,
+    thread_id: str,
+    item_id: str,
+) -> types.QueueState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db }
+    fails { EngineError } {
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let state = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        let idx = queue_index(q.items.clone(), item_id.clone())
+        if idx < 0 {
+            fail EngineError.invalid("queued prompt not found")
+        }
+        let i = idx.to_u64()
+        let item = q.items[i].clone()
+        try {
+            s.remove_queued(thread_id.clone(), item_id.clone())?
+        } catch {
+            err => fail map_store_error(err)
+        }
+        if q.send_now == item.id {
+            q.send_now = ""
+        }
+        let remaining: Vec<store.QueuedPrompt> = []
+        for j in 0..q.items.len() {
+            if j != i {
+                remaining.push(q.items[j].clone())
+            }
+        }
+        q.items = remaining
+        let snap = queue_snapshot(q.clone(), thread_id.clone())
+        queue_residence(mut st, thread_id.clone(), q)
+        let dir_root = st.attachments_dir.clone()
+        remove_attachment_files_in(dir_root, queue_item_files(thread_id.clone(), item.clone()))
+        snap
+    } })
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    state
+}
+
+pub fn Engine.clear_queue(e: Engine, thread_id: str) -> types.QueueState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let state = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        try {
+            s.clear_queue(thread_id.clone())?
+        } catch {
+            err => fail map_store_error(err)
+        }
+        let dir_root = st.attachments_dir.clone()
+        for item in q.items {
+            remove_attachment_files_in(dir_root, queue_item_files(thread_id, item))
+        }
+        let _ = st.queues.remove(thread_id.clone())
+        types.QueueState { items: [], paused: false }
+    } })
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    state
+}
+
+pub fn Engine.resume_queue(e: Engine, thread_id: str) -> types.QueueState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let should_dispatch = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        q.paused = false
+        let idle = !st.turns.contains_str(thread_id.clone())
+        let dispatch = q.items.len() > 0 && q.send_now.is_empty() && idle
+        queue_residence(mut st, thread_id.clone(), q)
+        dispatch
+    } })
+    if should_dispatch {
+        queue_dispatch_index(e, thread_id.clone(), 0u64)?
+    }
+    let state = Engine.queue_state_for(e, thread_id.clone())
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    state
+}
+
+pub fn Engine.send_queue_item_now(e: Engine, thread_id: str, item_id: str) -> SendNowResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    if Engine.is_closed(e) {
+        fail EngineError.Closed
+    }
+    let s = Engine.store_handle(e)
+    queue_require_thread(s.clone(), thread_id.clone())?
+    let active_turn_id = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        let idx = queue_index(q.items.clone(), item_id.clone())
+        if idx < 0 {
+            fail EngineError.invalid("queued prompt not found")
+        }
+        match st.turns.get_cloned_str(thread_id.clone()) {
+            .Some(turn) => {
+                q.send_now = item_id.clone()
+                st.queues.insert(thread_id.clone(), q.clone())
+                let mut_turn = turn.clone()
+                mut_turn.cancelled = true
+                st.turns.insert(thread_id.clone(), move mut_turn)
+                turn.turn_id.clone()
+            }
+            .None => "",
+        }
+    } })
+    if !active_turn_id.is_empty() {
+        turn_cancel_provider(e, thread_id.clone(), active_turn_id.clone())
+        let state = Engine.queue_state_for(e, thread_id.clone())
+        return SendNowResult { dispatched: false, queue: state }
+    }
+    let idx = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+        queue_index(q.items.clone(), item_id.clone())
+    } })
+    if idx < 0 {
+        fail EngineError.invalid("queued prompt not found")
+    }
+    queue_dispatch_index(e, thread_id.clone(), idx.to_u64())?
+    let state = Engine.queue_state_for(e, thread_id.clone())
+    queue_publish_state(e, thread_id.clone(), state.clone())
+    let still_present = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+        queue_index(q.items.clone(), item_id.clone()) >= 0
+    } })
+    SendNowResult { dispatched: !still_present, queue: state }
+}
+
+priv fn queue_dispatch_index(e: Engine, thread_id: str, index: u64) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } fails { EngineError } {
+    let s = Engine.store_handle(e)
+    let item_pair: Option<(store.QueuedPrompt, PromptQueue)> = Shared.with_mutex(e.state, { mut st => {
+        let q = queue_load(s, mut st, thread_id.clone())?
+        if index >= q.items.len() {
+            return .None
+        }
+        let item = q.items[index].clone()
+        if q.send_now == item.id {
+            q.send_now = ""
+        }
+        st.queues.insert(thread_id.clone(), q.clone())
+        .Some((item, q))
+    } })
+    let pair = match item_pair {
+        .Some(p) => p,
+        .None => return,
+    }
+    let item = pair.0
+    let thread = try {
+        s.get_thread(thread_id.clone())?
+    } catch {
+        err => {
+            Shared.with_mutex(e.state, { mut st => {
+                let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+                q.paused = true
+                queue_residence(mut st, thread_id.clone(), q)
+            } })
+            fail map_store_error(err)
+        }
+    }
+    let resolved = Engine.resolve_provider_model(e, thread.clone(), item.provider, item.model.clone())
+    let kind = resolved.0
+    let model = resolved.1
+    let launch_err: Option<EngineError> = if !Engine.provider_available(e, kind) {
+        .Some(EngineError.Unavailable { message: "provider \"${kind.wire()}\" unavailable" })
+    } else {
+        match (try { Engine.prepare_thread_worktree(e, thread.clone())? }) {
+            .Ok(()) => .None,
+            .Err(err) => .Some(err),
+        }
+    }
+    let mut_error = launch_err
+    if mut_error is .None {
+        let atts = queue_prompt_attachments(thread_id.clone(), item.clone())
+        let launched: Result<(types.Message, str), EngineError> = try {
+            Result.Ok(Engine.launch_prompt_new(
+                e,
+                thread.clone(),
+                kind,
+                model.clone(),
+                item.content.clone(),
+                atts,
+                item.id.clone(),
+                item.model_mentions.clone(),
+                false,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match launched {
+            .Ok(_) => {
+                Shared.with_mutex(e.state, { mut st => {
+                    let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+                    let idx = queue_index(q.items.clone(), item.id.clone())
+                    if idx >= 0 {
+                        let i = idx.to_u64()
+                        let remaining: Vec<store.QueuedPrompt> = []
+                        for j in 0..q.items.len() {
+                            if j != i {
+                                remaining.push(q.items[j].clone())
+                            }
+                        }
+                        q.items = remaining
+                    }
+                    if q.send_now == item.id {
+                        q.send_now = ""
+                    }
+                    queue_residence(mut st, thread_id.clone(), q)
+                } })
+                return
+            }
+            .Err(err) => mut_error = .Some(err)
+        }
+    }
+    match mut_error {
+        .Some(EngineError.TurnRunning) => {
+            Shared.with_mutex(e.state, { mut st => {
+                let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+                q.send_now = item.id.clone()
+                queue_residence(mut st, thread_id.clone(), q)
+            } })
+        }
+        .Some(_) => {
+            Shared.with_mutex(e.state, { mut st => {
+                let q = queue_load(s, mut st, thread_id.clone()) ?? PromptQueue {}
+                q.paused = true
+                queue_residence(mut st, thread_id.clone(), q)
+            } })
+        }
+        .None => ()
+    }
+}
+
+pub fn queue_dispatch_after_turn(e: Engine, thread_id: str, clean: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup, sql.Db } {
+    let action = Shared.with_mutex(e.state, { mut st => {
+        if st.closed {
+            return QueueDispatchAction {}
+        }
+        let q_opt = st.queues.get_cloned_str(thread_id.clone())
+        let q = match q_opt {
+            .Some(v) => v,
+            .None => return QueueDispatchAction {},
+        }
+        if !q.send_now.is_empty() {
+            let idx = queue_index(q.items.clone(), q.send_now.clone())
+            if idx < 0 {
+                return QueueDispatchAction {}
+            }
+            return QueueDispatchAction { dispatch: true, index: idx.to_u64(), thread_id: thread_id.clone() }
+        }
+        if clean && !q.paused && q.items.len() > 0 {
+            return QueueDispatchAction { dispatch: true, index: 0u64, thread_id: thread_id.clone() }
+        }
+        if q.items.len() > 0 {
+            let mut_q = q.clone()
+            mut_q.paused = true
+            queue_residence(mut st, thread_id.clone(), mut_q)
+        }
+        QueueDispatchAction {}
+    } })
+    if action.dispatch {
+        let _ = queue_dispatch_index(e, thread_id.clone(), action.index) ?? ()
+        let state = Engine.queue_state_for(e, thread_id.clone())
+        queue_publish_state(e, thread_id.clone(), state)
+    } else {
+        let q_opt = Shared.with_mutex(e.state, { mut st => st.queues.get_cloned_str(thread_id.clone()) })
+        if q_opt is .Some(_) {
+            let state = Engine.queue_state_for(e, thread_id.clone())
+            queue_publish_state(e, thread_id.clone(), state)
+        }
+    }
+}
+
+pub struct QueueDispatchAction {
+    pub dispatch: bool = false
+    pub index: u64 = 0
+    pub thread_id: str = ""
+}
+
+pub fn queue_prompt_attachments(thread_id: str, item: store.QueuedPrompt) -> Vec<store.StoredAttachment> {
+    queue_item_files(thread_id, item)
+}
